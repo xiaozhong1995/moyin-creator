@@ -90,6 +90,11 @@ declare global {
       saveCredential: (key: string, value: string) => Promise<{ success: boolean; error?: RenderAPIError }>;
       deleteCredential: (key: string) => Promise<{ success: boolean; error?: RenderAPIError }>;
     };
+    audioAPI?: {
+      openDialog: () => Promise<{ success: boolean; data: { filePath: string } | null; error?: { code: string; message: string } }>;
+      importFile: (input: { localPath: string; projectId: string }) => Promise<{ success: boolean; data?: { localPath: string; filename: string; sizeBytes: number; ext: string }; error?: { code: string; message: string } }>;
+      validateFile: (localPath: string) => Promise<{ success: boolean; data?: { exists: boolean; resolvedPath: string }; error?: { code: string; message: string } }>;
+    };
     imageHostUploader?: {
       upload: (payload: {
         provider: {

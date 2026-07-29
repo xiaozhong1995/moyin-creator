@@ -10,6 +10,7 @@ import os from 'node:os'
 import packageMetadata from '../package.json'
 import type { AvailableUpdateInfo, OpenExternalResult, UpdateCheckResult, UpdateManifest } from '../src/types/update'
 import { registerRenderIpc } from './render-ipc'
+import { registerAudioIpc } from './audio-ipc'
 
 // electron-vite 构建后的目录结构
 //
@@ -1677,6 +1678,8 @@ app.whenReady().then(() => {
 
   // Register render IPC handlers (ComfyUI, credentials, timeline export)
   registerRenderIpc()
+  // Register audio IPC handlers (T13)
+  registerAudioIpc()
 
   scheduleAutoClean()
   // Handle local-image:// protocol

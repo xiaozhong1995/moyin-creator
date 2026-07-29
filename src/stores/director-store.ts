@@ -90,6 +90,19 @@ export {
 // 1. 棣栧抚鎻愮ず璇?(imagePrompt) - 闈欐€佺敾闈㈡弿杩帮紝鐢ㄤ簬鐢熸垚棣栧抚鍥剧墖
 // 2. 灏惧抚鎻愮ず璇?(endFramePrompt) - 闈欐€佺敾闈㈡弿杩帮紝鐢ㄤ簬鐢熸垚灏惧抚鍥剧墖锛堝鏋滈渶瑕侊級
 // 3. 瑙嗛鎻愮ず璇?(videoPrompt) - 鍔ㄦ€佸姩浣滄弿杩帮紝鐢ㄤ簬鐢熸垚瑙嗛
+// ========== T12: Visual Bible — generation snapshot ==========
+
+export interface GenerationSnapshot {
+  workflowId: string;
+  seed?: number;
+  videoPrompt: string;
+  imageHttpUrl: string | null;
+  characterIds: string[];
+  /** characterId → updatedAt at time of generation; used to detect staleness */
+  characterVersions: Record<string, number>;
+  generatedAt: number;
+}
+
 export interface SplitScene {
   id: number;
   // 鍦烘櫙鍚嶇О锛堝锛氬北鏉戝鏍★級
@@ -270,6 +283,14 @@ export interface SplitScene {
     angleLabel: string;
     timestamp: number;
   }>;
+
+  // ========== T12: Visual Bible — lock / staleness ==========
+  /** Locked shots are skipped by batch generation to protect approved renders */
+  isLocked?: boolean;
+  /** True when generation inputs (image, prompt, characters) changed since last render */
+  isStale?: boolean;
+  /** Snapshot of inputs used for the last successful render */
+  generationSnapshot?: GenerationSnapshot;
 }
 
 // 棰勫憡鐗囨椂闀跨被鍨?
@@ -533,6 +554,16 @@ interface DirectorActions {
     newFirstFramePrompt: string;
     newFirstFramePromptZh: string;
   }) => void;
+
+  // ========== T12: Visual Bible actions ==========
+  lockScene: (sceneId: number) => void;
+  unlockScene: (sceneId: number) => void;
+  /** Store the generation snapshot after a successful render and clear the stale flag */
+  recordGenerationSnapshot: (sceneId: number, snapshot: GenerationSnapshot) => void;
+  /** Mark all shots that reference this character as stale (skips locked shots) */
+  markScenesStaleByCharacter: (characterId: string) => void;
+  /** Return all stale (and unlocked) shots for a project */
+  getStaleScenes: (projectId: string) => SplitScene[];
 }
 
 type DirectorStore = DirectorState & DirectorActions;
@@ -1118,22 +1149,35 @@ export const useDirectorStore = create<DirectorStore>()(
     const { activeProjectId, projects } = get();
     if (!activeProjectId) return;
     const project = projects[activeProjectId];
-    const updated = project.splitScenes.map(scene =>
-      scene.id === sceneId ? { 
-        ...scene, 
+    const updated = project.splitScenes.map(scene => {
+      if (scene.id !== sceneId) return scene;
+      const newHttpUrl = httpUrl !== undefined ? (httpUrl || null) : null;
+      const imageChanged = newHttpUrl !== scene.imageHttpUrl;
+      const hadVideo = scene.videoUrl != null || scene.videoStatus === 'completed';
+      return {
+        ...scene,
         imageDataUrl,
-        // 濡傛灉鏄惧紡浼犲叆 httpUrl锛堝寘鎷┖瀛楃涓诧級锛屼娇鐢ㄥ畠锛涘惁鍒欒缃负 null 寮哄埗娓呴櫎
-        // 浣跨敤 null 鑰屼笉鏄?undefined锛岀‘淇濊鐩栨棫鍊?
-        imageHttpUrl: httpUrl !== undefined ? (httpUrl || null) : null,
-        // 濡傛灉娌℃湁浼犲叆 httpUrl锛屾竻闄?imageSource 鏍囪锛岄伩鍏嶈棰戠敓鎴愭椂璇垽
-        imageSource: httpUrl ? 'ai-generated' : undefined,
+        imageHttpUrl: newHttpUrl,
+        imageSource: httpUrl ? ('ai-generated' as const) : undefined,
         imageStatus: 'completed' as const,
         imageProgress: 100,
         imageError: null,
         ...(width !== undefined && { width }),
         ...(height !== undefined && { height }),
-      } : scene
-    );
+        // Clear stale video when the source image changes (unless shot is locked)
+        ...(imageChanged && hadVideo && !scene.isLocked
+          ? {
+              videoUrl: null,
+              videoStatus: 'idle' as const,
+              videoProgress: 0,
+              videoError: null,
+              videoMediaId: null,
+              isStale: true,
+              generationSnapshot: undefined,
+            }
+          : {}),
+      };
+    });
     set({
       projects: {
         ...projects,
@@ -2103,6 +2147,85 @@ export const useDirectorStore = create<DirectorStore>()(
 
   // ========== 鎽勫奖椋庢牸妗ｆ ==========
   
+  // ========== T12: Visual Bible action implementations ==========
+
+  lockScene: (sceneId) => {
+    const { activeProjectId, projects } = get();
+    if (!activeProjectId) return;
+    const project = projects[activeProjectId];
+    set({
+      projects: {
+        ...projects,
+        [activeProjectId]: {
+          ...project,
+          splitScenes: project.splitScenes.map(s =>
+            s.id === sceneId ? { ...s, isLocked: true } : s
+          ),
+        },
+      },
+    });
+  },
+
+  unlockScene: (sceneId) => {
+    const { activeProjectId, projects } = get();
+    if (!activeProjectId) return;
+    const project = projects[activeProjectId];
+    set({
+      projects: {
+        ...projects,
+        [activeProjectId]: {
+          ...project,
+          splitScenes: project.splitScenes.map(s =>
+            s.id === sceneId ? { ...s, isLocked: false } : s
+          ),
+        },
+      },
+    });
+  },
+
+  recordGenerationSnapshot: (sceneId, snapshot) => {
+    const { activeProjectId, projects } = get();
+    if (!activeProjectId) return;
+    const project = projects[activeProjectId];
+    set({
+      projects: {
+        ...projects,
+        [activeProjectId]: {
+          ...project,
+          splitScenes: project.splitScenes.map(s =>
+            s.id === sceneId
+              ? { ...s, generationSnapshot: snapshot, isStale: false }
+              : s
+          ),
+        },
+      },
+    });
+  },
+
+  markScenesStaleByCharacter: (characterId) => {
+    const { projects } = get();
+    const nextProjects: Record<string, DirectorProjectData> = {};
+    let changed = false;
+    for (const pid of Object.keys(projects)) {
+      const project = projects[pid];
+      const nextScenes = project.splitScenes.map(s => {
+        if (s.isLocked || !s.characterIds.includes(characterId)) return s;
+        if (s.videoUrl == null && s.videoStatus !== 'completed') return s;
+        changed = true;
+        return { ...s, isStale: true };
+      });
+      nextProjects[pid] = changed ? { ...project, splitScenes: nextScenes } : project;
+    }
+    if (changed) set({ projects: nextProjects });
+  },
+
+  getStaleScenes: (projectId) => {
+    const { projects } = get();
+    const project = projects[projectId];
+    if (!project) return [];
+    return project.splitScenes.filter(s => s.isStale && !s.isLocked);
+  },
+
   setCinematographyProfileId: (profileId) => {
     const { activeProjectId, projects } = get();
     if (!activeProjectId) return;

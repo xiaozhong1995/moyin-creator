@@ -109,6 +109,15 @@ contextBridge.exposeInMainWorld('renderAPI', {
     ipcRenderer.invoke('credential-delete', key),
 })
 
+contextBridge.exposeInMainWorld('audioAPI', {
+  openDialog: () =>
+    ipcRenderer.invoke('audio-open-dialog'),
+  importFile: (input: { localPath: string; projectId: string }) =>
+    ipcRenderer.invoke('audio-import-file', input),
+  validateFile: (localPath: string) =>
+    ipcRenderer.invoke('audio-validate-file', localPath),
+})
+
 contextBridge.exposeInMainWorld('imageHostUploader', {
   upload: (payload: {
     provider: {

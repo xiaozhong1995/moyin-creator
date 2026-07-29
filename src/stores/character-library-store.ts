@@ -12,6 +12,7 @@ import { persist, createJSONStorage } from 'zustand/middleware';
 import { migrateFromLocalStorage } from '@/lib/indexed-db-storage';
 import { createSplitStorage } from '@/lib/project-storage';
 import type { CharacterIdentityAnchors, CharacterNegativePrompt } from '@/types/script';
+import { useDirectorStore } from '@/stores/director-store';
 
 // ==================== Types ====================
 
@@ -236,6 +237,15 @@ export const useCharacterLibraryStore = create<CharacterLibraryStore>()(
               : char
           ),
         }));
+        // Notify director store so shots referencing this character are marked stale
+        const visualKeys: Array<keyof typeof updates> = [
+          'visualTraits', 'description', 'identityAnchors', 'negativePrompt',
+          'variations', 'referenceImages', 'appearance',
+        ];
+        const visualChanged = visualKeys.some(k => k in updates);
+        if (visualChanged) {
+          useDirectorStore.getState().markScenesStaleByCharacter(id);
+        }
       },
 
       deleteCharacter: (id) => {
