@@ -14,7 +14,6 @@ import { useWorkflowStore } from '@/stores/workflow-store';
 import { buildComfyWorkflow, preflightWorkflow } from '@/lib/render/comfy-workflow-builder';
 import { createAssetRecord } from '@/lib/render/asset-resolver';
 import { normalizeRenderError } from '@/lib/render/types';
-import { app } from '@/lib/utils';
 
 function getRenderAPI() {
   if (typeof window === 'undefined' || !window.renderAPI) {

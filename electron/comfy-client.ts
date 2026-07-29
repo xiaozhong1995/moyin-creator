@@ -13,6 +13,7 @@
 
 import { net } from 'electron';
 import * as fs from 'fs/promises';
+import * as fsSync from 'fs';
 import * as path from 'path';
 import * as https from 'https';
 import * as http from 'http';
@@ -490,7 +491,7 @@ export class ComfyClient {
           return;
         }
 
-        const fileStream = require('fs').createWriteStream(destPath);
+        const fileStream = fsSync.createWriteStream(destPath);
         res.on('data', (chunk: Buffer) => {
           bytesReceived += chunk.length;
           if (bytesReceived > MAX_DOWNLOAD_BYTES) {

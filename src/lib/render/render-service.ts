@@ -80,7 +80,7 @@ export async function submitRenderJob(input: RenderRequest): Promise<string> {
  * Safe to call for unknown-outcome jobs (treats them like submitted).
  */
 export async function pollJobUntilDone(jobId: string): Promise<GenerationJob> {
-  const store = useRenderJobStore.getState;
+  const store = useRenderJobStore.getState();
   const startMs = Date.now();
 
   return new Promise((resolve, reject) => {
