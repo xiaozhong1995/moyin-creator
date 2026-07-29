@@ -10,9 +10,14 @@
 
 import { ipcMain } from 'electron';
 import * as path from 'path';
+import * as fs from 'fs';
+import * as crypto from 'crypto';
 import { ComfyClient, ComfyClientError } from './comfy-client';
 import { getCredentialStore } from './credential-store';
 import type { CredentialKey } from './credential-store';
+import { getStorageBasePath, isSubdirectory } from './main';
+
+const ALLOWED_OUTPUT_EXTENSIONS = new Set(['mp4', 'webm', 'mov', 'gif', 'png', 'jpg', 'jpeg']);
 
 // ─────────────────────────────────────────────
 // Error serialization
@@ -70,9 +75,32 @@ function requireUrl(obj: Record<string, unknown>, key: string): string {
 function requireLocalPath(obj: Record<string, unknown>, key: string): string {
   const val = requireString(obj, key);
   const resolved = path.resolve(val);
-  // Prevent path traversal: the resolved path must not escape the userData directory
-  // (full validation happens in ComfyClient.uploadImage)
+  const allowedRoot = path.resolve(getStorageBasePath());
+  if (resolved !== allowedRoot && !isSubdirectory(allowedRoot, resolved)) {
+    throw new ComfyClientError(
+      'VALIDATION_ERROR',
+      `Path escapes allowed storage root for field: ${key}`,
+      false,
+      false,
+    );
+  }
   return resolved;
+}
+
+function requireSafePathSegment(obj: Record<string, unknown>, key: string): string {
+  const val = requireString(obj, key);
+  if (val.includes('..') || val.includes('/') || val.includes('\\')) {
+    throw new ComfyClientError('VALIDATION_ERROR', `Invalid path segment for field: ${key}`, false, false);
+  }
+  return val;
+}
+
+function requireAllowedExtension(obj: Record<string, unknown>, key: string): string {
+  const val = requireString(obj, key).toLowerCase().replace(/^\./, '');
+  if (!ALLOWED_OUTPUT_EXTENSIONS.has(val)) {
+    throw new ComfyClientError('VALIDATION_ERROR', `Extension not allowed for field: ${key}`, false, false);
+  }
+  return val;
 }
 
 function getClient(input: Record<string, unknown>): ComfyClient {
@@ -136,7 +164,15 @@ export function registerRenderIpc(): void {
     try {
       const client = getClient(input);
       const viewUrl = requireString(input, 'viewUrl');
-      const destPath = requireLocalPath(input, 'destPath');
+      const projectId = requireSafePathSegment(input, 'projectId');
+      const jobId = requireSafePathSegment(input, 'jobId');
+      const ext = requireAllowedExtension(input, 'ext');
+
+      const destDir = path.join(getStorageBasePath(), 'media', projectId);
+      fs.mkdirSync(destDir, { recursive: true });
+      const destFilename = `${jobId}-${crypto.randomBytes(6).toString('hex')}.${ext}`;
+      const destPath = path.join(destDir, destFilename);
+
       return { success: true, data: await client.downloadOutput(viewUrl, destPath) };
     } catch (err) {
       return { success: false, error: serializeError(err) };

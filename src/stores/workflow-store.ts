@@ -80,6 +80,9 @@ interface WorkflowStoreState {
   builtinsLoaded: boolean;
 
   getTemplate: (id: string) => WorkflowTemplate | undefined;
+  /** All templates, including those with a pending/restricted license — for management UI only. */
+  getAllTemplates: () => WorkflowTemplate[];
+  /** Templates cleared for actual render submission (confirmed MIT license only). */
   getEnabledTemplates: () => WorkflowTemplate[];
   addImportedTemplate: (
     name: string,
@@ -100,8 +103,12 @@ export const useWorkflowStore = create<WorkflowStoreState>()(
         return get().templates[id];
       },
 
-      getEnabledTemplates() {
+      getAllTemplates() {
         return Object.values(get().templates);
+      },
+
+      getEnabledTemplates() {
+        return Object.values(get().templates).filter((t) => t.licenseStatus === 'mit');
       },
 
       addImportedTemplate(name, workflowJson, bindingJson) {

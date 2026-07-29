@@ -9,7 +9,7 @@
  */
 
 import type { GenerationJob } from '@/lib/render/types';
-import { normalizeRenderError } from '@/lib/render/types';
+import { normalizeRenderError, isTerminalStatus } from '@/lib/render/types';
 import type { RenderRequest } from './providers/provider-adapter';
 import { getAdapter } from './render-router';
 import { useRenderJobStore } from '@/stores/render-job-store';
@@ -74,20 +74,33 @@ export async function submitRenderJob(input: RenderRequest): Promise<string> {
   }
 }
 
+/** Dedupes concurrent pollers for the same job so only one poll loop runs at a time. */
+const _activePolls = new Map<string, Promise<GenerationJob>>();
+
 /**
  * Polls a job until it reaches a terminal state.
- * Returns when the job succeeds or fails.
- * Safe to call for unknown-outcome jobs (treats them like submitted).
+ * Returns when the job succeeds, fails, is cancelled, or its outcome becomes unknown.
+ * Concurrent calls for the same jobId share a single underlying poll loop.
  */
-export async function pollJobUntilDone(jobId: string): Promise<GenerationJob> {
-  const store = useRenderJobStore.getState();
+export function pollJobUntilDone(jobId: string): Promise<GenerationJob> {
+  const existing = _activePolls.get(jobId);
+  if (existing) return existing;
+
+  const promise = pollJobUntilDoneInternal(jobId).finally(() => {
+    _activePolls.delete(jobId);
+  });
+  _activePolls.set(jobId, promise);
+  return promise;
+}
+
+async function pollJobUntilDoneInternal(jobId: string): Promise<GenerationJob> {
   const startMs = Date.now();
 
   return new Promise((resolve, reject) => {
     const poll = async () => {
       const job = useRenderJobStore.getState().getJob(jobId);
       if (!job) { reject(new Error(`Job ${jobId} not found`)); return; }
-      if (job.status === 'succeeded' || job.status === 'failed' || job.status === 'cancelled') {
+      if (isTerminalStatus(job.status)) {
         resolve(job);
         return;
       }
@@ -95,6 +108,15 @@ export async function pollJobUntilDone(jobId: string): Promise<GenerationJob> {
       try {
         const adapter = getAdapter(job.backend);
         const statusResult = await adapter.getStatus(job);
+
+        // Re-check terminal status right before writing — another writer
+        // (e.g. cancel, or a concurrent submit path) may have already resolved it.
+        const current = useRenderJobStore.getState().getJob(jobId);
+        if (!current) { reject(new Error(`Job ${jobId} not found`)); return; }
+        if (isTerminalStatus(current.status)) {
+          resolve(current);
+          return;
+        }
 
         if (statusResult.status === 'running') {
           useRenderJobStore.getState().markRunning(jobId, statusResult.progress);
@@ -109,6 +131,16 @@ export async function pollJobUntilDone(jobId: string): Promise<GenerationJob> {
             statusResult.errorCode ?? 'COMFY_TASK_FAILED',
             statusResult.errorMessage ?? 'Unknown error',
             statusResult.unknownOutcome ?? false,
+          );
+          resolve(useRenderJobStore.getState().getJob(jobId)!);
+          return;
+        } else if (statusResult.status === 'unknown') {
+          // Do not poll indefinitely on an unresolvable status — surface it for reconciliation.
+          useRenderJobStore.getState().markFailed(
+            jobId,
+            statusResult.errorCode ?? 'COMFY_TASK_UNKNOWN',
+            statusResult.errorMessage ?? 'Job outcome could not be determined',
+            true,
           );
           resolve(useRenderJobStore.getState().getJob(jobId)!);
           return;

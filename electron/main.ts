@@ -271,7 +271,7 @@ function normalizePath(inputPath: string) {
 }
 
 // Check if childPath is inside parentPath (subdirectory)
-function isSubdirectory(parentPath: string, childPath: string): boolean {
+export function isSubdirectory(parentPath: string, childPath: string): boolean {
   const normalizedParent = path.resolve(parentPath).toLowerCase() + path.sep
   const normalizedChild = path.resolve(childPath).toLowerCase() + path.sep
   return normalizedChild.startsWith(normalizedParent)
@@ -295,7 +295,7 @@ function pathsConflict(source: string, dest: string): string | null {
 }
 
 // Get the base storage path (contains both projects and media)
-function getStorageBasePath() {
+export function getStorageBasePath() {
   // Check new basePath first, then fall back to legacy projectPath parent
   const configured = storageConfig.basePath?.trim()
   if (configured) {

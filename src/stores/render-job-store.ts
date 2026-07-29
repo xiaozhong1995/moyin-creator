@@ -39,6 +39,17 @@ export interface CreateJobInput {
 // Job deduplication
 // ─────────────────────────────────────────────
 
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map(stableStringify).join(',')}]`;
+  }
+  const keys = Object.keys(value as Record<string, unknown>).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify((value as Record<string, unknown>)[k])}`).join(',')}}`;
+}
+
 function computeDedupKey(input: CreateJobInput): string {
   const parts = [
     input.projectId,
@@ -48,8 +59,10 @@ function computeDedupKey(input: CreateJobInput): string {
     input.providerId ?? '',
     input.modelId ?? '',
     input.workflowId ?? '',
-    (input.inputAssetIds ?? []).sort().join(','),
+    [...(input.inputAssetIds ?? [])].sort().join(','),
     input.prompt ?? '',
+    input.negativePrompt ?? '',
+    stableStringify(input.parameters ?? {}),
   ];
   return parts.join('|');
 }
@@ -94,6 +107,7 @@ export const useRenderJobStore = create<RenderJobStoreState>()(
 
       createJob(input) {
         const now = Date.now();
+        const dedupKey = input.dedupKey ?? computeDedupKey(input);
         const job: GenerationJob = {
           id: nanoid(),
           projectId: input.projectId,
@@ -107,7 +121,7 @@ export const useRenderJobStore = create<RenderJobStoreState>()(
           outputAssetIds: [],
           prompt: input.prompt,
           negativePrompt: input.negativePrompt,
-          parameters: input.parameters ?? {},
+          parameters: { ...(input.parameters ?? {}), _dedupKey: dedupKey },
           status: 'queued',
           progress: 0,
           retryCount: 0,
@@ -168,23 +182,34 @@ export const useRenderJobStore = create<RenderJobStoreState>()(
 
       findDuplicate(input) {
         const key = input.dedupKey ?? computeDedupKey(input);
-        return Object.values(get().jobs).find(
-          (j) =>
-            j.projectId === input.projectId &&
-            (j.status === 'submitted' || j.status === 'running' || j.status === 'succeeded') &&
-            (computeDedupKey({
-              projectId: j.projectId,
-              shotId: j.shotId,
-              type: j.type,
-              backend: j.backend,
-              providerId: j.providerId,
-              modelId: j.modelId,
-              workflowId: j.workflowId,
-              inputAssetIds: j.inputAssetIds,
-              prompt: j.prompt,
-              parameters: j.parameters,
-            }) === key),
-        );
+        return Object.values(get().jobs).find((j) => {
+          if (j.projectId !== input.projectId) return false;
+          if (
+            j.status !== 'submitted' &&
+            j.status !== 'running' &&
+            j.status !== 'succeeded' &&
+            j.status !== 'unknown'
+          ) {
+            return false;
+          }
+          const jobKey =
+            typeof j.parameters?._dedupKey === 'string'
+              ? (j.parameters._dedupKey as string)
+              : computeDedupKey({
+                  projectId: j.projectId,
+                  shotId: j.shotId,
+                  type: j.type,
+                  backend: j.backend,
+                  providerId: j.providerId,
+                  modelId: j.modelId,
+                  workflowId: j.workflowId,
+                  inputAssetIds: j.inputAssetIds,
+                  prompt: j.prompt,
+                  negativePrompt: j.negativePrompt,
+                  parameters: j.parameters,
+                });
+          return jobKey === key;
+        });
       },
 
       markSubmitted(id, remoteTaskId, instanceId) {
@@ -227,6 +252,11 @@ export const useRenderJobStore = create<RenderJobStoreState>()(
       retry(id) {
         const existing = get().getJob(id);
         if (!existing) throw new Error(`Job ${id} not found`);
+        if (existing.status !== 'failed') {
+          throw new Error(
+            `Cannot retry job ${id}: status is "${existing.status}", only "failed" jobs can be retried`,
+          );
+        }
 
         const newJob: GenerationJob = {
           ...existing,
@@ -251,7 +281,7 @@ export const useRenderJobStore = create<RenderJobStoreState>()(
     }),
     {
       name: 'moyin-render-job-store',
-      storage: createJSONStorage(() => createProjectScopedStorage()),
+      storage: createJSONStorage(() => createProjectScopedStorage('render-jobs')),
     },
   ),
 );

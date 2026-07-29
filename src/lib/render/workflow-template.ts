@@ -82,6 +82,7 @@ export interface WorkflowValidationError {
 export interface WorkflowValidationWarning {
   field: string;
   nodeId?: string;
+  inputKey?: string;
   message: string;
 }
 

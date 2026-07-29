@@ -28,6 +28,34 @@ function getInstanceUrl(parameters: Record<string, unknown>): string {
   return url;
 }
 
+const ALLOWED_OUTPUT_EXTENSIONS = new Set(['mp4', 'webm', 'mov', 'gif', 'png', 'jpg', 'jpeg']);
+
+/**
+ * If `value` looks like a local filesystem path, uploads it to the ComfyUI
+ * instance and returns the resulting server-side filename. HTTP(S) URLs and
+ * bare filenames (already-uploaded Comfy filenames) pass through unchanged.
+ */
+async function resolveComfyImageFilename(
+  api: ReturnType<typeof getRenderAPI>,
+  instanceUrl: string,
+  value: string | undefined,
+): Promise<string | undefined> {
+  if (!value) return undefined;
+  if (/^https?:\/\//i.test(value)) return value;
+  if (!value.includes('/') && !value.includes('\\')) return value;
+
+  const result = await api.uploadComfyImage({ instanceUrl, localPath: value });
+  if (!result.success || !result.data) {
+    const err = result.error;
+    throw Object.assign(new Error(err?.message ?? 'Image upload failed'), {
+      code: err?.code ?? 'COMFY_UPLOAD_FAILED',
+      retryable: err?.retryable ?? false,
+      unknownOutcome: err?.unknownOutcome ?? false,
+    });
+  }
+  return result.data.filename;
+}
+
 export class ComfyUIAdapter implements RenderBackendAdapter {
   async validate(input: RenderRequest): Promise<void> {
     if (!input.workflowId) {
@@ -53,11 +81,19 @@ export class ComfyUIAdapter implements RenderBackendAdapter {
     const template = useWorkflowStore.getState().getTemplate(input.workflowId);
     if (!template) throw new Error(`Workflow template "${input.workflowId}" not found`);
 
+    // Upload any local image files to the ComfyUI instance before building the workflow —
+    // LoadImage nodes reference filenames already present in Comfy's input folder.
+    const [mainImageFilename, startFrameFilename, endFrameFilename] = await Promise.all([
+      resolveComfyImageFilename(api, instanceUrl, input.parameters.mainImageFilename as string | undefined),
+      resolveComfyImageFilename(api, instanceUrl, input.parameters.startFrameFilename as string | undefined),
+      resolveComfyImageFilename(api, instanceUrl, input.parameters.endFrameFilename as string | undefined),
+    ]);
+
     // Build the workflow with injected parameters
     const buildResult = buildComfyWorkflow(template, {
-      mainImageFilename: input.parameters.mainImageFilename as string | undefined,
-      startFrameFilename: input.parameters.startFrameFilename as string | undefined,
-      endFrameFilename: input.parameters.endFrameFilename as string | undefined,
+      mainImageFilename,
+      startFrameFilename,
+      endFrameFilename,
       seed: input.parameters.seed as number | undefined,
       motionPrompt: input.prompt,
       durationSeconds: input.parameters.durationSeconds as number | undefined,
@@ -126,11 +162,19 @@ export class ComfyUIAdapter implements RenderBackendAdapter {
     const assets: AssetRecord[] = [];
 
     for (const output of outputs) {
-      const ext = output.filename.split('.').pop() ?? 'mp4';
-      const destFilename = `${job.projectId}-${job.id}-${nanoid(6)}.${ext}`;
-      const destPath = `${job.parameters.mediaDir ?? '/tmp'}/${destFilename}`;
+      const ext = (output.filename.split('.').pop() ?? '').toLowerCase();
+      if (!ALLOWED_OUTPUT_EXTENSIONS.has(ext)) {
+        console.warn(`[comfyui-adapter] Skipping output with disallowed extension: ${output.filename}`);
+        continue;
+      }
 
-      const downloadResult = await api.downloadComfyOutput({ instanceUrl, viewUrl: output.viewUrl, destPath });
+      const downloadResult = await api.downloadComfyOutput({
+        instanceUrl,
+        viewUrl: output.viewUrl,
+        projectId: job.projectId,
+        jobId: job.id,
+        ext,
+      });
       if (!downloadResult.success || !downloadResult.data) continue;
 
       const kind = ext === 'mp4' || ext === 'webm' || ext === 'mov' ? 'video' : 'image';
@@ -139,7 +183,7 @@ export class ComfyUIAdapter implements RenderBackendAdapter {
         projectId: job.projectId,
         kind,
         role: 'video_result',
-        name: destFilename,
+        name: downloadResult.data.filename,
         uri: downloadResult.data.localPath,
         sourceJobId: job.id,
       });

@@ -83,7 +83,7 @@ declare global {
       uploadComfyImage: (input: { instanceUrl: string; localPath: string }) => Promise<{ success: boolean; data?: { filename: string; subfolder: string; type: string }; error?: RenderAPIError }>;
       submitComfyWorkflow: (input: { instanceUrl: string; workflowJson: Record<string, unknown> }) => Promise<{ success: boolean; data?: { promptId: string }; error?: RenderAPIError }>;
       getComfyTaskStatus: (input: { instanceUrl: string; promptId: string }) => Promise<{ success: boolean; data?: ComfyTaskStatusResult; error?: RenderAPIError }>;
-      downloadComfyOutput: (input: { instanceUrl: string; viewUrl: string; destPath: string }) => Promise<{ success: boolean; data?: { localPath: string; filename: string; sizeBytes: number }; error?: RenderAPIError }>;
+      downloadComfyOutput: (input: { instanceUrl: string; viewUrl: string; projectId: string; jobId: string; ext: string }) => Promise<{ success: boolean; data?: { localPath: string; filename: string; sizeBytes: number }; error?: RenderAPIError }>;
       cancelRenderJob: (input: { instanceUrl: string; promptId: string }) => Promise<{ success: boolean; error?: RenderAPIError }>;
       exportTimeline: (input: Record<string, unknown>) => Promise<{ success: boolean; data?: { outputPath: string }; error?: RenderAPIError }>;
       getCredentialStatus: (key: string) => Promise<{ success: boolean; data?: { key: string; isSet: boolean; isEncrypted: boolean }; error?: RenderAPIError }>;

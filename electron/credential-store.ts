@@ -58,19 +58,27 @@ export class CredentialStore {
     return this.canEncrypt;
   }
 
-  async save(key: CredentialKey, value: string): Promise<void> {
+  async save(key: CredentialKey, value: string, allowInsecure = false): Promise<void> {
     await ensureDir();
     const filename = path.join(getCredentialDir(), keyToFilename(key));
 
     if (this.canEncrypt) {
       const encrypted = safeStorage.encryptString(value);
       await fs.writeFile(filename, encrypted);
-    } else {
-      // Fallback: plaintext — flag clearly in the file with a header
-      // so it can be upgraded later
-      const data = JSON.stringify({ encrypted: false, value });
-      await fs.writeFile(filename, data, 'utf8');
+      return;
     }
+
+    if (!allowInsecure) {
+      throw new Error(
+        'Encryption is not available on this system; refusing to store the credential in plaintext. ' +
+          'Pass allowInsecure=true to explicitly permit an insecure fallback.',
+      );
+    }
+
+    // Explicit opt-in fallback: plaintext, clearly flagged so it can be
+    // detected and upgraded once encryption becomes available.
+    const data = JSON.stringify({ encrypted: false, _insecure: true, value });
+    await fs.writeFile(filename, data, 'utf8');
   }
 
   async load(key: CredentialKey): Promise<string | null> {

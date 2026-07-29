@@ -95,7 +95,7 @@ contextBridge.exposeInMainWorld('renderAPI', {
     ipcRenderer.invoke('render-comfy-submit-workflow', input),
   getComfyTaskStatus: (input: { instanceUrl: string; promptId: string }) =>
     ipcRenderer.invoke('render-comfy-get-task-status', input),
-  downloadComfyOutput: (input: { instanceUrl: string; viewUrl: string; destPath: string }) =>
+  downloadComfyOutput: (input: { instanceUrl: string; viewUrl: string; projectId: string; jobId: string; ext: string }) =>
     ipcRenderer.invoke('render-comfy-download-output', input),
   cancelRenderJob: (input: { instanceUrl: string; promptId: string }) =>
     ipcRenderer.invoke('render-cancel-task', input),
