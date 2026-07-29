@@ -5,6 +5,29 @@ import type { OpenExternalResult, UpdateCheckResult } from "./update";
 
 export {};
 
+interface RenderAPIError {
+  code: string;
+  message: string;
+  retryable: boolean;
+  unknownOutcome: boolean;
+  httpStatus?: number;
+}
+
+interface ComfyTaskOutput {
+  nodeId: string;
+  filename: string;
+  subfolder: string;
+  type: string;
+  viewUrl: string;
+}
+
+interface ComfyTaskStatusResult {
+  promptId: string;
+  state: 'running' | 'succeeded' | 'failed' | 'unknown';
+  outputs: ComfyTaskOutput[];
+  errorMessage?: string;
+}
+
 declare global {
   interface Window {
     ipcRenderer?: {
@@ -54,6 +77,18 @@ declare global {
       getCurrentVersion: () => Promise<string>;
       checkForUpdates: () => Promise<UpdateCheckResult>;
       openExternalLink: (url: string) => Promise<OpenExternalResult>;
+    };
+    renderAPI?: {
+      checkComfyHealth: (input: { instanceUrl: string }) => Promise<{ success: boolean; data?: { ok: boolean; systemStats?: Record<string, unknown> }; error?: RenderAPIError }>;
+      uploadComfyImage: (input: { instanceUrl: string; localPath: string }) => Promise<{ success: boolean; data?: { filename: string; subfolder: string; type: string }; error?: RenderAPIError }>;
+      submitComfyWorkflow: (input: { instanceUrl: string; workflowJson: Record<string, unknown> }) => Promise<{ success: boolean; data?: { promptId: string }; error?: RenderAPIError }>;
+      getComfyTaskStatus: (input: { instanceUrl: string; promptId: string }) => Promise<{ success: boolean; data?: ComfyTaskStatusResult; error?: RenderAPIError }>;
+      downloadComfyOutput: (input: { instanceUrl: string; viewUrl: string; destPath: string }) => Promise<{ success: boolean; data?: { localPath: string; filename: string; sizeBytes: number }; error?: RenderAPIError }>;
+      cancelRenderJob: (input: { instanceUrl: string; promptId: string }) => Promise<{ success: boolean; error?: RenderAPIError }>;
+      exportTimeline: (input: Record<string, unknown>) => Promise<{ success: boolean; data?: { outputPath: string }; error?: RenderAPIError }>;
+      getCredentialStatus: (key: string) => Promise<{ success: boolean; data?: { key: string; isSet: boolean; isEncrypted: boolean }; error?: RenderAPIError }>;
+      saveCredential: (key: string, value: string) => Promise<{ success: boolean; error?: RenderAPIError }>;
+      deleteCredential: (key: string) => Promise<{ success: boolean; error?: RenderAPIError }>;
     };
     imageHostUploader?: {
       upload: (payload: {

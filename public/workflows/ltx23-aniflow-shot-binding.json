@@ -1,0 +1,81 @@
+{
+  "name": "LTX-2.3 AniFlow 单分镜多图参考",
+  "version": "1.0.0",
+  "format": "api",
+  "workflowFile": "ltx23-aniflow-shot-api.json",
+  "bindings": {
+    "imageNodeId": "101",
+    "imageInputKey": "image",
+    "startFrameNodeId": "102",
+    "startFrameInputKey": "image",
+    "endFrameNodeId": "103",
+    "endFrameInputKey": "image",
+    "referenceImageBindingsJson": "[{\"nodeId\":\"104\",\"inputKey\":\"image\",\"role\":\"scene\",\"fallbackToMain\":true},{\"nodeId\":\"105\",\"inputKey\":\"image\",\"role\":\"location\",\"fallbackToMain\":true},{\"nodeId\":\"106\",\"inputKey\":\"image\",\"role\":\"character_reference\",\"fallbackToMain\":true}]",
+    "referenceImageNodeId": "",
+    "referenceImageInputKey": "image",
+    "seedNodeId": "37",
+    "seedInputKey": "noise_seed",
+    "motionNodeId": "71",
+    "motionInputKey": "text",
+    "durationNodeId": "136",
+    "durationInputKey": "value",
+    "subtitleNodeId": "",
+    "subtitleInputKey": ""
+  },
+  "imageSlots": [
+    {
+      "nodeId": "101",
+      "inputKey": "image",
+      "role": "main",
+      "required": true,
+      "purpose": "当前分镜的基础参考图；所有未选择的可选图片都回退到该图片。"
+    },
+    {
+      "nodeId": "102",
+      "inputKey": "image",
+      "role": "start_frame",
+      "required": false,
+      "fallbackRole": "main",
+      "purpose": "当前分镜首帧；连续镜头时等于上一个分镜尾帧，非连续镜头时由主图回退填充。"
+    },
+    {
+      "nodeId": "103",
+      "inputKey": "image",
+      "role": "end_frame",
+      "required": false,
+      "fallbackRole": "main",
+      "purpose": "当前分镜尾帧；用于控制镜头结束状态，非连续镜头时由主图回退填充。"
+    },
+    {
+      "nodeId": "104",
+      "inputKey": "image",
+      "role": "scene",
+      "required": false,
+      "fallbackRole": "main",
+      "purpose": "场景外观、光照和空间结构参考。"
+    },
+    {
+      "nodeId": "105",
+      "inputKey": "image",
+      "role": "location",
+      "required": false,
+      "fallbackRole": "main",
+      "purpose": "机位、位置关系和环境布局参考。"
+    },
+    {
+      "nodeId": "106",
+      "inputKey": "image",
+      "role": "character_reference",
+      "required": false,
+      "fallbackRole": "main",
+      "purpose": "角色外观身份参考；该节点作为额外参考输入保留，必要时可替换 image_5 的位置参考。"
+    }
+  ],
+  "notes": [
+    "由于原生 LTXVAddGuideMulti 只有 5 个图像槽位，工作流实际映射为：首帧、尾帧、场景、位置、角色参考。",
+    "主图节点 101 由 AniFlow 上传，并作为非连续镜头首尾帧以及所有缺失参考图的回退来源，因此只有主图是必需输入。",
+    "节点 106 直接接入 LTXVAddGuideMulti.image_5，角色参考缺失时由 AniFlow 自动复用主图；有角色参考时再替换为实际图片。",
+    "工作流只生成一个分镜视频；连续性判断、批量并发、镜头顺序、转场和最终音频由 AniFlow 外部处理。",
+    "工作流内保留静音/音频潜变量输出接口以兼容原 LTX-2.3 节点；最终成片不应使用此处的多镜头音频拼接。"
+  ]
+}

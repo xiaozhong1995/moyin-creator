@@ -85,6 +85,30 @@ contextBridge.exposeInMainWorld('appUpdater', {
   openExternalLink: (url: string) => ipcRenderer.invoke('app-updater-open-link', url),
 })
 
+// Render API — ComfyUI and export capabilities (T05)
+contextBridge.exposeInMainWorld('renderAPI', {
+  checkComfyHealth: (input: { instanceUrl: string }) =>
+    ipcRenderer.invoke('render-comfy-health', input),
+  uploadComfyImage: (input: { instanceUrl: string; localPath: string }) =>
+    ipcRenderer.invoke('render-comfy-upload-image', input),
+  submitComfyWorkflow: (input: { instanceUrl: string; workflowJson: Record<string, unknown> }) =>
+    ipcRenderer.invoke('render-comfy-submit-workflow', input),
+  getComfyTaskStatus: (input: { instanceUrl: string; promptId: string }) =>
+    ipcRenderer.invoke('render-comfy-get-task-status', input),
+  downloadComfyOutput: (input: { instanceUrl: string; viewUrl: string; destPath: string }) =>
+    ipcRenderer.invoke('render-comfy-download-output', input),
+  cancelRenderJob: (input: { instanceUrl: string; promptId: string }) =>
+    ipcRenderer.invoke('render-cancel-task', input),
+  exportTimeline: (input: Record<string, unknown>) =>
+    ipcRenderer.invoke('render-export-timeline', input),
+  getCredentialStatus: (key: string) =>
+    ipcRenderer.invoke('credential-status', key),
+  saveCredential: (key: string, value: string) =>
+    ipcRenderer.invoke('credential-save', key, value),
+  deleteCredential: (key: string) =>
+    ipcRenderer.invoke('credential-delete', key),
+})
+
 contextBridge.exposeInMainWorld('imageHostUploader', {
   upload: (payload: {
     provider: {

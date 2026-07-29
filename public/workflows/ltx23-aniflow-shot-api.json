@@ -1,0 +1,368 @@
+{
+  "101": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "aniflow-main.png"
+    }
+  },
+  "102": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "aniflow-main.png"
+    }
+  },
+  "103": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "aniflow-main.png"
+    }
+  },
+  "104": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "aniflow-main.png"
+    }
+  },
+  "105": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "aniflow-main.png"
+    }
+  },
+  "106": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "aniflow-main.png"
+    }
+  },
+  "132": {
+    "class_type": "PrimitiveFloat",
+    "inputs": {
+      "value": 24.0
+    }
+  },
+  "136": {
+    "class_type": "INTConstant",
+    "inputs": {
+      "value": 5
+    }
+  },
+  "133": {
+    "class_type": "SimpleMath+",
+    "inputs": {
+      "a": [
+        "136",
+        0
+      ],
+      "b": [
+        "132",
+        0
+      ],
+      "c": 0,
+      "value": "a * b + 1"
+    }
+  },
+  "144": {
+    "class_type": "CR Float To Integer",
+    "inputs": {
+      "_float": [
+        "132",
+        0
+      ]
+    }
+  },
+  "53": {
+    "class_type": "DualCLIPLoader",
+    "inputs": {
+      "clip_name1": "gemma_3_12B_it_fp8_e4m3fn.safetensors",
+      "clip_name2": "ltx-2.3_text_projection_bf16.safetensors",
+      "type": "ltxv",
+      "device": "default"
+    }
+  },
+  "71": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": [
+        "53",
+        0
+      ],
+      "text": "保持人物身份、脸型、发型、服装、颜色、场景结构和镜头构图稳定。\n{MOTION_PROMPT}\n连续运动自然，包含呼吸、发丝、衣物和环境的细微动态；严格按照当前分镜完成动作，不新增角色，不改变空间关系。"
+    }
+  },
+  "78": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": [
+        "53",
+        0
+      ],
+      "text": "画面闪烁，人物变形，额外肢体，错误手指，角色身份变化，服装变化，场景结构变化，构图漂移，错误透视，镜头抖动，模糊，低清晰度，过曝，欠曝，明显运动拖影，口型错位，字幕，水印，错误文字，新增角色，错误动作，非预期转场。"
+    }
+  },
+  "15": {
+    "class_type": "LTXVConditioning",
+    "inputs": {
+      "positive": [
+        "71",
+        0
+      ],
+      "negative": [
+        "78",
+        0
+      ],
+      "frame_rate": [
+        "132",
+        0
+      ]
+    }
+  },
+  "33": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "ltx-2.3-22b-distilled_transformer_only_fp8_input_scaled.safetensors",
+      "weight_dtype": "default"
+    }
+  },
+  "56": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "LTX23_video_vae_bf16.safetensors"
+    }
+  },
+  "60": {
+    "class_type": "VAELoaderKJ",
+    "inputs": {
+      "vae_name": "LTX23_audio_vae_bf16.safetensors",
+      "device": "main_device",
+      "weight_dtype": "bf16"
+    }
+  },
+  "98": {
+    "class_type": "EmptyLTXVLatentVideo",
+    "inputs": {
+      "width": 960,
+      "height": 544,
+      "length": [
+        "133",
+        0
+      ],
+      "batch_size": 1
+    }
+  },
+  "100": {
+    "class_type": "LTXVEmptyLatentAudio",
+    "inputs": {
+      "audio_vae": [
+        "60",
+        0
+      ],
+      "frames_number": [
+        "133",
+        0
+      ],
+      "frame_rate": [
+        "144",
+        0
+      ],
+      "batch_size": 1
+    }
+  },
+  "146": {
+    "class_type": "LTXVAddGuideMulti",
+    "inputs": {
+      "positive": [
+        "15",
+        0
+      ],
+      "negative": [
+        "15",
+        1
+      ],
+      "vae": [
+        "56",
+        0
+      ],
+      "latent": [
+        "98",
+        0
+      ],
+      "image_1": [
+        "102",
+        0
+      ],
+      "image_2": [
+        "103",
+        0
+      ],
+      "image_3": [
+        "104",
+        0
+      ],
+      "image_4": [
+        "105",
+        0
+      ],
+      "image_5": [
+        "106",
+        0
+      ]
+    }
+  },
+  "37": {
+    "class_type": "RandomNoise",
+    "inputs": {
+      "noise_seed": 123456789
+    }
+  },
+  "32": {
+    "class_type": "CFGGuider",
+    "inputs": {
+      "model": [
+        "33",
+        0
+      ],
+      "positive": [
+        "146",
+        0
+      ],
+      "negative": [
+        "146",
+        1
+      ],
+      "cfg": 1.0
+    }
+  },
+  "30": {
+    "class_type": "KSamplerSelect",
+    "inputs": {
+      "sampler_name": "euler_ancestral_cfg_pp"
+    }
+  },
+  "138": {
+    "class_type": "ManualSigmas",
+    "inputs": {
+      "sigmas": "1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.881203, 0.863321, 0.841251, 0.820089, 0.655, 0.381875, 0.0"
+    }
+  },
+  "147": {
+    "class_type": "LTXVConcatAVLatent",
+    "inputs": {
+      "video_latent": [
+        "146",
+        2
+      ],
+      "audio_latent": [
+        "100",
+        0
+      ]
+    }
+  },
+  "63": {
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {
+      "noise": [
+        "37",
+        0
+      ],
+      "guider": [
+        "32",
+        0
+      ],
+      "sampler": [
+        "30",
+        0
+      ],
+      "sigmas": [
+        "138",
+        0
+      ],
+      "latent_image": [
+        "147",
+        0
+      ]
+    }
+  },
+  "64": {
+    "class_type": "LTXVSeparateAVLatent",
+    "inputs": {
+      "av_latent": [
+        "63",
+        0
+      ]
+    }
+  },
+  "145": {
+    "class_type": "LTXVCropGuides",
+    "inputs": {
+      "positive": [
+        "146",
+        0
+      ],
+      "negative": [
+        "146",
+        1
+      ],
+      "latent": [
+        "64",
+        0
+      ]
+    }
+  },
+  "93": {
+    "class_type": "VAEDecodeTiled",
+    "inputs": {
+      "samples": [
+        "145",
+        2
+      ],
+      "vae": [
+        "56",
+        0
+      ],
+      "tile_size": 512,
+      "overlap": 64,
+      "temporal_size": 4096,
+      "temporal_overlap": 64
+    }
+  },
+  "65": {
+    "class_type": "LTXVAudioVAEDecode",
+    "inputs": {
+      "samples": [
+        "64",
+        1
+      ],
+      "audio_vae": [
+        "60",
+        0
+      ]
+    }
+  },
+  "79": {
+    "class_type": "VHS_VideoCombine",
+    "inputs": {
+      "images": [
+        "93",
+        0
+      ],
+      "audio": [
+        "65",
+        0
+      ],
+      "frame_rate": [
+        "132",
+        0
+      ],
+      "loop_count": 0,
+      "filename_prefix": "aniflow/shot",
+      "format": "video/h264-mp4",
+      "pingpong": false,
+      "save_output": true,
+      "pix_fmt": "yuv420p",
+      "crf": 19,
+      "save_metadata": true,
+      "trim_to_audio": false
+    }
+  }
+}

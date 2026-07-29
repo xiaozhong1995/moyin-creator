@@ -9,6 +9,7 @@ import http from 'node:http'
 import os from 'node:os'
 import packageMetadata from '../package.json'
 import type { AvailableUpdateInfo, OpenExternalResult, UpdateCheckResult, UpdateManifest } from '../src/types/update'
+import { registerRenderIpc } from './render-ipc'
 
 // electron-vite 构建后的目录结构
 //
@@ -1673,6 +1674,9 @@ protocol.registerSchemesAsPrivileged([{
 app.whenReady().then(() => {
   // Seed demo project on first run (before window creation)
   seedDemoProject()
+
+  // Register render IPC handlers (ComfyUI, credentials, timeline export)
+  registerRenderIpc()
 
   scheduleAutoClean()
   // Handle local-image:// protocol

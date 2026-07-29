@@ -1,0 +1,269 @@
+// Copyright (c) 2025 hotflow2024
+// Licensed under AGPL-3.0-or-later. See LICENSE for details.
+// Commercial licensing available. See COMMERCIAL_LICENSE.md.
+
+/**
+ * Render Job Store — T08
+ * Persistent, project-scoped generation job center.
+ * Covers image, video, character, scene, and ComfyUI jobs.
+ */
+
+import { create } from 'zustand';
+import { persist, createJSONStorage } from 'zustand/middleware';
+import { nanoid } from 'nanoid';
+import { createProjectScopedStorage } from '@/lib/project-storage';
+import type { GenerationJob, GenerationJobStatus, RenderBackend, GenerationJobType } from '@/lib/render/types';
+import { isTerminalStatus, isActiveStatus } from '@/lib/render/types';
+
+// ─────────────────────────────────────────────
+// Job creation input
+// ─────────────────────────────────────────────
+
+export interface CreateJobInput {
+  projectId: string;
+  shotId?: string;
+  type: GenerationJobType;
+  backend: RenderBackend;
+  providerId?: string;
+  modelId?: string;
+  workflowId?: string;
+  inputAssetIds?: string[];
+  prompt?: string;
+  negativePrompt?: string;
+  parameters?: Record<string, unknown>;
+  /** Custom dedup key; if not provided, one is computed */
+  dedupKey?: string;
+}
+
+// ─────────────────────────────────────────────
+// Job deduplication
+// ─────────────────────────────────────────────
+
+function computeDedupKey(input: CreateJobInput): string {
+  const parts = [
+    input.projectId,
+    input.shotId ?? '',
+    input.type,
+    input.backend,
+    input.providerId ?? '',
+    input.modelId ?? '',
+    input.workflowId ?? '',
+    (input.inputAssetIds ?? []).sort().join(','),
+    input.prompt ?? '',
+  ];
+  return parts.join('|');
+}
+
+// ─────────────────────────────────────────────
+// Store state
+// ─────────────────────────────────────────────
+
+interface RenderJobStoreState {
+  jobs: Record<string, GenerationJob>;
+
+  // CRUD
+  createJob: (input: CreateJobInput) => GenerationJob;
+  updateJob: (id: string, updates: Partial<GenerationJob>) => void;
+  getJob: (id: string) => GenerationJob | undefined;
+  removeJob: (id: string) => void;
+
+  // Queries
+  getJobsByProject: (projectId: string) => GenerationJob[];
+  getJobsByShot: (shotId: string) => GenerationJob[];
+  getActiveJobs: (projectId: string) => GenerationJob[];
+  getPendingReconciliation: (projectId: string) => GenerationJob[];
+  findDuplicate: (input: CreateJobInput) => GenerationJob | undefined;
+
+  // Lifecycle
+  markSubmitted: (id: string, remoteTaskId: string, instanceId?: string) => void;
+  markRunning: (id: string, progress?: number) => void;
+  markSucceeded: (id: string, outputAssetIds: string[]) => void;
+  markFailed: (id: string, errorCode: string, errorMessage: string, unknownOutcome?: boolean) => void;
+  markCancelled: (id: string) => void;
+  retry: (id: string) => GenerationJob;
+}
+
+// ─────────────────────────────────────────────
+// Store implementation
+// ─────────────────────────────────────────────
+
+export const useRenderJobStore = create<RenderJobStoreState>()(
+  persist(
+    (set, get) => ({
+      jobs: {},
+
+      createJob(input) {
+        const now = Date.now();
+        const job: GenerationJob = {
+          id: nanoid(),
+          projectId: input.projectId,
+          shotId: input.shotId,
+          type: input.type,
+          backend: input.backend,
+          providerId: input.providerId,
+          modelId: input.modelId,
+          workflowId: input.workflowId,
+          inputAssetIds: input.inputAssetIds ?? [],
+          outputAssetIds: [],
+          prompt: input.prompt,
+          negativePrompt: input.negativePrompt,
+          parameters: input.parameters ?? {},
+          status: 'queued',
+          progress: 0,
+          retryCount: 0,
+          unknownOutcome: false,
+          createdAt: now,
+          updatedAt: now,
+        };
+        set((s) => ({ jobs: { ...s.jobs, [job.id]: job } }));
+        return job;
+      },
+
+      updateJob(id, updates) {
+        set((s) => {
+          const existing = s.jobs[id];
+          if (!existing) return s;
+          return {
+            jobs: {
+              ...s.jobs,
+              [id]: { ...existing, ...updates, updatedAt: Date.now() },
+            },
+          };
+        });
+      },
+
+      getJob(id) {
+        return get().jobs[id];
+      },
+
+      removeJob(id) {
+        set((s) => {
+          const next = { ...s.jobs };
+          delete next[id];
+          return { jobs: next };
+        });
+      },
+
+      getJobsByProject(projectId) {
+        return Object.values(get().jobs).filter((j) => j.projectId === projectId);
+      },
+
+      getJobsByShot(shotId) {
+        return Object.values(get().jobs).filter((j) => j.shotId === shotId);
+      },
+
+      getActiveJobs(projectId) {
+        return Object.values(get().jobs).filter(
+          (j) => j.projectId === projectId && isActiveStatus(j.status),
+        );
+      },
+
+      getPendingReconciliation(projectId) {
+        return Object.values(get().jobs).filter(
+          (j) =>
+            j.projectId === projectId &&
+            (j.status === 'unknown' || j.unknownOutcome),
+        );
+      },
+
+      findDuplicate(input) {
+        const key = input.dedupKey ?? computeDedupKey(input);
+        return Object.values(get().jobs).find(
+          (j) =>
+            j.projectId === input.projectId &&
+            (j.status === 'submitted' || j.status === 'running' || j.status === 'succeeded') &&
+            (computeDedupKey({
+              projectId: j.projectId,
+              shotId: j.shotId,
+              type: j.type,
+              backend: j.backend,
+              providerId: j.providerId,
+              modelId: j.modelId,
+              workflowId: j.workflowId,
+              inputAssetIds: j.inputAssetIds,
+              prompt: j.prompt,
+              parameters: j.parameters,
+            }) === key),
+        );
+      },
+
+      markSubmitted(id, remoteTaskId, instanceId) {
+        get().updateJob(id, {
+          status: 'submitted',
+          remoteTaskId,
+          instanceId,
+          submittedAt: Date.now(),
+        });
+      },
+
+      markRunning(id, progress = 0) {
+        get().updateJob(id, { status: 'running', progress });
+      },
+
+      markSucceeded(id, outputAssetIds) {
+        get().updateJob(id, {
+          status: 'succeeded',
+          outputAssetIds,
+          progress: 100,
+          unknownOutcome: false,
+          completedAt: Date.now(),
+        });
+      },
+
+      markFailed(id, errorCode, errorMessage, unknownOutcome = false) {
+        get().updateJob(id, {
+          status: unknownOutcome ? 'unknown' : 'failed',
+          errorCode,
+          errorMessage,
+          unknownOutcome,
+          completedAt: unknownOutcome ? undefined : Date.now(),
+        });
+      },
+
+      markCancelled(id) {
+        get().updateJob(id, { status: 'cancelled', completedAt: Date.now() });
+      },
+
+      retry(id) {
+        const existing = get().getJob(id);
+        if (!existing) throw new Error(`Job ${id} not found`);
+
+        const newJob: GenerationJob = {
+          ...existing,
+          id: nanoid(),
+          status: 'queued',
+          progress: 0,
+          retryCount: existing.retryCount + 1,
+          outputAssetIds: [],
+          remoteTaskId: undefined,
+          instanceId: undefined,
+          errorCode: undefined,
+          errorMessage: undefined,
+          unknownOutcome: false,
+          submittedAt: undefined,
+          completedAt: undefined,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        };
+        set((s) => ({ jobs: { ...s.jobs, [newJob.id]: newJob } }));
+        return newJob;
+      },
+    }),
+    {
+      name: 'moyin-render-job-store',
+      storage: createJSONStorage(() => createProjectScopedStorage()),
+    },
+  ),
+);
+
+// ─────────────────────────────────────────────
+// Selectors
+// ─────────────────────────────────────────────
+
+export function selectJobsNeedingReconciliation(jobs: GenerationJob[]): GenerationJob[] {
+  return jobs.filter((j) => j.status === 'unknown' || j.unknownOutcome);
+}
+
+export function selectJobsForRecovery(jobs: GenerationJob[]): GenerationJob[] {
+  return jobs.filter((j) => j.status === 'submitted' || j.status === 'running' || j.status === 'unknown');
+}
