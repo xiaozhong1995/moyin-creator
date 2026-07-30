@@ -242,6 +242,8 @@ function safeVideoUri(raw) {
     try { decoded = decodeURIComponent(localMatch[1]); } catch { return null; }
     const components = decoded.split(/[/\\]/);
     if (components.some(isUnsafeUriComponent)) return null;
+    // Runtime resolver expects at least 2 path parts (projectId/filename pattern)
+    if (components.length < 2) return null;
     return raw;
   }
 
@@ -273,6 +275,24 @@ const projectsRoot = path.join(dataDir, '_p');
 if (!fs.existsSync(projectsRoot)) {
   console.log('[migrate] No _p/ directory found — nothing to migrate.');
   process.exit(0);
+}
+
+// Reject symlinked _p directory pointing outside dataDir
+try {
+  const stat = fs.lstatSync(projectsRoot);
+  if (stat.isSymbolicLink()) {
+    const target = fs.realpathSync(projectsRoot);
+    const canonicalDataDir = fs.realpathSync(dataDir);
+    if (target !== canonicalDataDir && !target.startsWith(canonicalDataDir + path.sep)) {
+      console.error('[migrate] Error: _p/ is a symlink pointing outside the data directory.');
+      console.error(`[migrate]   Target: ${target}`);
+      console.error(`[migrate]   Data dir: ${canonicalDataDir}`);
+      process.exit(1);
+    }
+  }
+} catch (err) {
+  console.error(`[migrate] Error checking _p/ directory: ${err instanceof Error ? err.message : String(err)}`);
+  process.exit(1);
 }
 
 // withFileTypes: Dirent.isDirectory() does NOT follow symlinks, preventing
