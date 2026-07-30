@@ -208,12 +208,31 @@ export function registerRenderIpc(): void {
         throw new Error('assetPathMap is required');
       }
 
-      const segments = input.segments as any[];
-      const audioTrack = input.audioTrack as any;
+      interface SegmentInput {
+        id: string;
+        assetId: string;
+        startMs: number;
+        endMs: number;
+        transition?: string;
+        shotId: string;
+        locked: boolean;
+        localUri?: string;
+      }
+
+      interface AudioTrackInput {
+        id: string;
+        projectId: string;
+        assetId: string;
+        localUri?: string;
+        durationMs: number;
+      }
+
+      const rawSegments = input.segments as SegmentInput[];
+      const audioTrack = input.audioTrack != null ? (input.audioTrack as AudioTrackInput) : undefined;
 
       // Validate each segment shape
-      for (let i = 0; i < segments.length; i++) {
-        const seg = segments[i];
+      for (let i = 0; i < rawSegments.length; i++) {
+        const seg = rawSegments[i];
         if (!seg || typeof seg !== 'object') {
           throw new Error(`Segment ${i}: not an object`);
         }
@@ -233,6 +252,10 @@ export function registerRenderIpc(): void {
           throw new Error(`Segment ${i}: transition must be a string if present`);
         }
       }
+
+      // Narrow to typed segments after validation
+      type ValidatedSegment = Omit<SegmentInput, 'transition'> & { transition?: import('../src/lib/render/types').TimelineTransition };
+      const segments = rawSegments as ValidatedSegment[];
 
       // Validate dimensions and fps (finite positive)
       const width = typeof input.width === 'number' && Number.isFinite(input.width) && input.width > 0 ? input.width : 1920;

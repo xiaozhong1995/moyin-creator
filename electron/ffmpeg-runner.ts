@@ -76,10 +76,10 @@ export function runFFmpeg(options: FFmpegRunOptions): Promise<FFmpegRunResult> {
     });
 
     let stderrData = '';
-    let stdoutData = '';
     let lastProgress: FFmpegProgress | null = null;
     let timeoutHandle: NodeJS.Timeout | null = null;
     let resolved = false;
+    let hasExited = false;
 
     const cleanup = (result: FFmpegRunResult) => {
       if (resolved) return;
@@ -88,8 +88,8 @@ export function runFFmpeg(options: FFmpegRunOptions): Promise<FFmpegRunResult> {
       resolve(result);
     };
 
-    proc.stdout?.on('data', (chunk) => {
-      stdoutData += chunk.toString();
+    proc.stdout?.on('data', (_chunk) => {
+      // stdout not used; ffmpeg writes output to the file
     });
 
     let progressBuffer = '';
@@ -105,9 +105,9 @@ export function runFFmpeg(options: FFmpegRunOptions): Promise<FFmpegRunResult> {
       progressBuffer = lines.pop() ?? ''; // Keep incomplete line in buffer
 
       for (const line of lines) {
-        // Machine format: out_time_ms=12345 or out_time=00:00:12.34
+        // Machine format: out_time_ms=<microseconds> or out_time=HH:MM:SS.ff
         const outTimeMsMatch = /^out_time_ms=(\d+)/.exec(line);
-        const outTimeMatch = /^out_time=([\d:\.]+)/.exec(line);
+        const outTimeMatch = /^out_time=([\d:.]+)/.exec(line);
         const frameMatch = /^frame=(\d+)/.exec(line);
         const fpsMatch = /^fps=([\d.]+)/.exec(line);
 
@@ -135,7 +135,7 @@ export function runFFmpeg(options: FFmpegRunOptions): Promise<FFmpegRunResult> {
         }
 
         // Also handle human-readable format (fallback for older ffmpeg or missing -progress)
-        const humanTimeMatch = /time=\s*([\d:\.]+)/.exec(line);
+        const humanTimeMatch = /time=([\d:.]+)/.exec(line);
         if (humanTimeMatch && lastProgress) {
           lastProgress.time = humanTimeMatch[1];
         }
@@ -155,13 +155,13 @@ export function runFFmpeg(options: FFmpegRunOptions): Promise<FFmpegRunResult> {
     });
 
     proc.on('close', (code) => {
+      hasExited = true;
       if (code === 0) {
         cleanup({ success: true, stderr: stderrData });
       } else {
-        // Extract a user-friendly error from stderr if possible
-        const errorLine = stderrData.split('\n').find(line =>
+        const errorLine = stderrData.split('\n').find((line) =>
           line.includes('Error') || line.includes('Invalid') || line.includes('failed')
-        ) || `FFmpeg exited with code ${code}`;
+        ) ?? `FFmpeg exited with code ${code}`;
 
         if (options.onError) options.onError(errorLine);
         cleanup({
@@ -172,21 +172,20 @@ export function runFFmpeg(options: FFmpegRunOptions): Promise<FFmpegRunResult> {
       }
     });
 
-    // Optional timeout with escalation to SIGKILL
+    // Optional timeout with SIGTERM → SIGKILL escalation
     if (options.timeoutMs) {
       timeoutHandle = setTimeout(() => {
-        if (resolved || proc.killed) return;
+        if (resolved) return;
 
         proc.kill('SIGTERM');
 
-        // Escalate to SIGKILL after 2 seconds if still alive
+        // Escalate to SIGKILL after 2 seconds if process has not exited
         const killTimeout = setTimeout(() => {
-          if (!proc.killed) {
+          if (!hasExited) {
             proc.kill('SIGKILL');
           }
         }, 2000);
 
-        // Clean up kill timeout if process exits normally
         proc.once('close', () => clearTimeout(killTimeout));
 
         cleanup({

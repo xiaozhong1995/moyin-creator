@@ -8,7 +8,7 @@
  * Handles: normalization, concat, transitions, audio mixing.
  */
 
-import type { TimelineSegment, TimelineTransition, AudioTrack } from '@/lib/render/types';
+import type { TimelineSegment, AudioTrack } from '@/lib/render/types';
 
 export interface ExportSpec {
   segments: TimelineSegment[];
@@ -27,6 +27,16 @@ export interface ExportSpec {
  */
 export function buildExportCommand(spec: ExportSpec): string[] {
   const args: string[] = [];
+
+  const supportedTransitions = new Set<string>(['cut', 'fade', 'dissolve', 'wipeleft', 'wiperight']);
+
+  // Validate all segment transitions up front, before building the filter graph
+  for (const seg of spec.segments) {
+    const t = seg.transition ?? 'cut';
+    if (!supportedTransitions.has(t)) {
+      throw new Error(`Unsupported transition type "${t}" on segment "${seg.id}". Supported: ${[...supportedTransitions].join(', ')}`);
+    }
+  }
 
   // Input video segments
   for (const seg of spec.segments) {
@@ -74,12 +84,6 @@ export function buildExportCommand(spec: ExportSpec): string[] {
       const transition = seg.transition ?? 'cut';
       const outLabel = `[vout${i}]`;
 
-      // Validate transition type
-      const supportedTransitions = ['cut', 'fade', 'dissolve', 'wipeleft', 'wiperight'];
-      if (!supportedTransitions.includes(transition)) {
-        throw new Error(`Unsupported transition type: ${transition}. Supported: ${supportedTransitions.join(', ')}`);
-      }
-
       if (transition === 'cut') {
         // No overlap for cut transitions - simple concat
         filterParts.push(`${prevLabel}${scaledLabel}concat=n=2:v=1:a=0${outLabel}`);
@@ -90,15 +94,7 @@ export function buildExportCommand(spec: ExportSpec): string[] {
         const duration = maxTransitionDur;
         const offset = accumulatedDuration - duration;
 
-        if (transition === 'fade') {
-          filterParts.push(`${prevLabel}${scaledLabel}xfade=transition=fade:duration=${duration}:offset=${offset}${outLabel}`);
-        } else if (transition === 'dissolve') {
-          filterParts.push(`${prevLabel}${scaledLabel}xfade=transition=dissolve:duration=${duration}:offset=${offset}${outLabel}`);
-        } else if (transition === 'wipeleft') {
-          filterParts.push(`${prevLabel}${scaledLabel}xfade=transition=wipeleft:duration=${duration}:offset=${offset}${outLabel}`);
-        } else if (transition === 'wiperight') {
-          filterParts.push(`${prevLabel}${scaledLabel}xfade=transition=wiperight:duration=${duration}:offset=${offset}${outLabel}`);
-        }
+        filterParts.push(`${prevLabel}${scaledLabel}xfade=transition=${transition}:duration=${duration}:offset=${offset}${outLabel}`);
 
         // Update accumulated duration: previous + new segment - overlap
         accumulatedDuration += segDurationSec - duration;

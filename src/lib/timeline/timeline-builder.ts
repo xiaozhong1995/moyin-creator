@@ -13,6 +13,8 @@ import { nanoid } from 'nanoid';
 export interface ShotForTimeline {
   shotId: string;
   videoAssetId: string | undefined;
+  /** Resolved local URI for the video file. */
+  videoLocalUri?: string;
   durationMs: number;
   locked: boolean;
   transition?: TimelineSegment['transition'];
@@ -32,6 +34,7 @@ export function buildSegmentsFromShots(shots: ShotForTimeline[]): TimelineSegmen
       id: nanoid(),
       shotId: shot.shotId,
       assetId: shot.videoAssetId,
+      localUri: shot.videoLocalUri,
       startMs: cursor,
       endMs: cursor + shot.durationMs,
       transition: shot.transition,

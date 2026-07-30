@@ -174,6 +174,8 @@ export interface AudioTrack {
   id: string;
   projectId: string;
   assetId: string;
+  /** Resolved local path or local-image:// URI for the audio file; used by export. */
+  localUri?: string;
   durationMs: number;
   sampleRate?: number;
   channels?: number;
@@ -195,6 +197,8 @@ export interface TimelineSegment {
   id: string;
   shotId: string;
   assetId: string;
+  /** Resolved local path or local-image:// URI for the video file; used by export. */
+  localUri?: string;
   startMs: number;
   endMs: number;
   transition?: TimelineTransition;

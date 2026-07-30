@@ -113,6 +113,7 @@ export async function importAudioFile(
     id: nanoid(),
     projectId,
     assetId,
+    localUri: archivedPath,
     durationMs,
   };
 

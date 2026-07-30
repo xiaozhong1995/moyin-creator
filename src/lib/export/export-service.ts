@@ -5,16 +5,15 @@
 /**
  * Export service — T17
  * Validates timeline and exports final video via FFmpeg runner.
+ * Uses localUri embedded in TimelineSegment/AudioTrack (no separate asset store needed).
  */
 
-import type { TimelineProject, AssetRecord } from '@/lib/render/types';
+import type { TimelineProject } from '@/lib/render/types';
 import type { TimelineValidationError } from '@/lib/timeline/timeline-builder';
 import { validateTimeline } from '@/lib/timeline/timeline-builder';
 
 export interface TimelineExportInput {
   timeline: TimelineProject;
-  /** Map assetId → AssetRecord for resolving local paths */
-  assets: Map<string, AssetRecord>;
   /** Desired output path */
   outputPath: string;
 }
@@ -27,51 +26,33 @@ export interface TimelineExportResult {
 
 /**
  * Validates a timeline before export.
- * Returns errors that block export, or an empty array if valid.
- * Checks: segment asset IDs exist, asset records have valid localUri, audio asset if present.
+ * Checks: segments present, each segment has a localUri, audio track has localUri if present.
  */
 export function validateTimelineForExport(
   timeline: TimelineProject,
-  assets: Map<string, AssetRecord>,
 ): TimelineValidationError[] {
   const errors: TimelineValidationError[] = [];
 
-  // First check asset IDs are registered
-  const assetIds = new Set(assets.keys());
-  errors.push(...validateTimeline(timeline, assetIds));
+  // Check basic segment validity (non-empty, positive durations, known assetIds)
+  errors.push(...validateTimeline(timeline, new Set(timeline.segments.map((s) => s.assetId))));
 
-  // Then validate that each asset record has a usable localUri
+  // Check each segment has a resolvable localUri
   for (const seg of timeline.segments) {
-    const asset = assets.get(seg.assetId);
-    if (!asset) {
+    if (!seg.localUri || !seg.localUri.trim()) {
       errors.push({
         type: 'missing_asset',
-        message: `Segment ${seg.id}: asset ${seg.assetId} not found in asset map`,
-        segmentId: seg.id,
-      });
-    } else if (!asset.localUri || typeof asset.localUri !== 'string' || !asset.localUri.trim()) {
-      errors.push({
-        type: 'missing_asset',
-        message: `Segment ${seg.id}: asset ${seg.assetId} has no valid localUri`,
+        message: `Segment "${seg.id}": video file not available (no local URI). Re-generate or re-link the video.`,
         segmentId: seg.id,
       });
     }
   }
 
-  // Validate audio track asset if present
-  if (timeline.audioTrack) {
-    const audioAsset = assets.get(timeline.audioTrack.assetId);
-    if (!audioAsset) {
-      errors.push({
-        type: 'missing_asset',
-        message: `Audio track: asset ${timeline.audioTrack.assetId} not found in asset map`,
-      });
-    } else if (!audioAsset.localUri || typeof audioAsset.localUri !== 'string' || !audioAsset.localUri.trim()) {
-      errors.push({
-        type: 'missing_asset',
-        message: `Audio track: asset ${timeline.audioTrack.assetId} has no valid localUri`,
-      });
-    }
+  // Check audio track has a resolvable localUri if present
+  if (timeline.audioTrack && (!timeline.audioTrack.localUri || !timeline.audioTrack.localUri.trim())) {
+    errors.push({
+      type: 'missing_asset',
+      message: 'Audio track has no local URI. Re-import the audio file.',
+    });
   }
 
   return errors;
@@ -79,7 +60,7 @@ export function validateTimelineForExport(
 
 /**
  * Exports a timeline to a video file via the Main process FFmpeg runner.
- * Assumes validation has already passed.
+ * Resolves local-image://, local-video://, and absolute URIs through IPC.
  */
 export async function exportTimelineVideo(
   input: TimelineExportInput,
@@ -88,37 +69,33 @@ export async function exportTimelineVideo(
     return { success: false, error: 'renderAPI not available' };
   }
 
-  const { timeline, assets, outputPath } = input;
+  const { timeline, outputPath } = input;
 
-  // Build assetPathMap for FFmpeg
+  // Resolve all segment asset URIs to absolute paths
   const assetPathMap: Record<string, string> = {};
   for (const seg of timeline.segments) {
-    const asset = assets.get(seg.assetId);
-    if (!asset || !asset.localUri) {
-      return { success: false, error: `Asset not found or has no localUri: ${seg.assetId}` };
+    if (!seg.localUri) {
+      return { success: false, error: `Segment "${seg.id}" has no localUri` };
     }
-    // Resolve local-image://, local-video://, file:// URIs to absolute paths via IPC
-    const resolvedPath = await window.renderAPI.resolveLocalUri(asset.localUri);
+    const resolvedPath = await window.renderAPI.resolveLocalUri(seg.localUri);
     if (!resolvedPath.success || !resolvedPath.data) {
-      return { success: false, error: `Failed to resolve asset URI: ${asset.localUri}` };
+      return { success: false, error: `Failed to resolve video URI for segment "${seg.id}": ${seg.localUri}` };
     }
     assetPathMap[seg.assetId] = resolvedPath.data;
   }
 
-  // Include audio asset if present
+  // Resolve audio track URI if present
   if (timeline.audioTrack) {
-    const audioAsset = assets.get(timeline.audioTrack.assetId);
-    if (!audioAsset || !audioAsset.localUri) {
-      return { success: false, error: `Audio track asset not found or has no localUri: ${timeline.audioTrack.assetId}` };
+    if (!timeline.audioTrack.localUri) {
+      return { success: false, error: 'Audio track has no localUri' };
     }
-    const resolvedPath = await window.renderAPI.resolveLocalUri(audioAsset.localUri);
+    const resolvedPath = await window.renderAPI.resolveLocalUri(timeline.audioTrack.localUri);
     if (!resolvedPath.success || !resolvedPath.data) {
-      return { success: false, error: `Failed to resolve audio asset URI: ${audioAsset.localUri}` };
+      return { success: false, error: `Failed to resolve audio URI: ${timeline.audioTrack.localUri}` };
     }
     assetPathMap[timeline.audioTrack.assetId] = resolvedPath.data;
   }
 
-  // Call IPC
   const result = await window.renderAPI.exportTimeline({
     segments: timeline.segments,
     audioTrack: timeline.audioTrack,
