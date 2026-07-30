@@ -7,7 +7,7 @@
  * Assembles shots, audio, and subtitles into a unified TimelineProject.
  */
 
-import type { TimelineProject, TimelineSegment, AudioTrack, SubtitleCue } from '@/lib/render/types';
+import type { TimelineProject, TimelineSegment } from '@/lib/render/types';
 import { nanoid } from 'nanoid';
 
 export interface ShotForTimeline {

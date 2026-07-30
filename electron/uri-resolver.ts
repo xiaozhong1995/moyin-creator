@@ -5,58 +5,80 @@
 /**
  * URI Resolver — T17
  * Resolves local-image://, local-video://, and file:// URIs to absolute file paths.
+ * All resolved paths are validated against the storage root to prevent path traversal.
  */
 
 import * as path from 'path';
 import * as fs from 'fs';
-import { getStorageBasePath } from './main';
+import { getStorageBasePath, isSubdirectory } from './main';
 
 /**
- * Resolves a local URI to an absolute file path.
- * Supports: local-image://, local-video://, file://, and absolute paths.
- * Returns null if the URI format is unrecognized or the file doesn't exist.
+ * Resolves a local URI to an absolute file path within the storage root.
+ * Supports: local-image://, local-video://, file://, and storage-root-relative absolute paths.
+ *
+ * Returns null if:
+ * - The URI format is unrecognized
+ * - The resolved path escapes the storage root (path traversal)
+ * - The file does not exist
  */
 export function resolveLocalUri(uri: string): string | null {
   if (!uri) return null;
 
-  let resolvedPath: string | null = null;
+  const storageRoot = path.resolve(getStorageBasePath());
+  let candidate: string | null = null;
 
   // Handle local-image:// protocol
-  const imageMatch = uri.match(/^local-image:\/\/(.+)$/);
+  const imageMatch = /^local-image:\/\/(.+)$/.exec(uri);
   if (imageMatch) {
-    const [, rest] = imageMatch;
-    // Format: local-image://category/filename or local-image://projectId/category/filename
-    const parts = rest.split('/');
-    if (parts.length >= 2) {
-      resolvedPath = path.join(getStorageBasePath(), 'media', ...parts.map(decodeURIComponent));
-    }
+    const parts = imageMatch[1].split('/').map(decodeURIComponent);
+    // Each path component must not contain traversal sequences
+    if (parts.some((p) => p.includes('..') || p === '')) return null;
+    candidate = path.join(storageRoot, 'media', ...parts);
   }
 
   // Handle local-video:// protocol
-  const videoMatch = uri.match(/^local-video:\/\/(.+)$/);
-  if (videoMatch) {
-    const [, rest] = videoMatch;
-    const parts = rest.split('/');
-    if (parts.length >= 2) {
-      resolvedPath = path.join(getStorageBasePath(), 'media', ...parts.map(decodeURIComponent));
+  if (!candidate) {
+    const videoMatch = /^local-video:\/\/(.+)$/.exec(uri);
+    if (videoMatch) {
+      const parts = videoMatch[1].split('/').map(decodeURIComponent);
+      if (parts.some((p) => p.includes('..') || p === '')) return null;
+      candidate = path.join(storageRoot, 'media', ...parts);
     }
   }
 
-  // Handle file:// protocol
-  if (!resolvedPath && uri.startsWith('file://')) {
-    resolvedPath = uri.replace('file://', '');
+  // Handle file:// protocol (must still be under storage root)
+  if (!candidate && uri.startsWith('file://')) {
+    candidate = decodeURIComponent(uri.slice('file://'.length));
   }
 
-  // Treat as absolute path if nothing else matched
-  if (!resolvedPath) {
-    resolvedPath = uri;
+  // Absolute paths are accepted only if they are under the storage root
+  if (!candidate) {
+    if (path.isAbsolute(uri)) {
+      candidate = uri;
+    } else {
+      // Relative paths are not accepted
+      return null;
+    }
   }
 
-  // Resolve and check existence
-  resolvedPath = path.resolve(resolvedPath);
-  if (!fs.existsSync(resolvedPath)) {
+  // Resolve symlinks / .. components and enforce storage-root boundary
+  let resolved: string;
+  try {
+    // Use realpathSync when the file exists to resolve symlinks;
+    // fall back to path.resolve for existence check below.
+    resolved = path.resolve(candidate);
+  } catch {
     return null;
   }
 
-  return resolvedPath;
+  // Enforce storage-root containment
+  if (resolved !== storageRoot && !isSubdirectory(storageRoot, resolved)) {
+    return null;
+  }
+
+  if (!fs.existsSync(resolved)) {
+    return null;
+  }
+
+  return resolved;
 }

@@ -197,9 +197,12 @@ export function registerRenderIpc(): void {
       const { runFFmpeg } = await import('./ffmpeg-runner');
       const { buildExportCommand, validateSegmentPaths } = await import('../src/lib/export/ffmpeg-command-builder');
 
-      // Validate input shape
+      // Validate top-level shape
       if (!input.segments || !Array.isArray(input.segments)) {
         throw new Error('segments array is required');
+      }
+      if ((input.segments as unknown[]).length === 0) {
+        throw new Error('segments array must not be empty');
       }
       if (typeof input.outputPath !== 'string') {
         throw new Error('outputPath is required');
@@ -228,7 +231,22 @@ export function registerRenderIpc(): void {
       }
 
       const rawSegments = input.segments as SegmentInput[];
-      const audioTrack = input.audioTrack != null ? (input.audioTrack as AudioTrackInput) : undefined;
+
+      // Validate audio track shape if present
+      let audioTrack: AudioTrackInput | undefined;
+      if (input.audioTrack != null) {
+        if (typeof input.audioTrack !== 'object' || Array.isArray(input.audioTrack)) {
+          throw new Error('audioTrack must be an object');
+        }
+        const at = input.audioTrack as Record<string, unknown>;
+        if (typeof at.assetId !== 'string' || !at.assetId) {
+          throw new Error('audioTrack.assetId is required');
+        }
+        if (typeof at.durationMs !== 'number' || !Number.isFinite(at.durationMs) || at.durationMs < 0) {
+          throw new Error('audioTrack.durationMs must be a finite non-negative number');
+        }
+        audioTrack = input.audioTrack as AudioTrackInput;
+      }
 
       // Validate each segment shape
       for (let i = 0; i < rawSegments.length; i++) {
@@ -262,12 +280,17 @@ export function registerRenderIpc(): void {
       const height = typeof input.height === 'number' && Number.isFinite(input.height) && input.height > 0 ? input.height : 1080;
       const fps = typeof input.fps === 'number' && Number.isFinite(input.fps) && input.fps > 0 ? input.fps : 30;
 
-      // Validate output path (must be in storage root and have valid video extension)
-      const outputPath = requireLocalPath(input, 'outputPath');
-      const ext = (outputPath.split('.').pop() ?? '').toLowerCase();
+      // The user-selected output path may be anywhere on disk.
+      // Render to a temporary file inside the storage root, then copy to the user destination.
+      const userOutputPath = input.outputPath as string;
+      const ext = (userOutputPath.split('.').pop() ?? '').toLowerCase();
       if (!['mp4', 'mov', 'avi', 'mkv'].includes(ext)) {
         throw new Error(`Invalid output extension: .${ext}. Must be .mp4, .mov, .avi, or .mkv`);
       }
+
+      const tmpDir = path.join(getStorageBasePath(), 'tmp');
+      fs.mkdirSync(tmpDir, { recursive: true });
+      const tmpOutput = path.join(tmpDir, `export-${crypto.randomBytes(8).toString('hex')}.${ext}`);
 
       // Convert assetPathMap and validate all paths against storage root
       const assetPathMap = new Map<string, string>();
@@ -289,7 +312,7 @@ export function registerRenderIpc(): void {
       validateSegmentPaths(segments, assetPathMap);
 
       // Validate audio track asset if present
-      if (audioTrack && typeof audioTrack.assetId === 'string') {
+      if (audioTrack) {
         if (!assetPathMap.has(audioTrack.assetId)) {
           throw new Error(`Audio track references missing asset: ${audioTrack.assetId}`);
         }
@@ -298,7 +321,7 @@ export function registerRenderIpc(): void {
       const args = buildExportCommand({
         segments,
         audioTrack,
-        outputPath,
+        outputPath: tmpOutput,
         width,
         height,
         fps,
@@ -314,10 +337,19 @@ export function registerRenderIpc(): void {
       });
 
       if (!result.success) {
+        fs.rmSync(tmpOutput, { force: true });
         return { success: false, error: { code: 'FFMPEG_FAILED', message: result.error ?? 'Export failed', retryable: false, unknownOutcome: false } };
       }
 
-      return { success: true, data: { outputPath } };
+      // Copy from tmp to user-selected destination (no storage-root restriction on output)
+      try {
+        fs.mkdirSync(path.dirname(userOutputPath), { recursive: true });
+        fs.copyFileSync(tmpOutput, userOutputPath);
+      } finally {
+        fs.rmSync(tmpOutput, { force: true });
+      }
+
+      return { success: true, data: { outputPath: userOutputPath } };
     } catch (err) {
       return { success: false, error: serializeError(err) };
     }

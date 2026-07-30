@@ -72,7 +72,7 @@ export async function importAudioFile(
   const api = requireAudioAPI();
 
   // If no file is given, prompt via the native dialog
-  let targetFile = file ?? null;
+  const targetFile = file ?? null;
   let nativePath: string | null = null;
 
   if (!targetFile) {

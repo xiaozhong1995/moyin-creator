@@ -88,7 +88,7 @@ export function runFFmpeg(options: FFmpegRunOptions): Promise<FFmpegRunResult> {
       resolve(result);
     };
 
-    proc.stdout?.on('data', (_chunk) => {
+    proc.stdout?.on('data', () => {
       // stdout not used; ffmpeg writes output to the file
     });
 
