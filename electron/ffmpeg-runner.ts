@@ -83,22 +83,57 @@ export function runFFmpeg(options: FFmpegRunOptions): Promise<FFmpegRunResult> {
       stdoutData += chunk.toString();
     });
 
+    let progressBuffer = '';
+
     proc.stderr?.on('data', (chunk) => {
       const text = chunk.toString();
       stderrData += text;
+      progressBuffer += text;
 
-      // Parse progress from stderr (ffmpeg outputs progress as "frame=... fps=... time=...")
-      const frameMatch = /frame=\s*(\d+)/.exec(text);
-      const fpsMatch = /fps=\s*([\d.]+)/.exec(text);
-      const timeMatch = /time=\s*([\d:\.]+)/.exec(text);
+      // Parse progress from stderr
+      // When `-progress pipe:2` is used, ffmpeg emits key=value pairs line-by-line
+      const lines = progressBuffer.split('\n');
+      progressBuffer = lines.pop() ?? ''; // Keep incomplete line in buffer
 
-      if (frameMatch || fpsMatch || timeMatch) {
-        lastProgress = {
-          frame: frameMatch ? parseInt(frameMatch[1], 10) : (lastProgress?.frame ?? 0),
-          fps: fpsMatch ? parseFloat(fpsMatch[1]) : (lastProgress?.fps ?? 0),
-          time: timeMatch ? timeMatch[1] : (lastProgress?.time ?? '00:00:00.00'),
-        };
-        if (options.onProgress) options.onProgress(lastProgress);
+      for (const line of lines) {
+        // Machine format: out_time_ms=12345 or out_time=00:00:12.34
+        const outTimeMsMatch = /^out_time_ms=(\d+)/.exec(line);
+        const outTimeMatch = /^out_time=([\d:\.]+)/.exec(line);
+        const frameMatch = /^frame=(\d+)/.exec(line);
+        const fpsMatch = /^fps=([\d.]+)/.exec(line);
+
+        if (outTimeMsMatch) {
+          const ms = parseInt(outTimeMsMatch[1], 10);
+          const totalSec = ms / 1000000;
+          const h = Math.floor(totalSec / 3600);
+          const m = Math.floor((totalSec % 3600) / 60);
+          const s = totalSec % 60;
+          lastProgress = lastProgress ?? { frame: 0, fps: 0, time: '00:00:00.00' };
+          lastProgress.time = `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${s.toFixed(2).padStart(5, '0')}`;
+        } else if (outTimeMatch) {
+          lastProgress = lastProgress ?? { frame: 0, fps: 0, time: '00:00:00.00' };
+          lastProgress.time = outTimeMatch[1];
+        }
+
+        if (frameMatch) {
+          lastProgress = lastProgress ?? { frame: 0, fps: 0, time: '00:00:00.00' };
+          lastProgress.frame = parseInt(frameMatch[1], 10);
+        }
+
+        if (fpsMatch) {
+          lastProgress = lastProgress ?? { frame: 0, fps: 0, time: '00:00:00.00' };
+          lastProgress.fps = parseFloat(fpsMatch[1]);
+        }
+
+        // Also handle human-readable format (fallback for older ffmpeg or missing -progress)
+        const humanTimeMatch = /time=\s*([\d:\.]+)/.exec(line);
+        if (humanTimeMatch && lastProgress) {
+          lastProgress.time = humanTimeMatch[1];
+        }
+
+        if (lastProgress && options.onProgress) {
+          options.onProgress(lastProgress);
+        }
       }
     });
 
@@ -110,7 +145,14 @@ export function runFFmpeg(options: FFmpegRunOptions): Promise<FFmpegRunResult> {
       });
     });
 
+    let timeoutHandle: NodeJS.Timeout | null = null;
+    let resolved = false;
+
     proc.on('close', (code) => {
+      if (resolved) return;
+      resolved = true;
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+
       if (code === 0) {
         resolve({ success: true, stderr: stderrData });
       } else {
@@ -128,17 +170,29 @@ export function runFFmpeg(options: FFmpegRunOptions): Promise<FFmpegRunResult> {
       }
     });
 
-    // Optional timeout
+    // Optional timeout with escalation to SIGKILL
     if (options.timeoutMs) {
-      setTimeout(() => {
-        if (!proc.killed) {
-          proc.kill('SIGTERM');
-          resolve({
-            success: false,
-            error: `FFmpeg timeout after ${options.timeoutMs}ms`,
-            stderr: stderrData,
-          });
-        }
+      timeoutHandle = setTimeout(() => {
+        if (resolved || proc.killed) return;
+        resolved = true;
+
+        proc.kill('SIGTERM');
+
+        // Escalate to SIGKILL after 2 seconds if still alive
+        const killTimeout = setTimeout(() => {
+          if (!proc.killed) {
+            proc.kill('SIGKILL');
+          }
+        }, 2000);
+
+        // Clean up kill timeout if process exits normally
+        proc.once('close', () => clearTimeout(killTimeout));
+
+        resolve({
+          success: false,
+          error: `FFmpeg timeout after ${options.timeoutMs}ms`,
+          stderr: stderrData,
+        });
       }, options.timeoutMs);
     }
   });

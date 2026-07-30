@@ -28,13 +28,53 @@ export interface TimelineExportResult {
 /**
  * Validates a timeline before export.
  * Returns errors that block export, or an empty array if valid.
+ * Checks: segment asset IDs exist, asset records have valid localUri, audio asset if present.
  */
 export function validateTimelineForExport(
   timeline: TimelineProject,
   assets: Map<string, AssetRecord>,
 ): TimelineValidationError[] {
+  const errors: TimelineValidationError[] = [];
+
+  // First check asset IDs are registered
   const assetIds = new Set(assets.keys());
-  return validateTimeline(timeline, assetIds);
+  errors.push(...validateTimeline(timeline, assetIds));
+
+  // Then validate that each asset record has a usable localUri
+  for (const seg of timeline.segments) {
+    const asset = assets.get(seg.assetId);
+    if (!asset) {
+      errors.push({
+        type: 'missing_asset',
+        message: `Segment ${seg.id}: asset ${seg.assetId} not found in asset map`,
+        segmentId: seg.id,
+      });
+    } else if (!asset.localUri || typeof asset.localUri !== 'string' || !asset.localUri.trim()) {
+      errors.push({
+        type: 'missing_asset',
+        message: `Segment ${seg.id}: asset ${seg.assetId} has no valid localUri`,
+        segmentId: seg.id,
+      });
+    }
+  }
+
+  // Validate audio track asset if present
+  if (timeline.audioTrack) {
+    const audioAsset = assets.get(timeline.audioTrack.assetId);
+    if (!audioAsset) {
+      errors.push({
+        type: 'missing_asset',
+        message: `Audio track: asset ${timeline.audioTrack.assetId} not found in asset map`,
+      });
+    } else if (!audioAsset.localUri || typeof audioAsset.localUri !== 'string' || !audioAsset.localUri.trim()) {
+      errors.push({
+        type: 'missing_asset',
+        message: `Audio track: asset ${timeline.audioTrack.assetId} has no valid localUri`,
+      });
+    }
+  }
+
+  return errors;
 }
 
 /**
@@ -63,9 +103,10 @@ export async function exportTimelineVideo(
   // Include audio asset if present
   if (timeline.audioTrack) {
     const audioAsset = assets.get(timeline.audioTrack.assetId);
-    if (audioAsset && audioAsset.localUri) {
-      assetPathMap[timeline.audioTrack.assetId] = audioAsset.localUri;
+    if (!audioAsset || !audioAsset.localUri) {
+      return { success: false, error: `Audio track asset not found or has no localUri: ${timeline.audioTrack.assetId}` };
     }
+    assetPathMap[timeline.audioTrack.assetId] = audioAsset.localUri;
   }
 
   // Call IPC

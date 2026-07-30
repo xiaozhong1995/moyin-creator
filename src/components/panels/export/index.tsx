@@ -38,6 +38,7 @@ import {
   type ExportProgress,
 } from "@/lib/script/export-service";
 import { toast } from "sonner";
+import { TimelineExportButton } from "./timeline-export-button";
 
 export function ExportView() {
   const { activeProject } = useProjectStore();
@@ -374,6 +375,15 @@ export function ExportView() {
                   可导出: {directorStats.imagesReady} 张首帧 · {directorStats.videosReady} 个视频{directorStats.endFramesReady > 0 ? ` · ${directorStats.endFramesReady} 张尾帧` : ''}
                 </div>
               )}
+            </div>
+
+            {/* Timeline Export Section (T17) */}
+            <div className="bg-card border border-border rounded-xl p-6 shadow-lg">
+              <h3 className="text-lg font-bold text-foreground mb-4 flex items-center gap-2">
+                <FileVideo className="w-5 h-5 text-primary" />
+                Timeline Export (FFmpeg)
+              </h3>
+              <TimelineExportButton />
             </div>
 
             {/* Secondary Options */}

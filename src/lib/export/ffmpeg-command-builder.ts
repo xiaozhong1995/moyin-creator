@@ -23,7 +23,7 @@ export interface ExportSpec {
 
 /**
  * Build ffmpeg args for exporting a timeline.
- * Uses concat demuxer for simple cut transitions, filter_complex for fades/dissolves.
+ * Uses concat demuxer for simple cut transitions, filter_complex for fades/dissolves/wipes.
  */
 export function buildExportCommand(spec: ExportSpec): string[] {
   const args: string[] = [];
@@ -51,38 +51,50 @@ export function buildExportCommand(spec: ExportSpec): string[] {
   const needsFilterComplex = spec.segments.some(s => s.transition && s.transition !== 'cut');
 
   if (needsFilterComplex) {
-    // Build filter_complex for transitions
+    // Build filter_complex for transitions with accurate offset tracking
     const filterParts: string[] = [];
     let prevLabel = '';
+    let accumulatedDuration = 0; // Track output duration after transitions
 
     for (let i = 0; i < spec.segments.length; i++) {
       const seg = spec.segments[i];
       const inputLabel = `[${i}:v]`;
       const scaledLabel = `[v${i}]`;
+      const segDurationSec = (seg.endMs - seg.startMs) / 1000;
 
       // Scale and pad each input to target resolution
       filterParts.push(`${inputLabel}scale=${spec.width}:${spec.height}:force_original_aspect_ratio=decrease,pad=${spec.width}:${spec.height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${spec.fps}${scaledLabel}`);
 
       if (i === 0) {
         prevLabel = scaledLabel;
+        accumulatedDuration = segDurationSec;
         continue;
       }
 
       const transition = seg.transition ?? 'cut';
-      const duration = 0.5; // Transition duration in seconds
+      // Clamp transition duration to avoid negative offsets
+      const maxTransitionDur = Math.min(0.5, segDurationSec * 0.9, accumulatedDuration * 0.9);
+      const duration = maxTransitionDur;
       const outLabel = `[vout${i}]`;
 
-      if (transition === 'fade' || transition === 'dissolve') {
-        filterParts.push(`${prevLabel}${scaledLabel}xfade=transition=fade:duration=${duration}:offset=${(seg.startMs - duration * 1000) / 1000}${outLabel}`);
+      // Offset is the point in the FIRST input stream where the transition begins
+      const offset = accumulatedDuration - duration;
+
+      if (transition === 'fade') {
+        filterParts.push(`${prevLabel}${scaledLabel}xfade=transition=fade:duration=${duration}:offset=${offset}${outLabel}`);
+      } else if (transition === 'dissolve') {
+        filterParts.push(`${prevLabel}${scaledLabel}xfade=transition=dissolve:duration=${duration}:offset=${offset}${outLabel}`);
       } else if (transition === 'wipeleft') {
-        filterParts.push(`${prevLabel}${scaledLabel}xfade=transition=wipeleft:duration=${duration}:offset=${(seg.startMs - duration * 1000) / 1000}${outLabel}`);
+        filterParts.push(`${prevLabel}${scaledLabel}xfade=transition=wipeleft:duration=${duration}:offset=${offset}${outLabel}`);
       } else if (transition === 'wiperight') {
-        filterParts.push(`${prevLabel}${scaledLabel}xfade=transition=wiperight:duration=${duration}:offset=${(seg.startMs - duration * 1000) / 1000}${outLabel}`);
+        filterParts.push(`${prevLabel}${scaledLabel}xfade=transition=wiperight:duration=${duration}:offset=${offset}${outLabel}`);
       } else {
         // 'cut' — just concat
         filterParts.push(`${prevLabel}${scaledLabel}concat=n=2:v=1:a=0${outLabel}`);
       }
 
+      // Update accumulated duration: previous + new segment - overlap
+      accumulatedDuration += segDurationSec - duration;
       prevLabel = outLabel;
     }
 
@@ -90,7 +102,6 @@ export function buildExportCommand(spec: ExportSpec): string[] {
     args.push('-map', prevLabel);
   } else {
     // Simple concat (all cuts) — use concat demuxer via filter_complex
-    const concatInputs = spec.segments.map((_, i) => `[${i}:v]`).join('');
     const scaleFilters = spec.segments.map((_, i) =>
       `[${i}:v]scale=${spec.width}:${spec.height}:force_original_aspect_ratio=decrease,pad=${spec.width}:${spec.height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${spec.fps}[v${i}]`
     ).join(';');
@@ -100,9 +111,10 @@ export function buildExportCommand(spec: ExportSpec): string[] {
     args.push('-map', '[vout]');
   }
 
-  // Map audio (if present)
+  // Map audio (if present) and apply -shortest to trim to video timeline duration
   if (audioInputIndex >= 0) {
     args.push('-map', `${audioInputIndex}:a`);
+    args.push('-shortest'); // Trim audio to video duration
   }
 
   // Output settings

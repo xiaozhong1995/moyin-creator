@@ -17,6 +17,10 @@ extraResources:
     to: demo-data
     filter:
       - "**/*"
+  - from: bin
+    to: bin
+    filter:
+      - "**/*"
 
 asar: true
 asarUnpack:

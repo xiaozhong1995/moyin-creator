@@ -210,15 +210,44 @@ export function registerRenderIpc(): void {
 
       const segments = input.segments as any[];
       const audioTrack = input.audioTrack as any;
-      const outputPath = requireString(input, 'outputPath');
-      const width = typeof input.width === 'number' ? input.width : 1920;
-      const height = typeof input.height === 'number' ? input.height : 1080;
-      const fps = typeof input.fps === 'number' ? input.fps : 30;
+      
+      // Validate dimensions and fps
+      const width = typeof input.width === 'number' && input.width > 0 ? input.width : 1920;
+      const height = typeof input.height === 'number' && input.height > 0 ? input.height : 1080;
+      const fps = typeof input.fps === 'number' && input.fps > 0 ? input.fps : 30;
+      
+      // Validate output path (must be in storage root and have valid video extension)
+      const outputPath = requireLocalPath(input, 'outputPath');
+      const ext = (outputPath.split('.').pop() ?? '').toLowerCase();
+      if (!['mp4', 'mov', 'avi', 'mkv'].includes(ext)) {
+        throw new Error(`Invalid output extension: .${ext}. Must be .mp4, .mov, .avi, or .mkv`);
+      }
 
-      // Convert assetPathMap from plain object to Map
-      const assetPathMap = new Map<string, string>(Object.entries(input.assetPathMap as Record<string, string>));
+      // Convert assetPathMap and validate all paths against storage root
+      const assetPathMap = new Map<string, string>();
+      for (const [assetId, assetPath] of Object.entries(input.assetPathMap as Record<string, string>)) {
+        if (typeof assetPath !== 'string') {
+          throw new ComfyClientError('VALIDATION_ERROR', `Invalid asset path for ${assetId}`, false, false);
+        }
+        const resolvedPath = path.resolve(assetPath);
+        const allowedRoot = path.resolve(getStorageBasePath());
+        if (resolvedPath !== allowedRoot && !isSubdirectory(allowedRoot, resolvedPath)) {
+          throw new ComfyClientError('VALIDATION_ERROR', `Asset path escapes storage root: ${assetId}`, false, false);
+        }
+        if (!fs.existsSync(resolvedPath)) {
+          throw new ComfyClientError('VALIDATION_ERROR', `Asset file not found: ${assetId} at ${resolvedPath}`, false, false);
+        }
+        assetPathMap.set(assetId, resolvedPath);
+      }
 
       validateSegmentPaths(segments, assetPathMap);
+      
+      // Validate audio track asset if present
+      if (audioTrack && typeof audioTrack.assetId === 'string') {
+        if (!assetPathMap.has(audioTrack.assetId)) {
+          throw new Error(`Audio track references missing asset: ${audioTrack.assetId}`);
+        }
+      }
 
       const args = buildExportCommand({
         segments,
@@ -233,7 +262,6 @@ export function registerRenderIpc(): void {
       const result = await runFFmpeg({
         args,
         onProgress: (progress) => {
-          // Could send progress to renderer via a separate channel if needed
           console.log(`[ffmpeg] frame=${progress.frame} fps=${progress.fps} time=${progress.time}`);
         },
         timeoutMs: 600000, // 10 minutes

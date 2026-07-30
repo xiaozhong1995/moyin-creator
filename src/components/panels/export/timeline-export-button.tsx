@@ -7,10 +7,10 @@
  * Validates timeline, shows errors, calls FFmpeg runner for final MP4 export.
  */
 
-import { useState } from 'react';
+import { useState, useMemo, useEffect } from 'react';
 import { Button } from '@/components/ui/button';
 import { Alert, AlertDescription } from '@/components/ui/alert';
-import { FileVideo, AlertTriangle, CheckCircle, Loader2 } from 'lucide-react';
+import { FileVideo, AlertTriangle, CheckCircle, Loader2, FolderOpen } from 'lucide-react';
 import { useTimelineProjectStore } from '@/stores/timeline-project-store';
 import { useProjectStore } from '@/stores/project-store';
 import { validateTimelineForExport, exportTimelineVideo } from '@/lib/export/export-service';
@@ -23,17 +23,24 @@ export function TimelineExportButton() {
   const [exporting, setExporting] = useState(false);
   const [validationErrors, setValidationErrors] = useState<string[]>([]);
   const [showValidation, setShowValidation] = useState(false);
+  const [validationKey, setValidationKey] = useState(0);
+
+  // TODO T17: Fetch actual assets from render-job-store or media-store
+  // For now we create an empty map - validation will fail if timeline has segments
+  const assets = useMemo(() => new Map<string, AssetRecord>(), []);
+
+  // Reset validation when timeline or assets change
+  useEffect(() => {
+    setShowValidation(false);
+    setValidationErrors([]);
+    setValidationKey(prev => prev + 1);
+  }, [timeline, assets]);
 
   const handleValidate = () => {
     if (!timeline || !activeProject) {
       toast.error('No active timeline or project');
       return;
     }
-
-    // Build asset map (placeholder - in real impl, fetch from media/asset store)
-    const assets = new Map<string, AssetRecord>();
-    // TODO: Query render-job-store or media-store for actual AssetRecords
-    // For now, this will always fail validation if segments reference assets
 
     const errors = validateTimelineForExport(timeline, assets);
     setValidationErrors(errors.map(e => e.message));
@@ -49,32 +56,45 @@ export function TimelineExportButton() {
   const handleExport = async () => {
     if (!timeline || !activeProject) return;
 
+    // Validate first
+    const errors = validateTimelineForExport(timeline, assets);
+    if (errors.length > 0) {
+      setValidationErrors(errors.map(e => e.message));
+      setShowValidation(true);
+      toast.error('Validation failed - fix errors before exporting');
+      return;
+    }
+
+    // Show save dialog via IPC (uses electron.dialog.showSaveDialog)
+    if (!window.electronAPI?.saveFileDialog) {
+      toast.error('Save dialog not available (Electron API missing)');
+      return;
+    }
+
+    const dialogResult = await window.electronAPI.saveFileDialog({
+      localPath: '', // Not used for save dialog
+      defaultPath: `${activeProject.name ?? 'export'}.mp4`,
+      filters: [
+        { name: 'Video Files', extensions: ['mp4', 'mov', 'avi', 'mkv'] },
+      ],
+    });
+
+    if (!dialogResult.success || dialogResult.canceled || !dialogResult.filePath) {
+      return;
+    }
+
     setExporting(true);
     try {
-      const assets = new Map<string, AssetRecord>();
-      // TODO: Populate from actual asset store
-
-      const errors = validateTimelineForExport(timeline, assets);
-      if (errors.length > 0) {
-        setValidationErrors(errors.map(e => e.message));
-        setShowValidation(true);
-        toast.error('Validation failed - fix errors before exporting');
-        return;
-      }
-
-      // TODO: Show file picker dialog for outputPath
-      const outputPath = `/tmp/${activeProject.name ?? 'export'}.mp4`;
-
-      const result = await exportTimelineVideo({
+      const exportResult = await exportTimelineVideo({
         timeline,
         assets,
-        outputPath,
+        outputPath: dialogResult.filePath,
       });
 
-      if (result.success) {
-        toast.success(`Exported: ${result.outputPath}`);
+      if (exportResult.success) {
+        toast.success(`Exported: ${exportResult.outputPath}`);
       } else {
-        toast.error(`Export failed: ${result.error}`);
+        toast.error(`Export failed: ${exportResult.error}`);
       }
     } finally {
       setExporting(false);
@@ -102,7 +122,7 @@ export function TimelineExportButton() {
         </Button>
         <Button
           onClick={handleExport}
-          disabled={exporting || validationErrors.length > 0}
+          disabled={exporting || (showValidation && validationErrors.length > 0)}
         >
           {exporting ? (
             <><Loader2 className="w-4 h-4 mr-2 animate-spin" />Exporting...</>
