@@ -294,19 +294,25 @@ export function registerRenderIpc(): void {
 
       // Convert assetPathMap and validate all paths against storage root
       const assetPathMap = new Map<string, string>();
+      const allowedRoot = fs.realpathSync(path.resolve(getStorageBasePath()));
       for (const [assetId, assetPath] of Object.entries(input.assetPathMap as Record<string, string>)) {
         if (typeof assetPath !== 'string') {
           throw new ComfyClientError('VALIDATION_ERROR', `Invalid asset path for ${assetId}`, false, false);
         }
-        const resolvedPath = path.resolve(assetPath);
-        const allowedRoot = path.resolve(getStorageBasePath());
-        if (resolvedPath !== allowedRoot && !isSubdirectory(allowedRoot, resolvedPath)) {
+        const lexical = path.resolve(assetPath);
+        if (!fs.existsSync(lexical)) {
+          throw new ComfyClientError('VALIDATION_ERROR', `Asset file not found: ${assetId} at ${assetPath}`, false, false);
+        }
+        let realPath: string;
+        try {
+          realPath = fs.realpathSync(lexical);
+        } catch {
+          throw new ComfyClientError('VALIDATION_ERROR', `Cannot resolve real path for asset: ${assetId}`, false, false);
+        }
+        if (realPath !== allowedRoot && !isSubdirectory(allowedRoot, realPath)) {
           throw new ComfyClientError('VALIDATION_ERROR', `Asset path escapes storage root: ${assetId}`, false, false);
         }
-        if (!fs.existsSync(resolvedPath)) {
-          throw new ComfyClientError('VALIDATION_ERROR', `Asset file not found: ${assetId} at ${resolvedPath}`, false, false);
-        }
-        assetPathMap.set(assetId, resolvedPath);
+        assetPathMap.set(assetId, realPath);
       }
 
       validateSegmentPaths(segments, assetPathMap);

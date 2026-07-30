@@ -62,23 +62,21 @@ export function resolveLocalUri(uri: string): string | null {
   }
 
   // Resolve symlinks / .. components and enforce storage-root boundary
-  let resolved: string;
+  let realResolved: string;
+  let realStorageRoot: string;
   try {
-    // Use realpathSync when the file exists to resolve symlinks;
-    // fall back to path.resolve for existence check below.
-    resolved = path.resolve(candidate);
+    // realpathSync dereferences all symlinks; requires the path to exist
+    if (!fs.existsSync(candidate)) return null;
+    realResolved = fs.realpathSync(candidate);
+    realStorageRoot = fs.realpathSync(storageRoot);
   } catch {
     return null;
   }
 
-  // Enforce storage-root containment
-  if (resolved !== storageRoot && !isSubdirectory(storageRoot, resolved)) {
+  // Enforce storage-root containment on dereferenced paths
+  if (realResolved !== realStorageRoot && !isSubdirectory(realStorageRoot, realResolved)) {
     return null;
   }
 
-  if (!fs.existsSync(resolved)) {
-    return null;
-  }
-
-  return resolved;
+  return realResolved;
 }
