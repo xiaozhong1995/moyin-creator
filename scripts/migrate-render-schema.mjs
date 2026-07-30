@@ -23,14 +23,18 @@
  *     { state: { projects: { [projectId]: { splitScenes, ... } } }, version }
  *
  *   Files live at:
- *     <userData>/projects/_p/<projectId>/director-store.json
- *     <userData>/projects/_p/<projectId>/timeline-project.json
+ *     <storageBasePath>/projects/_p/<projectId>/director-store.json
+ *     <storageBasePath>/projects/_p/<projectId>/timeline-project.json
+ *
+ *   The storageBasePath is determined (in priority order):
+ *     1. --data-dir flag (explicit path to the "projects" subdirectory)
+ *     2. storage-config.json basePath or projectPath (same logic as electron/main.ts)
+ *     3. Platform userData default
  *
  * Usage:
  *   node scripts/migrate-render-schema.mjs [--data-dir <path>] [--dry-run] [--project <id>]
  *
- *   --data-dir  Explicit path to the "projects" directory.
- *               Defaults to platform userData location if not given.
+ *   --data-dir  Explicit path to the "projects" directory (contains _p/).
  *   --dry-run   Print what would change; write nothing.
  *   --project   Only process one project ID.
  */
@@ -49,32 +53,84 @@ const filterProjectId = (() => {
   const i = argv.indexOf('--project');
   return i >= 0 ? argv[i + 1] ?? null : null;
 })();
-const dataDir = (() => {
+const explicitDataDir = (() => {
   const i = argv.indexOf('--data-dir');
-  if (i >= 0 && argv[i + 1]) return path.resolve(argv[i + 1]);
-
-  // Auto-detect platform userData "projects" directory
-  const candidates = [
-    path.join(os.homedir(), 'Library', 'Application Support', 'moyin-creator', 'projects'),
-    path.join(os.homedir(), 'AppData', 'Roaming', 'moyin-creator', 'projects'),
-    path.join(os.homedir(), '.config', 'moyin-creator', 'projects'),
-  ];
-  const found = candidates.find((c) => fs.existsSync(c));
-  if (found) console.log(`[migrate] Auto-detected data dir: ${found}`);
-  return found ?? null;
+  return i >= 0 && argv[i + 1] ? path.resolve(argv[i + 1]) : null;
 })();
 
-if (!dataDir || !fs.existsSync(dataDir)) {
-  console.error('[migrate] Error: projects data directory not found.');
+// ─── Locate data directory ───────────────────────────────────────────────────
+
+/**
+ * Platform userData path — mirrors Electron's app.getPath('userData').
+ * @returns {string}
+ */
+function userDataPath() {
+  switch (process.platform) {
+    case 'darwin':
+      return path.join(os.homedir(), 'Library', 'Application Support', 'moyin-creator');
+    case 'win32':
+      return path.join(os.homedir(), 'AppData', 'Roaming', 'moyin-creator');
+    default:
+      return path.join(os.homedir(), '.config', 'moyin-creator');
+  }
+}
+
+/**
+ * Mirrors electron/main.ts getStorageBasePath():
+ *   1. storageConfig.basePath
+ *   2. dirname(storageConfig.projectPath)  (legacy)
+ *   3. userData
+ *
+ * @returns {{ storageBase: string; source: string }}
+ */
+function resolveStorageBase() {
+  const userData = userDataPath();
+  const configPath = path.join(userData, 'storage-config.json');
+
+  if (fs.existsSync(configPath)) {
+    try {
+      const cfg = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
+      const basePath = typeof cfg.basePath === 'string' ? cfg.basePath.trim() : '';
+      if (basePath) {
+        return { storageBase: path.normalize(basePath), source: `storage-config.json basePath` };
+      }
+      const legacyProject = typeof cfg.projectPath === 'string' ? cfg.projectPath.trim() : '';
+      if (legacyProject) {
+        return { storageBase: path.dirname(path.normalize(legacyProject)), source: `storage-config.json projectPath (parent)` };
+      }
+    } catch {
+      // Fall through to default
+    }
+  }
+
+  return { storageBase: userData, source: 'platform userData default' };
+}
+
+let dataDir;
+if (explicitDataDir) {
+  dataDir = explicitDataDir;
+} else {
+  const { storageBase, source } = resolveStorageBase();
+  dataDir = path.join(storageBase, 'projects');
+  console.log(`[migrate] Storage base: ${storageBase} (${source})`);
+}
+
+if (!fs.existsSync(dataDir)) {
+  console.error(`[migrate] Error: projects data directory not found: ${dataDir}`);
   console.error('[migrate] Pass it with: --data-dir <path>');
   console.error('[migrate] Example: --data-dir ~/Library/Application\\ Support/moyin-creator/projects');
   process.exit(1);
 }
 
+// The storage base used for URI validation is the parent of the projects directory
+// (i.e. <storageBase>) when --data-dir is used, we derive it from the supplied path.
+const storageRoot = path.dirname(dataDir);
+
 console.log('[migrate] Starting migration...');
-console.log(`[migrate] Mode     : ${dryRun ? 'DRY-RUN (no writes)' : 'LIVE'}`);
-console.log(`[migrate] Data dir : ${dataDir}`);
-if (filterProjectId) console.log(`[migrate] Project  : ${filterProjectId}`);
+console.log(`[migrate] Mode         : ${dryRun ? 'DRY-RUN (no writes)' : 'LIVE'}`);
+console.log(`[migrate] Data dir     : ${dataDir}`);
+console.log(`[migrate] Storage root : ${storageRoot}`);
+if (filterProjectId) console.log(`[migrate] Project      : ${filterProjectId}`);
 
 // ─── Stats ──────────────────────────────────────────────────────────────────
 const stats = {
@@ -102,7 +158,7 @@ function readJson(filePath) {
  * @param {unknown} data
  */
 function writeJsonAtomic(filePath, data) {
-  const tmp = filePath + '.migrating.tmp';
+  const tmp = `${filePath}.migrating.tmp`;
   try {
     fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', 'utf-8');
     fs.renameSync(tmp, filePath);
@@ -113,13 +169,37 @@ function writeJsonAtomic(filePath, data) {
 }
 
 /**
+ * Returns true if a decoded path component contains a traversal sequence.
+ * @param {string} component
+ */
+function isTraversalComponent(component) {
+  return component === '..' || component === '.' || component.includes('\0');
+}
+
+/**
+ * Validate that an absolute path is under the storage root.
+ * Uses realpathSync when the path exists; falls back to path.normalize comparison.
+ * @param {string} absPath
+ * @returns {boolean}
+ */
+function isUnderStorageRoot(absPath) {
+  try {
+    const realPath = fs.existsSync(absPath) ? fs.realpathSync(absPath) : path.normalize(absPath);
+    const realRoot = fs.existsSync(storageRoot) ? fs.realpathSync(storageRoot) : path.normalize(storageRoot);
+    return realPath === realRoot || realPath.startsWith(realRoot + path.sep);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Validate a URI/path that came from scene.videoUrl before persisting it.
  *
  * Rules:
- *  - local-video:// and local-image://: each decoded path component must not
- *    contain ".." to prevent traversal when the URI is later resolved.
- *  - file:// and absolute paths: must not contain a ".." path component.
- *  - data: URLs and relative paths are rejected (cannot be backfilled).
+ *  - local-video:// and local-image://: decode entire path first, then split —
+ *    catches encoded separators like %2F. Each component must not be a traversal.
+ *  - file:// and absolute paths: must be under the configured storage root.
+ *  - data: URLs and relative paths are rejected.
  *
  * Returns the original value if safe, null otherwise.
  *
@@ -135,38 +215,35 @@ function safeVideoUri(raw) {
   // local-video:// or local-image://
   const localMatch = /^local-(?:video|image):\/\/(.+)$/.exec(raw);
   if (localMatch) {
-    const parts = localMatch[1].split('/').map((p) => {
-      try { return decodeURIComponent(p); } catch { return p; }
-    });
-    if (parts.some((p) => p === '..' || p.includes('\0'))) return null;
+    // Decode the entire path first, then split — catches %2F and similar encodings
+    let decoded;
+    try { decoded = decodeURIComponent(localMatch[1]); } catch { return null; }
+    const components = decoded.split('/');
+    if (components.some(isTraversalComponent)) return null;
     return raw;
   }
 
-  // file:// — decode and check for traversal components
+  // file:// — decode, resolve to absolute, validate against storage root
   if (raw.startsWith('file://')) {
-    const decoded = (() => {
-      try { return decodeURIComponent(raw.slice('file://'.length)); } catch { return raw.slice('file://'.length); }
-    })();
-    if (hasTraversal(decoded)) return null;
+    let decoded;
+    try { decoded = decodeURIComponent(raw.slice('file://'.length)); } catch { return null; }
+    if (!path.isAbsolute(decoded)) return null;
+    const components = decoded.split(path.sep);
+    if (components.some(isTraversalComponent)) return null;
+    if (!isUnderStorageRoot(decoded)) return null;
     return raw;
   }
 
-  // Absolute native path
+  // Absolute native path — must be under storage root
   if (path.isAbsolute(raw)) {
-    if (hasTraversal(raw)) return null;
+    const components = raw.split(path.sep);
+    if (components.some(isTraversalComponent)) return null;
+    if (!isUnderStorageRoot(raw)) return null;
     return raw;
   }
 
   // Relative paths — reject
   return null;
-}
-
-/**
- * Returns true if a native path string contains a ".." component.
- * @param {string} p
- */
-function hasTraversal(p) {
-  return p.split(/[\\/]/).some((seg) => seg === '..');
 }
 
 // ─── Scan _p/ ───────────────────────────────────────────────────────────────
@@ -176,8 +253,8 @@ if (!fs.existsSync(projectsRoot)) {
   process.exit(0);
 }
 
-// Use withFileTypes so Dirent.isDirectory() returns true only for real
-// directories (does NOT follow symlinks), preventing writes outside data-dir.
+// withFileTypes: Dirent.isDirectory() does NOT follow symlinks, preventing
+// writes to directories outside the configured data-dir.
 const projectIds = fs.readdirSync(projectsRoot, { withFileTypes: true })
   .filter((d) => d.isDirectory())
   .map((d) => d.name);
@@ -224,7 +301,13 @@ for (const projectId of projectIds) {
 
     // ── Legacy format: { projects: { [projectId]: { splitScenes } } } ──────
     if (shotIdToScene.size === 0 && directorState.projects && typeof directorState.projects === 'object') {
-      const legacyData = directorState.projects[projectId] ?? Object.values(directorState.projects)[0];
+      const projectsMap = directorState.projects;
+      // Prefer exact key match; fall back to first entry only when exactly 1 project exists
+      let legacyData = projectsMap[projectId];
+      if (!legacyData) {
+        const entries = Object.entries(projectsMap);
+        if (entries.length === 1) legacyData = entries[0][1];
+      }
       if (legacyData && Array.isArray(legacyData.splitScenes)) {
         for (const scene of legacyData.splitScenes) {
           if (scene?.id != null) shotIdToScene.set(String(scene.id), scene);
@@ -267,7 +350,6 @@ for (const projectId of projectIds) {
   if (patchCount > 0) {
     stats.projectsModified++;
     if (!dryRun) {
-      // Write back, preserving the Zustand persist wrapper if present
       if (timelineRaw?.state != null) {
         timelineRaw.state.timeline = timeline;
       } else {
