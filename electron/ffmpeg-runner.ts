@@ -78,6 +78,15 @@ export function runFFmpeg(options: FFmpegRunOptions): Promise<FFmpegRunResult> {
     let stderrData = '';
     let stdoutData = '';
     let lastProgress: FFmpegProgress | null = null;
+    let timeoutHandle: NodeJS.Timeout | null = null;
+    let resolved = false;
+
+    const cleanup = (result: FFmpegRunResult) => {
+      if (resolved) return;
+      resolved = true;
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+      resolve(result);
+    };
 
     proc.stdout?.on('data', (chunk) => {
       stdoutData += chunk.toString();
@@ -138,23 +147,16 @@ export function runFFmpeg(options: FFmpegRunOptions): Promise<FFmpegRunResult> {
     });
 
     proc.on('error', (err) => {
-      resolve({
+      cleanup({
         success: false,
         error: `FFmpeg spawn error: ${err.message}`,
         stderr: stderrData,
       });
     });
 
-    let timeoutHandle: NodeJS.Timeout | null = null;
-    let resolved = false;
-
     proc.on('close', (code) => {
-      if (resolved) return;
-      resolved = true;
-      if (timeoutHandle) clearTimeout(timeoutHandle);
-
       if (code === 0) {
-        resolve({ success: true, stderr: stderrData });
+        cleanup({ success: true, stderr: stderrData });
       } else {
         // Extract a user-friendly error from stderr if possible
         const errorLine = stderrData.split('\n').find(line =>
@@ -162,7 +164,7 @@ export function runFFmpeg(options: FFmpegRunOptions): Promise<FFmpegRunResult> {
         ) || `FFmpeg exited with code ${code}`;
 
         if (options.onError) options.onError(errorLine);
-        resolve({
+        cleanup({
           success: false,
           error: errorLine,
           stderr: stderrData,
@@ -174,7 +176,6 @@ export function runFFmpeg(options: FFmpegRunOptions): Promise<FFmpegRunResult> {
     if (options.timeoutMs) {
       timeoutHandle = setTimeout(() => {
         if (resolved || proc.killed) return;
-        resolved = true;
 
         proc.kill('SIGTERM');
 
@@ -188,7 +189,7 @@ export function runFFmpeg(options: FFmpegRunOptions): Promise<FFmpegRunResult> {
         // Clean up kill timeout if process exits normally
         proc.once('close', () => clearTimeout(killTimeout));
 
-        resolve({
+        cleanup({
           success: false,
           error: `FFmpeg timeout after ${options.timeoutMs}ms`,
           stderr: stderrData,
@@ -204,7 +205,7 @@ export function runFFmpeg(options: FFmpegRunOptions): Promise<FFmpegRunResult> {
  */
 export async function checkFFmpegAvailable(): Promise<{ available: boolean; version?: string; error?: string }> {
   try {
-    const ffmpegPath = locateFFmpeg();
+    locateFFmpeg(); // Ensure it exists
     const result = await runFFmpeg({ args: ['-version'], timeoutMs: 5000 });
     if (!result.success) {
       return { available: false, error: result.error };

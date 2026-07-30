@@ -97,7 +97,12 @@ export async function exportTimelineVideo(
     if (!asset || !asset.localUri) {
       return { success: false, error: `Asset not found or has no localUri: ${seg.assetId}` };
     }
-    assetPathMap[seg.assetId] = asset.localUri;
+    // Resolve local-image://, local-video://, file:// URIs to absolute paths via IPC
+    const resolvedPath = await window.renderAPI.resolveLocalUri(asset.localUri);
+    if (!resolvedPath.success || !resolvedPath.data) {
+      return { success: false, error: `Failed to resolve asset URI: ${asset.localUri}` };
+    }
+    assetPathMap[seg.assetId] = resolvedPath.data;
   }
 
   // Include audio asset if present
@@ -106,7 +111,11 @@ export async function exportTimelineVideo(
     if (!audioAsset || !audioAsset.localUri) {
       return { success: false, error: `Audio track asset not found or has no localUri: ${timeline.audioTrack.assetId}` };
     }
-    assetPathMap[timeline.audioTrack.assetId] = audioAsset.localUri;
+    const resolvedPath = await window.renderAPI.resolveLocalUri(audioAsset.localUri);
+    if (!resolvedPath.success || !resolvedPath.data) {
+      return { success: false, error: `Failed to resolve audio asset URI: ${audioAsset.localUri}` };
+    }
+    assetPathMap[timeline.audioTrack.assetId] = resolvedPath.data;
   }
 
   // Call IPC

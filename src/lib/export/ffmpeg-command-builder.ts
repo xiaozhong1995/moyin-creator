@@ -72,29 +72,38 @@ export function buildExportCommand(spec: ExportSpec): string[] {
       }
 
       const transition = seg.transition ?? 'cut';
-      // Clamp transition duration to avoid negative offsets
-      const maxTransitionDur = Math.min(0.5, segDurationSec * 0.9, accumulatedDuration * 0.9);
-      const duration = maxTransitionDur;
       const outLabel = `[vout${i}]`;
 
-      // Offset is the point in the FIRST input stream where the transition begins
-      const offset = accumulatedDuration - duration;
-
-      if (transition === 'fade') {
-        filterParts.push(`${prevLabel}${scaledLabel}xfade=transition=fade:duration=${duration}:offset=${offset}${outLabel}`);
-      } else if (transition === 'dissolve') {
-        filterParts.push(`${prevLabel}${scaledLabel}xfade=transition=dissolve:duration=${duration}:offset=${offset}${outLabel}`);
-      } else if (transition === 'wipeleft') {
-        filterParts.push(`${prevLabel}${scaledLabel}xfade=transition=wipeleft:duration=${duration}:offset=${offset}${outLabel}`);
-      } else if (transition === 'wiperight') {
-        filterParts.push(`${prevLabel}${scaledLabel}xfade=transition=wiperight:duration=${duration}:offset=${offset}${outLabel}`);
-      } else {
-        // 'cut' — just concat
-        filterParts.push(`${prevLabel}${scaledLabel}concat=n=2:v=1:a=0${outLabel}`);
+      // Validate transition type
+      const supportedTransitions = ['cut', 'fade', 'dissolve', 'wipeleft', 'wiperight'];
+      if (!supportedTransitions.includes(transition)) {
+        throw new Error(`Unsupported transition type: ${transition}. Supported: ${supportedTransitions.join(', ')}`);
       }
 
-      // Update accumulated duration: previous + new segment - overlap
-      accumulatedDuration += segDurationSec - duration;
+      if (transition === 'cut') {
+        // No overlap for cut transitions - simple concat
+        filterParts.push(`${prevLabel}${scaledLabel}concat=n=2:v=1:a=0${outLabel}`);
+        accumulatedDuration += segDurationSec; // No overlap
+      } else {
+        // Xfade transitions have overlap - clamp duration to avoid negative offsets
+        const maxTransitionDur = Math.min(0.5, segDurationSec * 0.9, accumulatedDuration * 0.9);
+        const duration = maxTransitionDur;
+        const offset = accumulatedDuration - duration;
+
+        if (transition === 'fade') {
+          filterParts.push(`${prevLabel}${scaledLabel}xfade=transition=fade:duration=${duration}:offset=${offset}${outLabel}`);
+        } else if (transition === 'dissolve') {
+          filterParts.push(`${prevLabel}${scaledLabel}xfade=transition=dissolve:duration=${duration}:offset=${offset}${outLabel}`);
+        } else if (transition === 'wipeleft') {
+          filterParts.push(`${prevLabel}${scaledLabel}xfade=transition=wipeleft:duration=${duration}:offset=${offset}${outLabel}`);
+        } else if (transition === 'wiperight') {
+          filterParts.push(`${prevLabel}${scaledLabel}xfade=transition=wiperight:duration=${duration}:offset=${offset}${outLabel}`);
+        }
+
+        // Update accumulated duration: previous + new segment - overlap
+        accumulatedDuration += segDurationSec - duration;
+      }
+
       prevLabel = outLabel;
     }
 

@@ -1550,7 +1550,27 @@ ipcMain.handle('app-updater-open-link', async (_event, url: string): Promise<Ope
   }
 })
 
-// ==================== File Export (Save Dialog) ====================
+// ==================== Export Save Dialog (T17) ====================
+ipcMain.handle('export-save-dialog', async (_event, { defaultPath, filters }: { defaultPath: string, filters: { name: string, extensions: string[] }[] }) => {
+  try {
+    const result = await dialog.showSaveDialog({
+      title: 'Export Video',
+      defaultPath,
+      filters,
+    });
+
+    if (result.canceled) {
+      return { success: true, canceled: true };
+    }
+
+    return { success: true, filePath: result.filePath };
+  } catch (error) {
+    console.error('[export-save-dialog] Error:', error);
+    return { success: false, error: error instanceof Error ? error.message : 'Unknown error' };
+  }
+})
+
+// ==================== File Export (Save Dialog - Legacy, for asset export) ====================
 ipcMain.handle('save-file-dialog', async (_event, { localPath, defaultPath, filters }: { localPath: string, defaultPath: string, filters: { name: string, extensions: string[] }[] }) => {
   try {
     // Resolve the source file path

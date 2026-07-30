@@ -77,6 +77,8 @@ contextBridge.exposeInMainWorld('storageManager', {
 contextBridge.exposeInMainWorld('electronAPI', {
   saveFileDialog: (options: { localPath: string, defaultPath: string, filters: { name: string, extensions: string[] }[] }) =>
     ipcRenderer.invoke('save-file-dialog', options),
+  exportSaveDialog: (options: { defaultPath: string, filters: { name: string, extensions: string[] }[] }) =>
+    ipcRenderer.invoke('export-save-dialog', options),
 })
 
 contextBridge.exposeInMainWorld('appUpdater', {
@@ -101,6 +103,8 @@ contextBridge.exposeInMainWorld('renderAPI', {
     ipcRenderer.invoke('render-cancel-task', input),
   exportTimeline: (input: Record<string, unknown>) =>
     ipcRenderer.invoke('render-export-timeline', input),
+  resolveLocalUri: (uri: string) =>
+    ipcRenderer.invoke('render-resolve-local-uri', uri),
   getCredentialStatus: (key: string) =>
     ipcRenderer.invoke('credential-status', key),
   saveCredential: (key: string, value: string) =>

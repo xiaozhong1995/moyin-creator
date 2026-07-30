@@ -72,6 +72,10 @@ declare global {
         defaultPath: string;
         filters: { name: string; extensions: string[] }[];
       }) => Promise<{ success: boolean; filePath?: string; canceled?: boolean; error?: string }>;
+      exportSaveDialog: (options: {
+        defaultPath: string;
+        filters: { name: string; extensions: string[] }[];
+      }) => Promise<{ success: boolean; filePath?: string; canceled?: boolean; error?: string }>;
     };
     appUpdater?: {
       getCurrentVersion: () => Promise<string>;
@@ -86,6 +90,7 @@ declare global {
       downloadComfyOutput: (input: { instanceUrl: string; viewUrl: string; projectId: string; jobId: string; ext: string }) => Promise<{ success: boolean; data?: { localPath: string; filename: string; sizeBytes: number }; error?: RenderAPIError }>;
       cancelRenderJob: (input: { instanceUrl: string; promptId: string }) => Promise<{ success: boolean; error?: RenderAPIError }>;
       exportTimeline: (input: Record<string, unknown>) => Promise<{ success: boolean; data?: { outputPath: string }; error?: RenderAPIError }>;
+      resolveLocalUri: (uri: string) => Promise<{ success: boolean; data?: string; error?: RenderAPIError }>;
       getCredentialStatus: (key: string) => Promise<{ success: boolean; data?: { key: string; isSet: boolean; isEncrypted: boolean }; error?: RenderAPIError }>;
       saveCredential: (key: string, value: string) => Promise<{ success: boolean; error?: RenderAPIError }>;
       deleteCredential: (key: string) => Promise<{ success: boolean; error?: RenderAPIError }>;

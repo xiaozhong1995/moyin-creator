@@ -10,7 +10,7 @@
 import { useState, useMemo, useEffect } from 'react';
 import { Button } from '@/components/ui/button';
 import { Alert, AlertDescription } from '@/components/ui/alert';
-import { FileVideo, AlertTriangle, CheckCircle, Loader2, FolderOpen } from 'lucide-react';
+import { FileVideo, AlertTriangle, CheckCircle, Loader2 } from 'lucide-react';
 import { useTimelineProjectStore } from '@/stores/timeline-project-store';
 import { useProjectStore } from '@/stores/project-store';
 import { validateTimelineForExport, exportTimelineVideo } from '@/lib/export/export-service';
@@ -23,17 +23,55 @@ export function TimelineExportButton() {
   const [exporting, setExporting] = useState(false);
   const [validationErrors, setValidationErrors] = useState<string[]>([]);
   const [showValidation, setShowValidation] = useState(false);
-  const [validationKey, setValidationKey] = useState(0);
 
-  // TODO T17: Fetch actual assets from render-job-store or media-store
-  // For now we create an empty map - validation will fail if timeline has segments
-  const assets = useMemo(() => new Map<string, AssetRecord>(), []);
+  // Build asset map from timeline segments
+  // TODO T17: Replace with actual AssetRecord store lookup when available
+  const assets = useMemo(() => {
+    const map = new Map<string, AssetRecord>();
+    if (!timeline) return map;
+
+    // Create stub AssetRecords from timeline data
+    // These contain the paths needed for export but are not full persisted records
+    for (const seg of timeline.segments) {
+      if (!map.has(seg.assetId)) {
+        map.set(seg.assetId, {
+          id: seg.assetId,
+          projectId: timeline.projectId,
+          kind: 'video',
+          role: 'video_result',
+          name: seg.assetId,
+          localUri: seg.assetId, // Placeholder - actual path resolution happens in export-service
+          status: 'available',
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        });
+      }
+    }
+
+    if (timeline.audioTrack) {
+      const assetId = timeline.audioTrack.assetId;
+      if (!map.has(assetId)) {
+        map.set(assetId, {
+          id: assetId,
+          projectId: timeline.projectId,
+          kind: 'audio',
+          role: 'audio_track',
+          name: assetId,
+          localUri: assetId, // Placeholder - actual path resolution happens in export-service
+          status: 'available',
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        });
+      }
+    }
+
+    return map;
+  }, [timeline]);
 
   // Reset validation when timeline or assets change
   useEffect(() => {
     setShowValidation(false);
     setValidationErrors([]);
-    setValidationKey(prev => prev + 1);
   }, [timeline, assets]);
 
   const handleValidate = () => {
@@ -65,14 +103,13 @@ export function TimelineExportButton() {
       return;
     }
 
-    // Show save dialog via IPC (uses electron.dialog.showSaveDialog)
-    if (!window.electronAPI?.saveFileDialog) {
+    // Show save dialog via dedicated export IPC
+    if (!window.electronAPI?.exportSaveDialog) {
       toast.error('Save dialog not available (Electron API missing)');
       return;
     }
 
-    const dialogResult = await window.electronAPI.saveFileDialog({
-      localPath: '', // Not used for save dialog
+    const dialogResult = await window.electronAPI.exportSaveDialog({
       defaultPath: `${activeProject.name ?? 'export'}.mp4`,
       filters: [
         { name: 'Video Files', extensions: ['mp4', 'mov', 'avi', 'mkv'] },

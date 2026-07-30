@@ -210,12 +210,35 @@ export function registerRenderIpc(): void {
 
       const segments = input.segments as any[];
       const audioTrack = input.audioTrack as any;
-      
-      // Validate dimensions and fps
-      const width = typeof input.width === 'number' && input.width > 0 ? input.width : 1920;
-      const height = typeof input.height === 'number' && input.height > 0 ? input.height : 1080;
-      const fps = typeof input.fps === 'number' && input.fps > 0 ? input.fps : 30;
-      
+
+      // Validate each segment shape
+      for (let i = 0; i < segments.length; i++) {
+        const seg = segments[i];
+        if (!seg || typeof seg !== 'object') {
+          throw new Error(`Segment ${i}: not an object`);
+        }
+        if (typeof seg.id !== 'string' || !seg.id) {
+          throw new Error(`Segment ${i}: missing id`);
+        }
+        if (typeof seg.assetId !== 'string' || !seg.assetId) {
+          throw new Error(`Segment ${i}: missing assetId`);
+        }
+        if (typeof seg.startMs !== 'number' || !Number.isFinite(seg.startMs) || seg.startMs < 0) {
+          throw new Error(`Segment ${i}: startMs must be a finite non-negative number`);
+        }
+        if (typeof seg.endMs !== 'number' || !Number.isFinite(seg.endMs) || seg.endMs <= seg.startMs) {
+          throw new Error(`Segment ${i}: endMs must be finite and greater than startMs`);
+        }
+        if (seg.transition !== undefined && typeof seg.transition !== 'string') {
+          throw new Error(`Segment ${i}: transition must be a string if present`);
+        }
+      }
+
+      // Validate dimensions and fps (finite positive)
+      const width = typeof input.width === 'number' && Number.isFinite(input.width) && input.width > 0 ? input.width : 1920;
+      const height = typeof input.height === 'number' && Number.isFinite(input.height) && input.height > 0 ? input.height : 1080;
+      const fps = typeof input.fps === 'number' && Number.isFinite(input.fps) && input.fps > 0 ? input.fps : 30;
+
       // Validate output path (must be in storage root and have valid video extension)
       const outputPath = requireLocalPath(input, 'outputPath');
       const ext = (outputPath.split('.').pop() ?? '').toLowerCase();
@@ -241,7 +264,7 @@ export function registerRenderIpc(): void {
       }
 
       validateSegmentPaths(segments, assetPathMap);
-      
+
       // Validate audio track asset if present
       if (audioTrack && typeof audioTrack.assetId === 'string') {
         if (!assetPathMap.has(audioTrack.assetId)) {
@@ -272,6 +295,20 @@ export function registerRenderIpc(): void {
       }
 
       return { success: true, data: { outputPath } };
+    } catch (err) {
+      return { success: false, error: serializeError(err) };
+    }
+  });
+
+  // ── Resolve local URI (T17) ───────────────────
+  ipcMain.handle('render-resolve-local-uri', async (_event, uri: string) => {
+    try {
+      const { resolveLocalUri } = await import('./uri-resolver');
+      const resolved = resolveLocalUri(uri);
+      if (!resolved) {
+        return { success: false, error: { code: 'URI_RESOLVE_FAILED', message: `Cannot resolve URI: ${uri}`, retryable: false, unknownOutcome: false } };
+      }
+      return { success: true, data: resolved };
     } catch (err) {
       return { success: false, error: serializeError(err) };
     }
