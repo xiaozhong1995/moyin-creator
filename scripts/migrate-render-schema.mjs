@@ -14,10 +14,17 @@
  *   This script reads each project's director-store and timeline-project-store,
  *   matches segments by shotId → sceneId, and writes back the missing localUri.
  *
- * Storage layout (Zustand persist + createProjectScopedStorage):
- *   <userData>/projects/_p/<projectId>/director-store.json
- *   <userData>/projects/_p/<projectId>/timeline-project.json
- *   Each file has the shape: { state: { ... }, version: N } or just { ... }
+ * Storage layout — two persist formats are supported:
+ *
+ *   New (current, per-project):
+ *     { state: { activeProjectId, projectData: { splitScenes, ... }, config }, version }
+ *
+ *   Legacy (monolithic):
+ *     { state: { projects: { [projectId]: { splitScenes, ... } } }, version }
+ *
+ *   Files live at:
+ *     <userData>/projects/_p/<projectId>/director-store.json
+ *     <userData>/projects/_p/<projectId>/timeline-project.json
  *
  * Usage:
  *   node scripts/migrate-render-schema.mjs [--data-dir <path>] [--dry-run] [--project <id>]
@@ -44,7 +51,7 @@ const filterProjectId = (() => {
 })();
 const dataDir = (() => {
   const i = argv.indexOf('--data-dir');
-  if (i >= 0 && argv[i + 1]) return argv[i + 1];
+  if (i >= 0 && argv[i + 1]) return path.resolve(argv[i + 1]);
 
   // Auto-detect platform userData "projects" directory
   const candidates = [
@@ -90,34 +97,76 @@ function readJson(filePath) {
 }
 
 /**
+ * Atomic write: write to a temp file in the same directory, then rename.
  * @param {string} filePath
  * @param {unknown} data
  */
-function writeJson(filePath, data) {
-  fs.writeFileSync(filePath, JSON.stringify(data, null, 2) + '\n', 'utf-8');
+function writeJsonAtomic(filePath, data) {
+  const tmp = filePath + '.migrating.tmp';
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', 'utf-8');
+    fs.renameSync(tmp, filePath);
+  } catch (err) {
+    fs.rmSync(tmp, { force: true });
+    throw err;
+  }
 }
 
 /**
- * Derive the best local URI for a scene's video.
- * Keeps absolute paths and recognised URI schemes; drops data: URLs and blank.
+ * Validate a URI/path that came from scene.videoUrl before persisting it.
  *
- * @param {Record<string, unknown>} scene
+ * Rules:
+ *  - local-video:// and local-image://: each decoded path component must not
+ *    contain ".." to prevent traversal when the URI is later resolved.
+ *  - file:// and absolute paths: must not contain a ".." path component.
+ *  - data: URLs and relative paths are rejected (cannot be backfilled).
+ *
+ * Returns the original value if safe, null otherwise.
+ *
+ * @param {string | null | undefined} raw
  * @returns {string | null}
  */
-function videoUriForScene(scene) {
-  if (!scene) return null;
-  const v = scene.videoUrl;
-  if (typeof v !== 'string' || !v) return null;
-  // Supported URI schemes — keep as-is
-  if (
-    v.startsWith('local-video://') ||
-    v.startsWith('local-image://') ||
-    v.startsWith('file://')
-  ) return v;
-  // Absolute native path — keep as-is
-  if (path.isAbsolute(v)) return v;
-  // data: URLs and relative paths cannot be backfilled
+function safeVideoUri(raw) {
+  if (typeof raw !== 'string' || !raw) return null;
+
+  // data: URLs — cannot be persisted as localUri
+  if (raw.startsWith('data:')) return null;
+
+  // local-video:// or local-image://
+  const localMatch = /^local-(?:video|image):\/\/(.+)$/.exec(raw);
+  if (localMatch) {
+    const parts = localMatch[1].split('/').map((p) => {
+      try { return decodeURIComponent(p); } catch { return p; }
+    });
+    if (parts.some((p) => p === '..' || p.includes('\0'))) return null;
+    return raw;
+  }
+
+  // file:// — decode and check for traversal components
+  if (raw.startsWith('file://')) {
+    const decoded = (() => {
+      try { return decodeURIComponent(raw.slice('file://'.length)); } catch { return raw.slice('file://'.length); }
+    })();
+    if (hasTraversal(decoded)) return null;
+    return raw;
+  }
+
+  // Absolute native path
+  if (path.isAbsolute(raw)) {
+    if (hasTraversal(raw)) return null;
+    return raw;
+  }
+
+  // Relative paths — reject
   return null;
+}
+
+/**
+ * Returns true if a native path string contains a ".." component.
+ * @param {string} p
+ */
+function hasTraversal(p) {
+  return p.split(/[\\/]/).some((seg) => seg === '..');
 }
 
 // ─── Scan _p/ ───────────────────────────────────────────────────────────────
@@ -127,9 +176,11 @@ if (!fs.existsSync(projectsRoot)) {
   process.exit(0);
 }
 
-const projectIds = fs.readdirSync(projectsRoot).filter((entry) =>
-  fs.statSync(path.join(projectsRoot, entry)).isDirectory()
-);
+// Use withFileTypes so Dirent.isDirectory() returns true only for real
+// directories (does NOT follow symlinks), preventing writes outside data-dir.
+const projectIds = fs.readdirSync(projectsRoot, { withFileTypes: true })
+  .filter((d) => d.isDirectory())
+  .map((d) => d.name);
 
 console.log(`[migrate] Found ${projectIds.length} project(s)`);
 
@@ -140,7 +191,6 @@ for (const projectId of projectIds) {
   stats.projectsScanned++;
   const projectDir = path.join(projectsRoot, projectId);
 
-  // Read stores — both may use the Zustand persist wrapper { state: {...}, version: N }
   const directorRaw = readJson(path.join(projectDir, 'director-store.json'));
   const timelineRaw = readJson(path.join(projectDir, 'timeline-project.json'));
 
@@ -157,18 +207,28 @@ for (const projectId of projectIds) {
     continue;
   }
 
-  // Build shotId → scene map from the director store
+  // Build shotId → scene map, handling both persist formats
   /** @type {Map<string, Record<string, unknown>>} */
   const shotIdToScene = new Map();
   const directorState = directorRaw?.state ?? directorRaw;
-  const projects = directorState?.projects ?? {};
-  // project key may be the projectId or the first (and only) entry
-  const projectData = projects[projectId] ?? Object.values(projects)[0];
 
-  if (Array.isArray(projectData?.splitScenes)) {
-    for (const scene of projectData.splitScenes) {
-      if (scene?.id != null) {
-        shotIdToScene.set(String(scene.id), scene);
+  if (directorState) {
+    // ── New format: { activeProjectId, projectData: { splitScenes } } ──────
+    const pid = directorState.activeProjectId;
+    const projectData = directorState.projectData;
+    if (pid != null && String(pid) === projectId && projectData && Array.isArray(projectData.splitScenes)) {
+      for (const scene of projectData.splitScenes) {
+        if (scene?.id != null) shotIdToScene.set(String(scene.id), scene);
+      }
+    }
+
+    // ── Legacy format: { projects: { [projectId]: { splitScenes } } } ──────
+    if (shotIdToScene.size === 0 && directorState.projects && typeof directorState.projects === 'object') {
+      const legacyData = directorState.projects[projectId] ?? Object.values(directorState.projects)[0];
+      if (legacyData && Array.isArray(legacyData.splitScenes)) {
+        for (const scene of legacyData.splitScenes) {
+          if (scene?.id != null) shotIdToScene.set(String(scene.id), scene);
+        }
       }
     }
   }
@@ -176,10 +236,10 @@ for (const projectId of projectIds) {
   let patchCount = 0;
 
   for (const seg of timeline.segments) {
-    if (seg.localUri) continue; // Already populated
+    if (seg.localUri) continue; // Already populated — idempotent
 
     const scene = shotIdToScene.get(String(seg.shotId));
-    const uri = scene ? videoUriForScene(scene) : null;
+    const uri = scene ? safeVideoUri(scene.videoUrl) : null;
 
     if (uri) {
       console.log(`[migrate]   [${projectId}] segment ${seg.id}: shotId=${seg.shotId} → localUri=${uri}`);
@@ -193,8 +253,8 @@ for (const projectId of projectIds) {
     }
   }
 
-  // AudioTrack localUri is set at import time; we cannot backfill without knowing
-  // the original file. Log missing ones for manual re-import.
+  // AudioTrack localUri is set at import time; cannot be backfilled without the
+  // original file path. Log missing ones for manual re-import.
   if (timeline.audioTrack && !timeline.audioTrack.localUri) {
     console.log(
       `[migrate]   [${projectId}] audioTrack ${timeline.audioTrack.id}: localUri missing — ` +
@@ -213,7 +273,7 @@ for (const projectId of projectIds) {
       } else {
         timelineRaw.timeline = timeline;
       }
-      writeJson(path.join(projectDir, 'timeline-project.json'), timelineRaw);
+      writeJsonAtomic(path.join(projectDir, 'timeline-project.json'), timelineRaw);
       console.log(`[migrate]   [${projectId}] Wrote updated timeline-project.json (${patchCount} segment(s) patched)`);
     }
   } else {
