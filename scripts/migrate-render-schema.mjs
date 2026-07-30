@@ -90,13 +90,16 @@ function resolveStorageBase() {
   if (fs.existsSync(configPath)) {
     try {
       const cfg = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
+      // Mirror Electron's normalizePath(): absolute paths kept as-is, relative paths resolved from CWD.
+      /** @param {string} p @returns {string} */
+      const normalizePath = (p) => path.isAbsolute(p) ? p : path.resolve(p);
       const basePath = typeof cfg.basePath === 'string' ? cfg.basePath.trim() : '';
       if (basePath) {
-        return { storageBase: path.normalize(basePath), source: `storage-config.json basePath` };
+        return { storageBase: normalizePath(basePath), source: 'storage-config.json basePath' };
       }
       const legacyProject = typeof cfg.projectPath === 'string' ? cfg.projectPath.trim() : '';
       if (legacyProject) {
-        return { storageBase: path.dirname(path.normalize(legacyProject)), source: `storage-config.json projectPath (parent)` };
+        return { storageBase: path.dirname(normalizePath(legacyProject)), source: 'storage-config.json projectPath (parent)' };
       }
     } catch {
       // Fall through to default
@@ -169,24 +172,42 @@ function writeJsonAtomic(filePath, data) {
 }
 
 /**
- * Returns true if a decoded path component contains a traversal sequence.
+ * Returns true if a decoded URI path component is traversal, empty, or contains NUL.
+ * Used for local-video:// / local-image:// URI bodies where empty components
+ * indicate double-slashes or a leading slash that should not be present.
+ * @param {string} component
+ */
+function isUnsafeUriComponent(component) {
+  return component === '..' || component === '.' || component === '' || component.includes('\0');
+}
+
+/**
+ * Returns true if a native path component is a traversal sequence.
+ * Absolute paths start with an empty component after splitting on '/' — that is
+ * normal and must not be treated as unsafe.
  * @param {string} component
  */
 function isTraversalComponent(component) {
-  return component === '..' || component === '.' || component.includes('\0');
+  return component === '..' || component.includes('\0');
 }
 
 /**
  * Validate that an absolute path is under the storage root.
  * Uses realpathSync when the path exists; falls back to path.normalize comparison.
+ * Case-insensitive on win32 only, matching isSubdirectory() in electron/main.ts.
  * @param {string} absPath
  * @returns {boolean}
  */
 function isUnderStorageRoot(absPath) {
   try {
-    const realPath = fs.existsSync(absPath) ? fs.realpathSync(absPath) : path.normalize(absPath);
-    const realRoot = fs.existsSync(storageRoot) ? fs.realpathSync(storageRoot) : path.normalize(storageRoot);
-    return realPath === realRoot || realPath.startsWith(realRoot + path.sep);
+    const rawPath = fs.existsSync(absPath) ? fs.realpathSync(absPath) : path.normalize(absPath);
+    const rawRoot = fs.existsSync(storageRoot) ? fs.realpathSync(storageRoot) : path.normalize(storageRoot);
+    const normalize = process.platform === 'win32'
+      ? (/** @type {string} */ s) => s.toLowerCase()
+      : (/** @type {string} */ s) => s;
+    const p = normalize(rawPath);
+    const r = normalize(rawRoot);
+    return p === r || p.startsWith(r + path.sep);
   } catch {
     return false;
   }
@@ -215,11 +236,12 @@ function safeVideoUri(raw) {
   // local-video:// or local-image://
   const localMatch = /^local-(?:video|image):\/\/(.+)$/.exec(raw);
   if (localMatch) {
-    // Decode the entire path first, then split — catches %2F and similar encodings
+    // Decode the entire path first, then split on both / and \ —
+    // catches %2F, %5C and similar encoded separators before component checks.
     let decoded;
     try { decoded = decodeURIComponent(localMatch[1]); } catch { return null; }
-    const components = decoded.split('/');
-    if (components.some(isTraversalComponent)) return null;
+    const components = decoded.split(/[/\\]/);
+    if (components.some(isUnsafeUriComponent)) return null;
     return raw;
   }
 
