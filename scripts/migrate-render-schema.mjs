@@ -362,6 +362,10 @@ for (const projectId of projectIds) {
   let patchCount = 0;
 
   for (const seg of timeline.segments) {
+    if (!seg || typeof seg !== 'object') {
+      console.log(`[migrate]   [${projectId}] skipping malformed segment entry: ${JSON.stringify(seg)}`);
+      continue;
+    }
     if (seg.localUri) continue; // Already populated — idempotent
 
     const scene = shotIdToScene.get(String(seg.shotId));
