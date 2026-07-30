@@ -191,9 +191,62 @@ export function registerRenderIpc(): void {
     }
   });
 
-  // ── Export timeline (placeholder for T16/T17) ─
-  ipcMain.handle('render-export-timeline', async (_event, _input: unknown) => {
-    return { success: false, error: { code: 'NOT_IMPLEMENTED', message: 'Timeline export not yet implemented', retryable: false, unknownOutcome: false } };
+  // ── Export timeline (T16) ────────────────────
+  ipcMain.handle('render-export-timeline', async (_event, input: Record<string, unknown>) => {
+    try {
+      const { runFFmpeg } = await import('./ffmpeg-runner');
+      const { buildExportCommand, validateSegmentPaths } = await import('../src/lib/export/ffmpeg-command-builder');
+
+      // Validate input shape
+      if (!input.segments || !Array.isArray(input.segments)) {
+        throw new Error('segments array is required');
+      }
+      if (typeof input.outputPath !== 'string') {
+        throw new Error('outputPath is required');
+      }
+      if (typeof input.assetPathMap !== 'object' || !input.assetPathMap) {
+        throw new Error('assetPathMap is required');
+      }
+
+      const segments = input.segments as any[];
+      const audioTrack = input.audioTrack as any;
+      const outputPath = requireString(input, 'outputPath');
+      const width = typeof input.width === 'number' ? input.width : 1920;
+      const height = typeof input.height === 'number' ? input.height : 1080;
+      const fps = typeof input.fps === 'number' ? input.fps : 30;
+
+      // Convert assetPathMap from plain object to Map
+      const assetPathMap = new Map<string, string>(Object.entries(input.assetPathMap as Record<string, string>));
+
+      validateSegmentPaths(segments, assetPathMap);
+
+      const args = buildExportCommand({
+        segments,
+        audioTrack,
+        outputPath,
+        width,
+        height,
+        fps,
+        assetPathMap,
+      });
+
+      const result = await runFFmpeg({
+        args,
+        onProgress: (progress) => {
+          // Could send progress to renderer via a separate channel if needed
+          console.log(`[ffmpeg] frame=${progress.frame} fps=${progress.fps} time=${progress.time}`);
+        },
+        timeoutMs: 600000, // 10 minutes
+      });
+
+      if (!result.success) {
+        return { success: false, error: { code: 'FFMPEG_FAILED', message: result.error ?? 'Export failed', retryable: false, unknownOutcome: false } };
+      }
+
+      return { success: true, data: { outputPath } };
+    } catch (err) {
+      return { success: false, error: serializeError(err) };
+    }
   });
 
   // ── Credential IPC ────────────────────────────
