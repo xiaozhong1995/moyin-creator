@@ -175,10 +175,11 @@ function writeJsonAtomic(filePath, data) {
  * Returns true if a decoded URI path component is traversal, empty, or contains NUL.
  * Used for local-video:// / local-image:// URI bodies where empty components
  * indicate double-slashes or a leading slash that should not be present.
+ * Matches electron/uri-resolver.ts: rejects components containing '..' substring.
  * @param {string} component
  */
 function isUnsafeUriComponent(component) {
-  return component === '..' || component === '.' || component === '' || component.includes('\0');
+  return component.includes('..') || component === '.' || component === '' || component.includes('\0');
 }
 
 /**
