@@ -18,8 +18,11 @@ import { useSClassStore, type ShotGroup } from '@/stores/sclass-store';
 import { useDirectorStore } from '@/stores/director-store';
 import { useWorkflowStore } from '@/stores/workflow-store';
 import { useRenderJobStore } from '@/stores/render-job-store';
-import { submitRenderJob, pollJobUntilDone, downloadJobOutputs } from '@/lib/render/render-service';
+import { submitRenderJob, pollJobUntilDone, cancelRenderJob } from '@/lib/render/render-service';
 import { useProjectStore } from '@/stores/project-store';
+import { buildDirectorNegativePrompt, buildDirectorRenderInputs, buildDirectorRenderPrompt, getDirectorRenderGovernanceErrors } from '@/lib/render/director-render-input-builder';
+import { archiveDirectorRenderJob } from '@/lib/render/director-render-service';
+import { useMediaStore } from '@/stores/media-store';
 
 export interface ComfyUISGroupRenderOptions {
   instanceUrl: string;
@@ -82,7 +85,6 @@ export function useComfyUISGroupRender(): ComfyUISGroupRenderResult {
       videoStatus: 'generating',
       videoProgress: 0,
       videoError: null,
-      videoUrl: null,
     });
 
     const jobIds: string[] = [];
@@ -90,22 +92,51 @@ export function useComfyUISGroupRender(): ComfyUISGroupRenderResult {
 
     for (const scene of scenesToRender) {
       try {
+        const built = buildDirectorRenderInputs(scene, {
+          previousScenes: splitScenes,
+          workflowId: opts.workflowId,
+          instanceUrl: opts.instanceUrl,
+          prompt: buildDirectorRenderPrompt(scene),
+        });
+        const governanceErrors = getDirectorRenderGovernanceErrors(scene, opts.workflowId, splitScenes, built.fingerprint);
+        if (built.report.errors.length > 0 || governanceErrors.length > 0) throw new Error([...built.report.errors, ...governanceErrors].join('；'));
         const jobId = await submitRenderJob({
           projectId,
+          shotId: String(scene.id),
           type: 'video',
           backend: 'comfyui',
           workflowId: opts.workflowId,
           inputAssetIds: [],
-          prompt: scene.videoPrompt,
+            prompt: buildDirectorRenderPrompt(scene),
+            negativePrompt: buildDirectorNegativePrompt(scene),
           parameters: {
             instanceUrl: opts.instanceUrl,
             mediaDir: opts.mediaDir,
-            mainImageFilename: scene.imageHttpUrl ?? undefined,
-            endFrameFilename: scene.needsEndFrame ? (scene.endFrameHttpUrl ?? undefined) : undefined,
+            mainImageUri: built.inputs.main?.uri,
+            startFrameUri: built.inputs.startFrame?.uri,
+            endFrameUri: built.inputs.endFrame?.uri,
+            characterReferenceInputs: built.inputs.characterReferences,
+            characterReferenceUris: built.inputs.characterReferences.map((item) => item.uri),
+            sceneReferenceUris: built.inputs.sceneReferences.map((item) => item.uri),
+            locationReferenceUris: built.inputs.locationReferences.map((item) => item.uri),
+            inputResolutionNotes: built.report.notes,
+            renderInputFingerprint: built.fingerprint,
+            startFrameRequired: Boolean(built.inputs.startFrame?.required),
+            endFrameRequired: Boolean(built.inputs.endFrame?.required),
+            durationSeconds: Number(scene.duration) || 5,
             groupId: group.id,
           },
         });
         jobIds.push(jobId);
+        useDirectorStore.getState().updateSplitSceneVideo(scene.id, {
+          videoStatus: 'generating',
+          videoProgress: 0,
+          videoError: null,
+          activeRenderJobId: jobId,
+          renderInputFingerprint: built.fingerprint,
+        });
+        useDirectorStore.getState().markDownstreamContinuityStaleForProject(projectId, scene.id);
+        if (scene.workflowSelection) useDirectorStore.getState().updateSplitSceneField(scene.id, 'workflowSelection', { ...scene.workflowSelection, inputFingerprint: built.fingerprint, status: 'ready' });
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         console.error(`[useComfyUISGroupRender] scene ${scene.id} submit failed:`, message);
@@ -137,7 +168,7 @@ export function useComfyUISGroupRender(): ComfyUISGroupRenderResult {
     for (const jobId of jobIds) {
       const job = store.getJob(jobId);
       if (job && (job.status === 'submitted' || job.status === 'running')) {
-        store.markCancelled(jobId);
+        await cancelRenderJob(jobId);
       }
     }
     activeGroupJobsRef.current.delete(groupId);
@@ -181,6 +212,21 @@ async function pollGroupJobsAndWriteBack(
     (r) => r.status === 'rejected' || (r.status === 'fulfilled' && r.value.status !== 'succeeded'),
   );
 
+  const unknown = results.filter(
+    (r) => r.status === 'fulfilled' && r.value.status === 'unknown',
+  );
+
+  if (succeeded.length === 0 && unknown.length > 0) {
+    useSClassStore.getState().updateGroupVideoStatus(group.id, {
+      videoStatus: 'failed',
+      videoProgress: 0,
+      videoError: '部分任务结果未知，请在任务中心对账',
+    });
+    toast.warning(`分组 "${group.name}" 有任务结果未知，请人工对账`);
+    activeGroupJobsRef.current.delete(group.id);
+    return;
+  }
+
   if (succeeded.length === 0) {
     useSClassStore.getState().updateGroupVideoStatus(group.id, {
       videoStatus: 'failed',
@@ -192,23 +238,37 @@ async function pollGroupJobsAndWriteBack(
     return;
   }
 
-  // Download outputs for succeeded jobs
+  // Archive outputs for succeeded jobs. Each scene remains an independent job.
   const outputPaths: string[] = [];
-  for (const r of succeeded) {
-    await downloadJobOutputs(r.value.id, (asset) => {
-      if (asset.localUri) outputPaths.push(asset.localUri);
-    });
+  const archivedResults = await Promise.allSettled(succeeded.map((r) => archiveDirectorRenderJob(r.value.id)));
+  for (const result of archivedResults) {
+    if (result.status !== 'fulfilled') continue;
+    const outputMediaId = result.value.outputAssetIds[0];
+    const media = useMediaStore.getState().mediaFiles.find((item) => item.id === outputMediaId);
+    if (media?.url) outputPaths.push(media.url);
   }
 
   const primaryUrl = outputPaths[0] ?? null;
   const progress = Math.round((succeeded.length / jobIds.length) * 100);
-  const hasPartialFailure = failed.length > 0;
+  const archiveFailures = archivedResults.filter((result) => result.status === 'rejected').length;
+  const hasPartialFailure = failed.length > 0 || archiveFailures > 0;
+
+  if (outputPaths.length === 0) {
+    useSClassStore.getState().updateGroupVideoStatus(group.id, {
+      videoStatus: 'failed',
+      videoProgress: 0,
+      videoError: '远端任务完成，但视频素材归档失败，请在任务中心重试归档',
+    });
+    activeGroupJobsRef.current.delete(group.id);
+    toast.error(`分组 "${group.name}" 归档失败`);
+    return;
+  }
 
   useSClassStore.getState().updateGroupVideoStatus(group.id, {
     videoStatus: 'completed',
     videoProgress: progress,
     videoUrl: primaryUrl,
-    videoError: hasPartialFailure ? `${failed.length}/${jobIds.length} 个任务失败，请检查任务中心` : null,
+    videoError: hasPartialFailure ? `${failed.length + archiveFailures}/${jobIds.length} 个任务失败，请检查任务中心` : null,
   });
 
   if (hasPartialFailure) {

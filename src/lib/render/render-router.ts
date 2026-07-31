@@ -7,12 +7,14 @@
  * Selects and delegates to the correct backend adapter.
  */
 
-import type { GenerationJob, RenderBackend } from '@/lib/render/types';
-import type { RenderBackendAdapter, RenderRequest } from './providers/provider-adapter';
+import type { RenderBackend } from '@/lib/render/types';
+import type { RenderBackendAdapter } from './providers/provider-adapter';
 import { ComfyUIAdapter } from './providers/comfyui-adapter';
+import { ProviderVideoAdapter } from './providers/provider-api-adapter';
 
 const adapters: Partial<Record<RenderBackend, RenderBackendAdapter>> = {
   comfyui: new ComfyUIAdapter(),
+  provider_api: new ProviderVideoAdapter(),
 };
 
 export function getAdapter(backend: RenderBackend): RenderBackendAdapter {

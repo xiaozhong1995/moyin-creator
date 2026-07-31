@@ -12,8 +12,8 @@ import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
 import { nanoid } from 'nanoid';
 import { createProjectScopedStorage } from '@/lib/project-storage';
-import type { GenerationJob, GenerationJobStatus, RenderBackend, GenerationJobType } from '@/lib/render/types';
-import { isTerminalStatus, isActiveStatus } from '@/lib/render/types';
+import type { GenerationJob, RenderBackend, GenerationJobType } from '@/lib/render/types';
+import { isActiveStatus } from '@/lib/render/types';
 
 // ─────────────────────────────────────────────
 // Job creation input
@@ -89,10 +89,18 @@ interface RenderJobStoreState {
 
   // Lifecycle
   markSubmitted: (id: string, remoteTaskId: string, instanceId?: string) => void;
+  markUploading: (id: string) => void;
   markRunning: (id: string, progress?: number) => void;
-  markSucceeded: (id: string, outputAssetIds: string[]) => void;
+  markSucceeded: (id: string, outputAssetIds: string[], remoteOutputs?: GenerationJob['remoteOutputs']) => void;
+  markDownloading: (id: string) => void;
+  markImporting: (id: string) => void;
+  markImported: (id: string, outputAssetIds: string[]) => void;
+  markArchiveFailed: (id: string, errorMessage: string) => void;
   markFailed: (id: string, errorCode: string, errorMessage: string, unknownOutcome?: boolean) => void;
   markCancelled: (id: string) => void;
+  confirmUnknownSucceeded: (id: string) => void;
+  resolveUnknownFailed: (id: string, errorMessage?: string) => void;
+  resolveUnknownCancelled: (id: string) => void;
   retry: (id: string) => GenerationJob;
 }
 
@@ -185,9 +193,12 @@ export const useRenderJobStore = create<RenderJobStoreState>()(
         return Object.values(get().jobs).find((j) => {
           if (j.projectId !== input.projectId) return false;
           if (
+            j.status !== 'queued' &&
+            j.status !== 'uploading' &&
             j.status !== 'submitted' &&
             j.status !== 'running' &&
-            j.status !== 'succeeded' &&
+            j.status !== 'downloading' &&
+            j.status !== 'importing' &&
             j.status !== 'unknown'
           ) {
             return false;
@@ -221,17 +232,44 @@ export const useRenderJobStore = create<RenderJobStoreState>()(
         });
       },
 
+      markUploading(id) {
+        get().updateJob(id, { status: 'uploading', progress: 0 });
+      },
+
       markRunning(id, progress = 0) {
         get().updateJob(id, { status: 'running', progress });
       },
 
-      markSucceeded(id, outputAssetIds) {
+      markSucceeded(id, outputAssetIds, remoteOutputs) {
         get().updateJob(id, {
           status: 'succeeded',
           outputAssetIds,
+          ...(remoteOutputs ? { remoteOutputs } : {}),
           progress: 100,
           unknownOutcome: false,
           completedAt: Date.now(),
+        });
+      },
+
+      markDownloading(id) {
+        get().updateJob(id, { status: 'downloading', progress: 100, errorCode: undefined, errorMessage: undefined });
+      },
+
+      markImporting(id) {
+        get().updateJob(id, { status: 'importing', progress: 100 });
+      },
+
+      markImported(id, outputAssetIds) {
+        get().updateJob(id, {
+          status: 'imported', outputAssetIds, progress: 100,
+          unknownOutcome: false, completedAt: Date.now(), errorCode: undefined, errorMessage: undefined,
+        });
+      },
+
+      markArchiveFailed(id, errorMessage) {
+        get().updateJob(id, {
+          status: 'archive_failed', errorCode: 'COMFY_DOWNLOAD_FAILED', errorMessage,
+          unknownOutcome: false, completedAt: Date.now(),
         });
       },
 
@@ -249,10 +287,31 @@ export const useRenderJobStore = create<RenderJobStoreState>()(
         get().updateJob(id, { status: 'cancelled', completedAt: Date.now() });
       },
 
+      confirmUnknownSucceeded(id) {
+        const job = get().getJob(id);
+        if (!job || job.status !== 'unknown') throw new Error('只有未知结果任务可以确认成功');
+        get().updateJob(id, {
+          status: 'succeeded', progress: 100, unknownOutcome: false,
+          errorCode: undefined, errorMessage: undefined,
+        });
+      },
+
+      resolveUnknownFailed(id, errorMessage = '用户确认远端任务失败') {
+        const job = get().getJob(id);
+        if (!job || job.status !== 'unknown') throw new Error('只有未知结果任务可以确认失败');
+        get().markFailed(id, 'USER_CONFIRMED_FAILED', errorMessage, false);
+      },
+
+      resolveUnknownCancelled(id) {
+        const job = get().getJob(id);
+        if (!job || job.status !== 'unknown') throw new Error('只有未知结果任务可以取消');
+        get().markCancelled(id);
+      },
+
       retry(id) {
         const existing = get().getJob(id);
         if (!existing) throw new Error(`Job ${id} not found`);
-        if (existing.status !== 'failed') {
+        if (existing.status !== 'failed' && existing.status !== 'archive_failed') {
           throw new Error(
             `Cannot retry job ${id}: status is "${existing.status}", only "failed" jobs can be retried`,
           );
@@ -265,6 +324,7 @@ export const useRenderJobStore = create<RenderJobStoreState>()(
           progress: 0,
           retryCount: existing.retryCount + 1,
           outputAssetIds: [],
+          remoteOutputs: existing.remoteOutputs,
           remoteTaskId: undefined,
           instanceId: undefined,
           errorCode: undefined,
@@ -295,5 +355,9 @@ export function selectJobsNeedingReconciliation(jobs: GenerationJob[]): Generati
 }
 
 export function selectJobsForRecovery(jobs: GenerationJob[]): GenerationJob[] {
-  return jobs.filter((j) => j.status === 'submitted' || j.status === 'running' || j.status === 'unknown');
+  return jobs.filter((j) =>
+    j.status === 'submitted' || j.status === 'running' || j.status === 'unknown' ||
+    j.status === 'succeeded' || j.status === 'downloading' || j.status === 'importing' ||
+    j.status === 'archive_failed',
+  );
 }

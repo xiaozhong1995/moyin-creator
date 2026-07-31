@@ -35,6 +35,7 @@ export interface JobStatusResult {
   errorCode?: string;
   errorMessage?: string;
   unknownOutcome?: boolean;
+  remoteOutputs?: GenerationJob['remoteOutputs'];
 }
 
 export interface RenderBackendAdapter {

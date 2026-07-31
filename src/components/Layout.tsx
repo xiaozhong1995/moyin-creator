@@ -26,6 +26,10 @@ import { SettingsPanel } from "@/components/panels/SettingsPanel";
 import { ExportView } from "@/components/panels/export";
 import { OverviewPanel } from "@/components/panels/overview";
 import { AssetsView } from "@/components/panels/assets";
+import { RenderCenter } from "@/components/panels/render-center";
+import { TimelinePanel } from "@/components/panels/timeline";
+import { SkillsPanel } from "@/components/panels/skills";
+import { DataStoryPanel } from "@/components/panels/data-story";
 
 export function Layout() {
   const { activeTab, inProject } = useMediaPanelStore();
@@ -44,7 +48,7 @@ export function Layout() {
 
   // Full-screen views (no resizable panels)
   // 这些板块有自己的多栏布局，不需要全局的预览和属性面板
-  const fullScreenTabs = ["export", "settings", "overview", "script", "characters", "scenes", "freedom", "assets"];
+  const fullScreenTabs = ["export", "settings", "overview", "script", "characters", "scenes", "freedom", "assets", "render", "timeline", "data-story", "skills"];
   if (fullScreenTabs.includes(activeTab)) {
     return (
       <div className="h-full flex bg-background">
@@ -59,6 +63,10 @@ export function Layout() {
           {activeTab === "scenes" && <ScenesView />}
           {activeTab === "freedom" && <FreedomView />}
           {activeTab === "assets" && <AssetsView />}
+          {activeTab === "render" && <RenderCenter />}
+          {activeTab === "timeline" && <TimelinePanel />}
+          {activeTab === "data-story" && <DataStoryPanel />}
+          {activeTab === "skills" && <SkillsPanel />}
         </div>
       </div>
     );

@@ -94,6 +94,14 @@ declare global {
       getCredentialStatus: (key: string) => Promise<{ success: boolean; data?: { key: string; isSet: boolean; isEncrypted: boolean }; error?: RenderAPIError }>;
       saveCredential: (key: string, value: string) => Promise<{ success: boolean; error?: RenderAPIError }>;
       deleteCredential: (key: string) => Promise<{ success: boolean; error?: RenderAPIError }>;
+      xgcConnect: (token: string) => Promise<{ success: boolean; data?: XgcAccount; error?: RenderAPIError }>;
+      xgcDisconnect: () => Promise<{ success: boolean; error?: RenderAPIError }>;
+      xgcGetAccount: () => Promise<{ success: boolean; data?: XgcAccount; error?: RenderAPIError }>;
+      xgcListInstances: () => Promise<{ success: boolean; data?: XgcInstance[]; error?: RenderAPIError }>;
+      xgcDeploy: (input: XgcDeployInput) => Promise<{ success: boolean; data?: XgcDeployResult; error?: RenderAPIError }>;
+      xgcInstanceAction: (input: XgcInstanceActionInput) => Promise<{ success: boolean; data?: XgcActionResult; error?: RenderAPIError }>;
+      xgcCheckComfy: (instanceId: string) => Promise<{ success: boolean; data?: XgcComfyHealth; error?: RenderAPIError }>;
+      readBuiltinWorkflow: (filename: string) => Promise<{ success: boolean; data?: Record<string, unknown>; error?: RenderAPIError }>;
     };
     audioAPI?: {
       openDialog: () => Promise<{ success: boolean; data: { filePath: string } | null; error?: { code: string; message: string } }>;
@@ -132,4 +140,59 @@ declare global {
       }>;
     };
   }
+}
+
+interface XgcAccount {
+  identity: string;
+  balance: number | null;
+  balanceLabel: string;
+}
+
+interface XgcInstance {
+  id: string;
+  name: string;
+  status: string;
+  gpuModel: string | null;
+  createdAt: string | null;
+  webUrl: string | null;
+}
+
+interface XgcDeployInput {
+  gpuModel: string;
+  gpuCount: number;
+  dataCenterId: number;
+  image: string;
+  imageType: 'public' | 'community' | 'private';
+  storage: boolean;
+  storageMountPath: string;
+  sshkey?: string;
+  systemDiskExpand: boolean;
+  systemDiskExpandSize: number;
+  name: string;
+}
+
+interface XgcDeployResult {
+  instance: XgcInstance | null;
+  providerStatus: string | null;
+}
+
+interface XgcInstanceActionInput {
+  id: string;
+  action: 'boot' | 'shutdown' | 'release_gpu' | 'destroy' | 'shutdown_destroy';
+  gpuModel?: string;
+  gpuCount?: number;
+}
+
+interface XgcActionResult {
+  instanceId: string;
+  action: XgcInstanceActionInput['action'];
+  providerStatus: string | null;
+}
+
+interface XgcComfyHealth {
+  reachable: boolean;
+  systemStats: boolean;
+  objectInfo: boolean;
+  message: string;
+  baseUrl: string | null;
 }

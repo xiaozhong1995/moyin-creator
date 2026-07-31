@@ -49,6 +49,13 @@ import {
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
 import {
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
   Settings,
   Key,
   Plus,
@@ -76,11 +83,16 @@ import {
   RefreshCw,
   Upload,
   ExternalLink,
+  Cloud,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { toast } from "sonner";
 import { uploadToImageHost } from "@/lib/image-host";
 import { UpdateDialog } from "@/components/UpdateDialog";
+import { XgcWorkstationPanel } from "@/components/settings/XgcWorkstationPanel";
+import { useWorkflowStore } from "@/stores/workflow-store";
+import { isComfyApiWorkflow, isComfyCanvasWorkflow } from "@/lib/render/comfy-workflow-converter";
+import { getWorkflowImageSlots } from "@/lib/render/workflow-template";
 import type { AvailableUpdateInfo } from "@/types/update";
 import packageJson from "../../../package.json";
 
@@ -144,6 +156,14 @@ export function SettingsPanel() {
   const [updateDialogOpen, setUpdateDialogOpen] = useState(false);
   const [availableUpdate, setAvailableUpdate] = useState<AvailableUpdateInfo | null>(null);
   const [appVersion, setAppVersion] = useState(packageJson.version);
+  const workflowTemplateMap = useWorkflowStore((state) => state.templates);
+  const workflowTemplates = useMemo(() => Object.values(workflowTemplateMap), [workflowTemplateMap]);
+  const addImportedTemplate = useWorkflowStore((state) => state.addImportedTemplate);
+  const removeWorkflowTemplate = useWorkflowStore((state) => state.removeTemplate);
+  const renameWorkflowTemplate = useWorkflowStore((state) => state.renameTemplate);
+  const [workflowName, setWorkflowName] = useState('');
+  const [workflowRenameTarget, setWorkflowRenameTarget] = useState<{ id: string; name: string } | null>(null);
+  const [workflowRenameValue, setWorkflowRenameValue] = useState('');
   const visibleImageHostProviders = useMemo(
     () => imageHostProviders.filter(isVisibleImageHostProvider),
     [imageHostProviders],
@@ -688,6 +708,20 @@ export function SettingsPanel() {
             >
               <HardDrive className="h-4 w-4 mr-2" />
               存储
+            </TabsTrigger>
+            <TabsTrigger
+              value="workstation"
+              className="data-[state=active]:bg-transparent data-[state=active]:shadow-none data-[state=active]:border-b-2 data-[state=active]:border-primary rounded-none px-4 h-12"
+            >
+              <Cloud className="h-4 w-4 mr-2" />
+              GPU 工作站
+            </TabsTrigger>
+            <TabsTrigger
+              value="workflows"
+              className="data-[state=active]:bg-transparent data-[state=active]:shadow-none data-[state=active]:border-b-2 data-[state=active]:border-primary rounded-none px-4 h-12"
+            >
+              <Folder className="h-4 w-4 mr-2" />
+              工作流
             </TabsTrigger>
           </TabsList>
         </div>
@@ -1321,6 +1355,75 @@ export function SettingsPanel() {
           </ScrollArea>
         </TabsContent>
 
+        {/* Workstation Tab */}
+        <TabsContent value="workstation" className="flex-1 overflow-hidden mt-0">
+          <ScrollArea className="h-full">
+            <div className="p-8 max-w-4xl mx-auto">
+              <XgcWorkstationPanel />
+            </div>
+          </ScrollArea>
+        </TabsContent>
+
+        <TabsContent value="workflows" className="flex-1 overflow-hidden mt-0">
+          <ScrollArea className="h-full">
+            <div className="p-8 max-w-4xl mx-auto space-y-6">
+              <div>
+                <h3 className="text-lg font-bold text-foreground flex items-center gap-2"><Folder className="h-5 w-5" />ComfyUI 工作流</h3>
+                <p className="text-sm text-muted-foreground mt-1">导入画布 JSON 后自动转换为 API Prompt JSON，转换后的工作流会立即出现在渲染中心。</p>
+              </div>
+              <div className="border border-border bg-card p-4 space-y-3">
+                <Label htmlFor="workflow-name">工作流名称（可选）</Label>
+                <Input id="workflow-name" value={workflowName} onChange={(event) => setWorkflowName(event.target.value)} placeholder="例如：LTX 首尾帧工作流" />
+                <label className="inline-flex cursor-pointer items-center gap-2 rounded-md border border-input px-3 py-2 text-sm hover:bg-muted">
+                  <Upload className="h-4 w-4" />导入 ComfyUI JSON
+                  <input className="hidden" type="file" accept=".json,application/json" onChange={(event) => {
+                    const file = event.target.files?.[0];
+                    event.currentTarget.value = '';
+                    if (!file) return;
+                    const reader = new FileReader();
+                    reader.onload = () => {
+                      try {
+                        const raw = JSON.parse(String(reader.result)) as unknown;
+                        if (!isComfyCanvasWorkflow(raw) && !isComfyApiWorkflow(raw)) throw new Error('文件不是 ComfyUI 画布或 API JSON');
+                        const template = addImportedTemplate(workflowName.trim() || file.name.replace(/\.json$/i, ''), raw as Record<string, unknown>);
+                        setWorkflowName('');
+                        toast.success(`已导入工作流：${template.name}${isComfyCanvasWorkflow(raw) ? '（画布已转换为 API）' : ''}`);
+                      } catch (error) {
+                        toast.error(error instanceof Error ? error.message : '导入工作流失败');
+                      }
+                    };
+                    reader.onerror = () => toast.error('无法读取工作流文件');
+                    reader.readAsText(file);
+                  }} />
+                </label>
+                <p className="text-xs text-muted-foreground">支持 ComfyUI 的画布格式（含 nodes/links）和 API Prompt 格式。导入后会自动识别图像输入、提示词、种子、时长和视频输出。</p>
+              </div>
+              <div className="space-y-3">
+                {workflowTemplates.length === 0 ? <div className="border border-dashed p-8 text-center text-sm text-muted-foreground">暂无工作流</div> : workflowTemplates.map((template) => (
+                  <div key={template.id} className="border border-border bg-card p-4">
+                    <div className="flex items-start justify-between gap-3">
+                      <div><div className="font-medium">{template.name}</div><div className="mt-1 text-xs text-muted-foreground">{template.source === 'builtin' ? '内置' : '已导入'} · API Prompt · {template.id}</div></div>
+                      <div className="flex shrink-0 items-center gap-1">
+                        <Button size="icon" variant="ghost" title="重命名工作流" aria-label={`重命名工作流 ${template.name}`} onClick={() => { setWorkflowRenameTarget({ id: template.id, name: template.name }); setWorkflowRenameValue(template.name); }}><Pencil className="h-4 w-4" /></Button>
+                        {template.source === 'imported' && <Button size="sm" variant="ghost" onClick={() => { removeWorkflowTemplate(template.id); toast.success('已删除工作流'); }}><Trash2 className="mr-1 h-4 w-4" />删除</Button>}
+                      </div>
+                    </div>
+                    <div className="mt-3 flex flex-wrap gap-2 text-xs text-muted-foreground"><span>主图 {getWorkflowImageSlots(template).some((slot) => slot.role === 'main') ? '✓' : '—'}</span><span>首帧 {getWorkflowImageSlots(template).some((slot) => slot.role === 'start_frame') ? '✓' : '—'}</span><span>尾帧 {getWorkflowImageSlots(template).some((slot) => slot.role === 'end_frame') ? '✓' : '—'}</span><span>参考图 {getWorkflowImageSlots(template).some((slot) => ['scene', 'location', 'character_reference'].includes(slot.role)) ? '✓' : '—'}</span><span>输出 {template.binding.outputs?.length ? '✓' : '—'}</span></div>
+                    {template.bindingMetadata && <div className="mt-3 border-t border-border pt-3 text-xs">
+                      <div className={cn('font-medium', template.bindingMetadata.confidence === 'needs_review' ? 'text-amber-600' : 'text-muted-foreground')}>
+                        自动打标：{template.bindingMetadata.confidence === 'high' ? '高置信度' : template.bindingMetadata.confidence === 'medium' ? '中等置信度' : '待确认'}
+                      </div>
+                      {template.bindingMetadata.notes.map((note) => <div key={note} className="mt-1 text-amber-600">{note}</div>)}
+                      {template.bindingMetadata.imageSlots.map((slot) => <div key={`${slot.nodeId}-${slot.role}`} className="mt-1 text-muted-foreground">节点 {slot.nodeId} · {slot.role === 'main' ? '主图' : slot.role === 'start_frame' ? '首帧' : slot.role === 'end_frame' ? '尾帧' : slot.role === 'scene' ? '场景参考' : slot.role === 'location' ? '位置参考' : slot.role === 'character_reference' ? '角色参考' : '未分类'} · {slot.evidence}</div>)}
+                    </div>}
+                    {template.conversionWarnings?.map((warning) => <div key={warning} className="mt-2 text-xs text-amber-600">{warning}</div>)}
+                  </div>
+                ))}
+              </div>
+            </div>
+          </ScrollArea>
+        </TabsContent>
+
         {/* Storage Tab */}
         <TabsContent value="storage" className="flex-1 overflow-hidden mt-0">
           <ScrollArea className="h-full">
@@ -1592,6 +1695,34 @@ export function SettingsPanel() {
       </Tabs>
 
       {/* Dialogs */}
+      <Dialog open={workflowRenameTarget !== null} onOpenChange={(open) => { if (!open) setWorkflowRenameTarget(null); }}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>重命名工作流</DialogTitle>
+          </DialogHeader>
+          <Input
+            value={workflowRenameValue}
+            onChange={(event) => setWorkflowRenameValue(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key !== 'Enter' || !workflowRenameValue.trim() || !workflowRenameTarget) return;
+              renameWorkflowTemplate(workflowRenameTarget.id, workflowRenameValue);
+              setWorkflowRenameTarget(null);
+              toast.success('工作流名称已更新');
+            }}
+            placeholder="输入新名称..."
+            autoFocus
+          />
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setWorkflowRenameTarget(null)}>取消</Button>
+            <Button disabled={!workflowRenameValue.trim() || !workflowRenameTarget} onClick={() => {
+              if (!workflowRenameTarget) return;
+              renameWorkflowTemplate(workflowRenameTarget.id, workflowRenameValue);
+              setWorkflowRenameTarget(null);
+              toast.success('工作流名称已更新');
+            }}>确定</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       <AddProviderDialog
         open={addDialogOpen}
         onOpenChange={setAddDialogOpen}

@@ -14,8 +14,10 @@ import { toast } from 'sonner';
 import { useDirectorStore, type SplitScene } from '@/stores/director-store';
 import { useWorkflowStore } from '@/stores/workflow-store';
 import { useRenderJobStore } from '@/stores/render-job-store';
-import { submitRenderJob, pollJobUntilDone, downloadJobOutputs } from '@/lib/render/render-service';
+import { submitRenderJob, pollJobUntilDone, cancelRenderJob } from '@/lib/render/render-service';
 import { useProjectStore } from '@/stores/project-store';
+import { buildDirectorNegativePrompt, buildDirectorRenderInputs, buildDirectorRenderPrompt, getDirectorRenderGovernanceErrors } from '@/lib/render/director-render-input-builder';
+import { archiveDirectorRenderJob } from '@/lib/render/director-render-service';
 
 export interface ComfyUIShotRenderOptions {
   /** ComfyUI instance URL, e.g. http://127.0.0.1:8188 */
@@ -70,46 +72,79 @@ export function useComfyUIShotRender(): ComfyUIShotRenderResult {
       return;
     }
 
+    const previousScenes = projectId
+      ? directorStore().projects[projectId]?.splitScenes
+      : undefined;
+    const built = buildDirectorRenderInputs(scene, {
+      previousScenes,
+      workflowId: opts.workflowId,
+      instanceUrl: opts.instanceUrl,
+      prompt: buildDirectorRenderPrompt(scene),
+    });
+    const governanceErrors = getDirectorRenderGovernanceErrors(scene, opts.workflowId, previousScenes, built.fingerprint);
+    if (built.report.errors.length > 0 || governanceErrors.length > 0) {
+      toast.error([...built.report.errors, ...governanceErrors].join('；'));
+      return;
+    }
+
     // Mark scene as generating in director store
     directorStore().updateSplitSceneVideo(scene.id, {
       videoStatus: 'generating',
       videoProgress: 0,
       videoError: null,
-      videoUrl: null,
     });
 
     try {
       const jobId = await submitRenderJob({
         projectId,
+        shotId: String(scene.id),
         type: 'video',
         backend: 'comfyui',
         workflowId: opts.workflowId,
         inputAssetIds: [],
-        prompt: scene.videoPrompt,
+        prompt: buildDirectorRenderPrompt(scene),
+        negativePrompt: buildDirectorNegativePrompt(scene),
         parameters: {
           instanceUrl: opts.instanceUrl,
           mediaDir: opts.mediaDir,
-          // Pass filenames for the workflow builder
-          mainImageFilename: scene.imageHttpUrl ?? undefined,
-          endFrameFilename: scene.needsEndFrame ? (scene.endFrameHttpUrl ?? undefined) : undefined,
+          mainImageUri: built.inputs.main?.uri,
+          startFrameUri: built.inputs.startFrame?.uri,
+          endFrameUri: built.inputs.endFrame?.uri,
+          characterReferenceInputs: built.inputs.characterReferences,
+          characterReferenceUris: built.inputs.characterReferences.map((item) => item.uri),
+          sceneReferenceUris: built.inputs.sceneReferences.map((item) => item.uri),
+          locationReferenceUris: built.inputs.locationReferences.map((item) => item.uri),
+          inputResolutionNotes: built.report.notes,
+          renderInputFingerprint: built.fingerprint,
+          startFrameRequired: Boolean(scene.continuityMode === 'shared_boundary'),
+          endFrameRequired: Boolean(scene.needsEndFrame),
+          durationSeconds: Number(scene.duration) || 5,
         },
       });
 
       activeRendersRef.current.set(scene.id, jobId);
+      directorStore().updateSplitSceneField(scene.id, 'activeRenderJobId', jobId);
+      directorStore().updateSplitSceneField(scene.id, 'renderInputFingerprint', built.fingerprint);
+      directorStore().markDownstreamContinuityStaleForProject(projectId, scene.id);
+      if (scene.workflowSelection) directorStore().updateSplitSceneField(scene.id, 'workflowSelection', { ...scene.workflowSelection, inputFingerprint: built.fingerprint, status: 'ready' });
       toast.info(`场景 ${scene.id} 已提交 ComfyUI 渲染`);
 
       // Poll until done (non-blocking — runs in background)
       void pollAndWriteBack(scene.id, jobId, opts.mediaDir, directorStore, activeRendersRef);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      directorStore().updateSplitSceneVideo(scene.id, {
-        videoStatus: 'failed',
-        videoProgress: 0,
-        videoError: message,
-      });
+      const currentScene = directorStore().projects[projectId]?.splitScenes.find((item) => item.id === scene.id);
+      if (!currentScene?.activeRenderJobId || currentScene.activeRenderJobId === existingJobId) {
+        directorStore().updateSplitSceneVideo(scene.id, {
+          videoStatus: 'failed',
+          videoProgress: 0,
+          videoError: message,
+          activeRenderJobId: undefined,
+        });
+      }
       toast.error(`场景 ${scene.id} 提交失败: ${message}`);
     }
-  }, []);
+  }, [directorStore]);
 
   const cancelShotRender = useCallback(async (sceneId: number) => {
     const jobId = activeRendersRef.current.get(sceneId);
@@ -122,15 +157,16 @@ export function useComfyUIShotRender(): ComfyUIShotRenderResult {
       return;
     }
 
-    store.markCancelled(jobId);
+    await cancelRenderJob(jobId);
     activeRendersRef.current.delete(sceneId);
 
     directorStore().updateSplitSceneVideo(sceneId, {
       videoStatus: 'failed',
       videoError: '已取消',
+      activeRenderJobId: undefined,
     });
     toast.info(`场景 ${sceneId} 渲染已取消`);
-  }, []);
+  }, [directorStore]);
 
   const isRendering = useCallback((sceneId: number): boolean => {
     const jobId = activeRendersRef.current.get(sceneId);
@@ -158,38 +194,57 @@ async function pollAndWriteBack(
 
     if (completedJob.status === 'succeeded') {
       // Download output files and build local path
-      let outputPath: string | null = null;
-      await downloadJobOutputs(jobId, (asset) => {
-        if (!outputPath && (asset.kind === 'video' || asset.kind === 'image')) {
-          outputPath = asset.localUri ?? null;
-        }
-      });
+      await archiveDirectorRenderJob(jobId);
 
-      directorStore().updateSplitSceneVideo(sceneId, {
-        videoStatus: 'completed',
-        videoProgress: 100,
-        videoUrl: outputPath,
-        videoError: null,
-      });
+      const activeProjectId = useProjectStore.getState().activeProjectId;
+      const currentScene = activeProjectId
+        ? directorStore().projects[activeProjectId]?.splitScenes.find((item) => item.id === sceneId)
+        : undefined;
+      if (!currentScene || currentScene.activeRenderJobId !== jobId) return;
       toast.success(`场景 ${sceneId} 渲染完成`);
     } else if (completedJob.status === 'cancelled') {
       // Already handled in cancelShotRender
+    } else if (completedJob.status === 'unknown') {
+      const currentScene = getCurrentScene(directorStore, sceneId);
+      if (currentScene?.activeRenderJobId === jobId) {
+        directorStore().updateSplitSceneVideo(sceneId, {
+          videoError: completedJob.errorMessage ?? '任务结果未知，请人工对账',
+        });
+      }
+      toast.warning(`场景 ${sceneId} 任务结果未知，请在任务中心对账`);
     } else {
-      directorStore().updateSplitSceneVideo(sceneId, {
-        videoStatus: 'failed',
-        videoProgress: 0,
-        videoError: completedJob.errorMessage ?? '渲染失败',
-      });
+      const currentScene = getCurrentScene(directorStore, sceneId);
+      if (currentScene?.activeRenderJobId === jobId) {
+        directorStore().updateSplitSceneVideo(sceneId, {
+          videoStatus: 'failed',
+          videoProgress: 0,
+          videoError: completedJob.errorMessage ?? '渲染失败',
+          activeRenderJobId: undefined,
+        });
+      }
       toast.error(`场景 ${sceneId} 渲染失败: ${completedJob.errorMessage ?? '未知错误'}`);
     }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    directorStore().updateSplitSceneVideo(sceneId, {
-      videoStatus: 'failed',
-      videoError: message,
-    });
+    const currentScene = getCurrentScene(directorStore, sceneId);
+    const failedJob = useRenderJobStore.getState().getJob(jobId);
+    if (failedJob?.status !== 'archive_failed' && currentScene?.activeRenderJobId === jobId) {
+      directorStore().updateSplitSceneVideo(sceneId, { videoStatus: 'failed', videoError: message, activeRenderJobId: undefined });
+    }
     toast.error(`场景 ${sceneId} 渲染出错: ${message}`);
   } finally {
-    activeRendersRef.current.delete(sceneId);
+    if (activeRendersRef.current.get(sceneId) === jobId) {
+      activeRendersRef.current.delete(sceneId);
+    }
   }
+}
+
+function getCurrentScene(
+  directorStore: typeof useDirectorStore.getState,
+  sceneId: number,
+): SplitScene | undefined {
+  const projectId = useProjectStore.getState().activeProjectId;
+  return projectId
+    ? directorStore().projects[projectId]?.splitScenes.find((item) => item.id === sceneId)
+    : undefined;
 }

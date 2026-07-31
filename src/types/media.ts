@@ -38,6 +38,10 @@ export interface MediaFile {
   folderId?: string | null; // null = root folder
   // Source tracking for AI-generated content
   source?: MediaSource;
+  /** Render archive idempotency metadata. */
+  sourceJobId?: string;
+  sourceOutputName?: string;
+  renderMetadata?: Record<string, unknown>;
   // Project association (for isolation)
   projectId?: string;
 }

@@ -17,6 +17,10 @@
     "seedInputKey": "noise_seed",
     "motionNodeId": "71",
     "motionInputKey": "text",
+    "positivePromptNodeId": "71",
+    "positivePromptInputKey": "text",
+    "negativePromptNodeId": "78",
+    "negativePromptInputKey": "text",
     "durationNodeId": "136",
     "durationInputKey": "value",
     "subtitleNodeId": "",
@@ -69,6 +73,13 @@
       "required": false,
       "fallbackRole": "main",
       "purpose": "角色外观身份参考；该节点作为额外参考输入保留，必要时可替换 image_5 的位置参考。"
+    }
+  ],
+  "outputBindings": [
+    {
+      "nodeId": "79",
+      "role": "video_result",
+      "kind": "video"
     }
   ],
   "notes": [

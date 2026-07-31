@@ -91,6 +91,9 @@ interface MediaStore {
     duration?: number;
     folderId?: string | null;
     projectId?: string;
+    sourceJobId?: string;
+    sourceOutputName?: string;
+    renderMetadata?: Record<string, unknown>;
   }) => string;
   
   // Get or create system category folder (replaces getOrCreateAIFolder)
@@ -490,7 +493,13 @@ export const useMediaStore = create<MediaStore>()(
   },
 
   // AI generated content - add from URL without File object
-  addMediaFromUrl: ({ url, name, type, source, thumbnailUrl, duration, folderId, projectId }) => {
+  addMediaFromUrl: ({ url, name, type, source, thumbnailUrl, duration, folderId, projectId, sourceJobId, sourceOutputName, renderMetadata }) => {
+    const existing = get().mediaFiles.find((file) =>
+      Boolean(sourceJobId && sourceOutputName) &&
+      file.sourceJobId === sourceJobId &&
+      file.sourceOutputName === sourceOutputName,
+    );
+    if (existing) return existing.id;
     const id = generateUUID();
     const newItem: MediaFile = {
       id,
@@ -502,6 +511,9 @@ export const useMediaStore = create<MediaStore>()(
       source,
       folderId: folderId ?? null,
       projectId,
+      sourceJobId,
+      sourceOutputName,
+      renderMetadata,
       file: null as any, // No file object for URL-based media
     };
     

@@ -13,13 +13,17 @@ import {
   PaletteIcon,
   LayoutDashboardIcon,
   FolderOpenIcon,
+  ListVideoIcon,
+  AudioWaveformIcon,
+  BrainCircuitIcon,
+  ChartNoAxesCombinedIcon,
   LucideIcon,
 } from "lucide-react";
 import { create } from "zustand";
 import type { CharacterIdentityAnchors, CharacterNegativePrompt } from "@/types/script";
 
 // Tab-based navigation (simpler flat structure)
-export type Tab = "dashboard" | "overview" | "script" | "characters" | "scenes" | "freedom" | "director" | "sclass" | "assets" | "media" | "export" | "settings";
+export type Tab = "dashboard" | "overview" | "script" | "characters" | "scenes" | "freedom" | "director" | "sclass" | "assets" | "media" | "render" | "timeline" | "data-story" | "skills" | "export" | "settings";
 
 export interface NavItem {
   id: Tab;
@@ -36,6 +40,10 @@ export const mainNavItems: NavItem[] = [
   { id: "scenes", label: "场景", icon: MapPinIcon, phase: "02" },
   { id: "director", label: "导演", icon: ClapperboardIcon, phase: "03" },
   { id: "sclass", label: "S级", icon: SparklesIcon, phase: "03" },
+  { id: "render", label: "渲染", icon: ListVideoIcon, phase: "03" },
+  { id: "timeline", label: "时间线", icon: AudioWaveformIcon, phase: "04" },
+  { id: "data-story", label: "数据叙事", icon: ChartNoAxesCombinedIcon, phase: "04" },
+  { id: "skills", label: "Skill", icon: BrainCircuitIcon },
   { id: "assets", label: "资产", icon: FolderOpenIcon },
   { id: "media", label: "素材", icon: VideoIcon },
   { id: "export", label: "导出", icon: FilmIcon, phase: "04" },
@@ -74,6 +82,10 @@ export const tabs: { [key in Tab]: { icon: LucideIcon; label: string; stage?: St
   sclass: { icon: SparklesIcon, label: "S级", stage: "director" },
   assets: { icon: FolderOpenIcon, label: "资产" },
   media: { icon: VideoIcon, label: "素材" },
+  render: { icon: ListVideoIcon, label: "渲染", stage: "director" },
+  timeline: { icon: AudioWaveformIcon, label: "时间线", stage: "export" },
+  "data-story": { icon: ChartNoAxesCombinedIcon, label: "数据叙事", stage: "export" },
+  skills: { icon: BrainCircuitIcon, label: "Skill" },
   export: { icon: FilmIcon, label: "导出", stage: "export" },
   settings: { icon: SettingsIcon, label: "设置" },
 };

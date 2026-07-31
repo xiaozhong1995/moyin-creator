@@ -15,9 +15,12 @@ import * as crypto from 'crypto';
 import { ComfyClient, ComfyClientError } from './comfy-client';
 import { getCredentialStore } from './credential-store';
 import type { CredentialKey } from './credential-store';
+import { XgcClient, XgcClientError } from './xgc-client';
+import type { XgcAction, XgcDeployInput } from './xgc-client';
 import { getStorageBasePath, isSubdirectory } from './main';
 
 const ALLOWED_OUTPUT_EXTENSIONS = new Set(['mp4', 'webm', 'mov', 'gif', 'png', 'jpg', 'jpeg']);
+const ALLOWED_WORKFLOW_FILES = new Set(['ltx23-aniflow-shot-api.json', 'ltx23-aniflow-shot-binding.json']);
 
 // ─────────────────────────────────────────────
 // Error serialization
@@ -33,6 +36,15 @@ interface SerializedRenderError {
 
 function serializeError(err: unknown): SerializedRenderError {
   if (err instanceof ComfyClientError) {
+    return {
+      code: err.code,
+      message: err.message,
+      retryable: err.retryable,
+      unknownOutcome: err.unknownOutcome,
+      httpStatus: err.httpStatus,
+    };
+  }
+  if (err instanceof XgcClientError) {
     return {
       code: err.code,
       message: err.message,
@@ -113,6 +125,25 @@ function getClient(input: Record<string, unknown>): ComfyClient {
 // ─────────────────────────────────────────────
 
 export function registerRenderIpc(): void {
+  ipcMain.handle('render-read-builtin-workflow', async (_event, input: Record<string, unknown>) => {
+    try {
+      const filename = requireString(input, 'filename');
+      if (!ALLOWED_WORKFLOW_FILES.has(filename)) {
+        throw new ComfyClientError('VALIDATION_ERROR', 'Unknown builtin workflow file', false, false);
+      }
+      const publicRoot = process.env.VITE_PUBLIC;
+      if (!publicRoot) throw new ComfyClientError('VALIDATION_ERROR', 'Builtin workflow directory is unavailable', false, false);
+      const workflowDir = path.resolve(publicRoot, 'workflows');
+      const filePath = path.resolve(workflowDir, filename);
+      if (path.dirname(filePath) !== workflowDir) {
+        throw new ComfyClientError('VALIDATION_ERROR', 'Invalid builtin workflow path', false, false);
+      }
+      const parsed = JSON.parse(await fs.promises.readFile(filePath, 'utf8')) as Record<string, unknown>;
+      return { success: true, data: parsed };
+    } catch (err) {
+      return { success: false, error: serializeError(err) };
+    }
+  });
   // ── ComfyUI health ───────────────────────────
   ipcMain.handle('render-comfy-health', async (_event, input: Record<string, unknown>) => {
     try {
@@ -377,6 +408,84 @@ export function registerRenderIpc(): void {
 
   // ── Credential IPC ────────────────────────────
   const store = getCredentialStore();
+  const xgcClient = new XgcClient(() => store.load('xgc:token'));
+
+  // ── XGC workstation management ─────────────────
+  ipcMain.handle('xgc-connect', async (_event, token: unknown) => {
+    try {
+      if (typeof token !== 'string') throw new XgcClientError('VALIDATION_FAILED', '访问令牌不能为空');
+      const account = await new XgcClient(async () => token).connect(token);
+      await store.save('xgc:token', token);
+      return { success: true, data: account };
+    } catch (err) {
+      return { success: false, error: serializeError(err) };
+    }
+  });
+
+  ipcMain.handle('xgc-disconnect', async () => {
+    try {
+      await store.delete('xgc:token');
+      return { success: true };
+    } catch (err) {
+      return { success: false, error: serializeError(err) };
+    }
+  });
+
+  ipcMain.handle('xgc-account', async () => {
+    try {
+      const token = await store.load('xgc:token');
+      if (!token) throw new XgcClientError('PROVIDER_AUTH_FAILED', '请先连接仙宫云账户');
+      const account = await new XgcClient(async () => token).connect(token);
+      return { success: true, data: account };
+    } catch (err) {
+      return { success: false, error: serializeError(err) };
+    }
+  });
+
+  ipcMain.handle('xgc-list-instances', async () => {
+    try {
+      return { success: true, data: await xgcClient.listInstances() };
+    } catch (err) {
+      return { success: false, error: serializeError(err) };
+    }
+  });
+
+  ipcMain.handle('xgc-deploy', async (_event, input: unknown) => {
+    try {
+      if (!input || typeof input !== 'object') throw new XgcClientError('VALIDATION_FAILED', '部署参数无效');
+      return { success: true, data: await xgcClient.deploy(input as XgcDeployInput) };
+    } catch (err) {
+      return { success: false, error: serializeError(err) };
+    }
+  });
+
+  ipcMain.handle('xgc-instance-action', async (_event, input: unknown) => {
+    try {
+      if (!input || typeof input !== 'object') throw new XgcClientError('VALIDATION_FAILED', '实例操作参数无效');
+      const value = input as { id?: unknown; action?: unknown; gpuModel?: unknown; gpuCount?: unknown };
+      if (typeof value.id !== 'string' || typeof value.action !== 'string') {
+        throw new XgcClientError('VALIDATION_FAILED', '缺少实例 ID 或操作类型');
+      }
+      return {
+        success: true,
+        data: await xgcClient.action(value.id, value.action as XgcAction, {
+          gpuModel: typeof value.gpuModel === 'string' ? value.gpuModel : undefined,
+          gpuCount: typeof value.gpuCount === 'number' ? value.gpuCount : undefined,
+        }),
+      };
+    } catch (err) {
+      return { success: false, error: serializeError(err) };
+    }
+  });
+
+  ipcMain.handle('xgc-check-comfy', async (_event, instanceId: unknown) => {
+    try {
+      if (typeof instanceId !== 'string') throw new XgcClientError('VALIDATION_FAILED', '缺少实例 ID');
+      return { success: true, data: await xgcClient.checkComfy(instanceId) };
+    } catch (err) {
+      return { success: false, error: serializeError(err) };
+    }
+  });
 
   ipcMain.handle('credential-status', async (_event, key: string) => {
     try {

@@ -25,11 +25,12 @@ export type UriKind =
 export function classifyUri(uri: string | null | undefined): UriKind {
   if (!uri || !uri.trim()) return 'empty';
   const trimmed = uri.trim();
-  if (trimmed.startsWith('local-image://')) return 'local-image';
-  if (trimmed.startsWith('file://')) return 'local-file';
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith('local-image://')) return 'local-image';
+  if (lower.startsWith('file://')) return 'local-file';
   if (trimmed.startsWith('/') || /^[A-Za-z]:\\/.test(trimmed)) return 'local-file';
-  if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) return 'remote';
-  if (trimmed.startsWith('data:')) return 'data-url';
+  if (lower.startsWith('http://') || lower.startsWith('https://')) return 'remote';
+  if (lower.startsWith('data:')) return 'data-url';
   return 'unknown';
 }
 
@@ -68,6 +69,7 @@ export interface CreateAssetOptions {
   height?: number;
   durationMs?: number;
   sourceJobId?: string;
+  sourceOutputName?: string;
   hash?: string;
 }
 
@@ -117,6 +119,7 @@ export function createAssetRecord(opts: CreateAssetOptions): AssetRecord {
     height: opts.height,
     durationMs: opts.durationMs,
     sourceJobId: opts.sourceJobId,
+    sourceOutputName: opts.sourceOutputName,
     hash: opts.hash,
     status,
     createdAt: now,

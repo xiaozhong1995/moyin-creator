@@ -11,7 +11,16 @@ import { useAppSettingsStore } from "@/stores/app-settings-store";
 import { parseApiKeys } from "@/lib/api-key-manager";
 import { Loader2 } from "lucide-react";
 import { migrateToProjectStorage, recoverFromLegacy } from "@/lib/storage-migration";
+import { loadBuiltinWorkflows } from "@/stores/workflow-store";
+import { reconcileJobs } from "@/lib/render/task-reconciliation";
+import { useProjectStore } from "@/stores/project-store";
+import { useRenderJobStore } from "@/stores/render-job-store";
+import { useDirectorStore } from "@/stores/director-store";
+import { useMediaStore } from "@/stores/media-store";
+import { useSceneStore } from "@/stores/scene-store";
+import { useCharacterLibraryStore } from "@/stores/character-library-store";
 import type { AvailableUpdateInfo } from "@/types/update";
+import { useWorkstationStore } from "@/stores/workstation-store";
 
 let hasTriggeredStartupUpdateCheck = false;
 
@@ -27,14 +36,42 @@ function App() {
     (async () => {
       try {
         await useAppSettingsStore.persist.rehydrate();
+        await useProjectStore.persist.rehydrate();
         await migrateToProjectStorage();
         await recoverFromLegacy();
+        await useRenderJobStore.persist.rehydrate();
+        await useDirectorStore.persist.rehydrate();
+        await useMediaStore.persist.rehydrate();
+        await useSceneStore.persist.rehydrate();
+        await useCharacterLibraryStore.persist.rehydrate();
+        if (window.renderAPI) {
+          await useWorkstationStore.getState().restore();
+        }
+        // Workflow JSON files are bundled under public/workflows and loaded lazily
+        // so the AniFlow render center is usable immediately after startup.
+        await loadBuiltinWorkflows();
+        const projectIds = useProjectStore.getState().projects.map((project) => project.id);
+        await Promise.all(projectIds.map((projectId) => reconcileJobs(projectId)));
       } catch (err) {
         console.error('[App] Migration/recovery error:', err);
       } finally {
         setIsMigrating(false);
       }
     })();
+  }, []);
+
+  // Keep the XGC idle policy alive even when the user leaves Settings.
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.renderAPI) return;
+    const timer = window.setInterval(() => {
+      const state = useWorkstationStore.getState();
+      if (state.busy || !state.instance || state.status !== 'ready' || state.idleAction === 'none') return;
+      if (Date.now() - state.lastActivityAt < state.idleMinutes * 60_000) return;
+      void state.action(state.idleAction === 'destroy' ? 'destroy' : 'release_gpu').catch((error) => {
+        console.warn('[App] XGC idle policy failed:', error);
+      });
+    }, 30_000);
+    return () => window.clearInterval(timer);
   }, []);
 
   // 启动时自动同步所有已配置 API Key 的供应商模型元数据

@@ -51,6 +51,8 @@ export interface AssetRecord {
   durationMs?: number;
   /** The generation job that produced this asset */
   sourceJobId?: string;
+  /** Provider output filename used for idempotent archive retries. */
+  sourceOutputName?: string;
   /** Assets used as inputs to produce this asset */
   sourceAssetIds?: string[];
   /** SHA-256 or other content hash for deduplication */
@@ -121,6 +123,10 @@ export type GenerationJobStatus =
   | 'submitted'
   | 'running'
   | 'succeeded'
+  | 'downloading'
+  | 'importing'
+  | 'imported'
+  | 'archive_failed'
   | 'failed'
   | 'cancelled'
   | 'unknown';
@@ -146,6 +152,15 @@ export interface GenerationJob {
   instanceId?: string;
   inputAssetIds: string[];
   outputAssetIds: string[];
+  /** Remote output descriptors retained for restart-safe archive retries. */
+  remoteOutputs?: Array<{
+    nodeId?: string;
+    filename: string;
+    subfolder?: string;
+    type?: string;
+    viewUrl: string;
+    role?: AssetRole;
+  }>;
   prompt?: string;
   negativePrompt?: string;
   parameters: Record<string, unknown>;
@@ -253,7 +268,8 @@ export interface RenderError {
 
 /** Terminal states — no further automatic transitions */
 export const TERMINAL_JOB_STATUSES: ReadonlySet<GenerationJobStatus> = new Set([
-  'succeeded',
+  'imported',
+  'archive_failed',
   'failed',
   'cancelled',
 ]);
@@ -265,6 +281,8 @@ export const ACTIVE_JOB_STATUSES: ReadonlySet<GenerationJobStatus> = new Set([
   'submitted',
   'running',
   'unknown',
+  'downloading',
+  'importing',
 ]);
 
 export function isTerminalStatus(status: GenerationJobStatus): boolean {

@@ -19,6 +19,12 @@ export interface NodeBinding {
   fallbackRole?: string;
 }
 
+export interface WorkflowOutputBinding {
+  nodeId: string;
+  role: string;
+  kind: 'video' | 'image' | 'audio' | 'custom';
+}
+
 export interface WorkflowCapabilities {
   mainImage: boolean;
   startFrame: boolean;
@@ -28,6 +34,8 @@ export interface WorkflowCapabilities {
   locationReference: boolean;
   seed: boolean;
   motionPrompt: boolean;
+  positivePrompt?: boolean;
+  negativePrompt?: boolean;
   duration: boolean;
   subtitle: boolean;
 }
@@ -41,8 +49,22 @@ export interface WorkflowBinding {
   locationReferences?: NodeBinding[];
   seed?: NodeBinding;
   motionPrompt?: NodeBinding;
+  positivePrompt?: NodeBinding;
+  negativePrompt?: NodeBinding;
   duration?: NodeBinding;
   subtitle?: NodeBinding;
+  outputs?: WorkflowOutputBinding[];
+}
+
+export interface WorkflowBindingMetadata {
+  method: 'canvas-inferred' | 'api-inferred' | 'provided';
+  confidence: 'high' | 'medium' | 'needs_review';
+  notes: string[];
+  imageSlots: Array<{
+    role: WorkflowImageRole | 'unclassified';
+    nodeId: string;
+    evidence: string;
+  }>;
 }
 
 export interface WorkflowTemplate {
@@ -58,8 +80,43 @@ export interface WorkflowTemplate {
   sourceFile?: string;
   /** License status — 'pending' until confirmed */
   licenseStatus: 'mit' | 'pending' | 'restricted';
+  /** Warnings produced while converting an imported canvas workflow. */
+  conversionWarnings?: string[];
+  /** Evidence used to infer imported image roles. */
+  bindingMetadata?: WorkflowBindingMetadata;
   createdAt: number;
   updatedAt: number;
+}
+
+export type WorkflowImageRole = 'main' | 'start_frame' | 'end_frame' | 'scene' | 'location' | 'character_reference';
+
+/**
+ * Returns the actual unique image input slots exposed by a workflow.
+ * A compatibility fallback may share a node with the real first-frame slot;
+ * that fallback must not be shown as a second input in the UI.
+ */
+export function getWorkflowImageSlots(template: WorkflowTemplate): Array<{ role: WorkflowImageRole; nodeId: string; inputKey: string }> {
+  const candidates: Array<{ role: WorkflowImageRole; binding?: NodeBinding }> = [
+    { role: 'main', binding: template.binding.mainImage },
+    { role: 'start_frame', binding: template.binding.startFrame },
+    { role: 'end_frame', binding: template.binding.endFrame },
+    ...((template.binding.sceneReferences ?? []).map((binding) => ({ role: 'scene' as const, binding }))),
+    ...((template.binding.locationReferences ?? []).map((binding) => ({ role: 'location' as const, binding }))),
+    ...((template.binding.characterReferences ?? []).map((binding) => ({ role: 'character_reference' as const, binding }))),
+  ];
+  const slots: Array<{ role: WorkflowImageRole; nodeId: string; inputKey: string }> = [];
+  for (const candidate of candidates) {
+    const binding = candidate.binding;
+    if (!binding) continue;
+    const existing = slots.find((slot) => slot.nodeId === binding.nodeId && slot.inputKey === binding.inputKey);
+    if (existing) {
+      // Prefer the actual semantic role over a compatibility-only main fallback.
+      if (candidate.role !== 'main' && binding.fallbackRole !== candidate.role) existing.role = candidate.role;
+      continue;
+    }
+    slots.push({ role: candidate.role, nodeId: binding.nodeId, inputKey: binding.inputKey });
+  }
+  return slots;
 }
 
 // ─────────────────────────────────────────────
@@ -101,13 +158,16 @@ function inputKeyExists(nodes: Record<string, unknown>, nodeId: string, inputKey
   return !!inputs && Object.prototype.hasOwnProperty.call(inputs, inputKey);
 }
 
+function outputNodeExists(nodes: Record<string, unknown>, nodeId: string): boolean {
+  return nodeExists(nodes, nodeId);
+}
+
 function validateBinding(
   nodes: Record<string, unknown>,
   binding: NodeBinding | undefined,
   field: string,
   required: boolean,
   errors: WorkflowValidationError[],
-  warnings: WorkflowValidationWarning[],
 ): void {
   if (!binding) {
     if (required) {
@@ -116,7 +176,7 @@ function validateBinding(
     return;
   }
   if (!nodeExists(nodes, binding.nodeId)) {
-    (required ? errors : warnings).push({
+    errors.push({
       field,
       nodeId: binding.nodeId,
       message: `Node "${binding.nodeId}" does not exist in workflow`,
@@ -124,7 +184,7 @@ function validateBinding(
     return;
   }
   if (!inputKeyExists(nodes, binding.nodeId, binding.inputKey)) {
-    (required ? errors : warnings).push({
+    errors.push({
       field,
       nodeId: binding.nodeId,
       inputKey: binding.inputKey,
@@ -147,22 +207,51 @@ export function validateWorkflowTemplate(template: WorkflowTemplate): WorkflowVa
     return { valid: false, errors, warnings };
   }
 
-  validateBinding(nodes, template.binding.mainImage, 'mainImage', template.capabilities.mainImage, errors, warnings);
-  validateBinding(nodes, template.binding.startFrame, 'startFrame', false, errors, warnings);
-  validateBinding(nodes, template.binding.endFrame, 'endFrame', false, errors, warnings);
-  validateBinding(nodes, template.binding.seed, 'seed', false, errors, warnings);
-  validateBinding(nodes, template.binding.motionPrompt, 'motionPrompt', false, errors, warnings);
-  validateBinding(nodes, template.binding.duration, 'duration', false, errors, warnings);
-  validateBinding(nodes, template.binding.subtitle, 'subtitle', false, errors, warnings);
+  validateBinding(nodes, template.binding.mainImage, 'mainImage', template.capabilities.mainImage, errors);
+  validateBinding(nodes, template.binding.startFrame, 'startFrame', false, errors);
+  validateBinding(nodes, template.binding.endFrame, 'endFrame', false, errors);
+  validateBinding(nodes, template.binding.seed, 'seed', false, errors);
+  validateBinding(nodes, template.binding.motionPrompt, 'motionPrompt', false, errors);
+  validateBinding(nodes, template.binding.positivePrompt, 'positivePrompt', false, errors);
+  validateBinding(nodes, template.binding.negativePrompt, 'negativePrompt', false, errors);
+  validateBinding(nodes, template.binding.duration, 'duration', false, errors);
+  validateBinding(nodes, template.binding.subtitle, 'subtitle', false, errors);
 
   for (const ref of template.binding.characterReferences ?? []) {
-    validateBinding(nodes, ref, `characterReference[${ref.nodeId}]`, false, errors, warnings);
+    validateBinding(nodes, ref, `characterReference[${ref.nodeId}]`, false, errors);
   }
   for (const ref of template.binding.sceneReferences ?? []) {
-    validateBinding(nodes, ref, `sceneReference[${ref.nodeId}]`, false, errors, warnings);
+    validateBinding(nodes, ref, `sceneReference[${ref.nodeId}]`, false, errors);
   }
   for (const ref of template.binding.locationReferences ?? []) {
-    validateBinding(nodes, ref, `locationReference[${ref.nodeId}]`, false, errors, warnings);
+    validateBinding(nodes, ref, `locationReference[${ref.nodeId}]`, false, errors);
+  }
+  for (const output of template.binding.outputs ?? []) {
+    if (!outputNodeExists(nodes, output.nodeId)) {
+      errors.push({ field: `output[${output.role}]`, nodeId: output.nodeId, message: `Output node "${output.nodeId}" does not exist in workflow` });
+    }
+  }
+
+  const outputs = template.binding.outputs ?? [];
+  const seenOutputNodes = new Set<string>();
+  for (const output of outputs) {
+    if (seenOutputNodes.has(output.nodeId)) {
+      errors.push({ field: `output[${output.role}]`, nodeId: output.nodeId, message: `Output node "${output.nodeId}" is declared more than once` });
+    }
+    seenOutputNodes.add(output.nodeId);
+    if (!output.role.trim()) errors.push({ field: 'outputs', nodeId: output.nodeId, message: 'Output role must not be empty' });
+    if (output.kind === 'video' && output.role !== 'video_result') {
+      errors.push({ field: `output[${output.role}]`, nodeId: output.nodeId, message: 'Video output must use role "video_result"' });
+    }
+    if (output.kind === 'audio' && output.role !== 'audio_track') {
+      errors.push({ field: `output[${output.role}]`, nodeId: output.nodeId, message: 'Audio output must use role "audio_track"' });
+    }
+    if (output.role === 'video_result' && output.kind !== 'video') {
+      errors.push({ field: `output[${output.role}]`, nodeId: output.nodeId, message: 'video_result must declare kind "video"' });
+    }
+  }
+  if (outputs.some((output) => output.kind === 'video' || output.role === 'video_result') && outputs.filter((output) => output.role === 'video_result').length !== 1) {
+    errors.push({ field: 'outputs', message: 'A video workflow must declare exactly one video_result output' });
   }
 
   return { valid: errors.length === 0, errors, warnings };
@@ -199,6 +288,10 @@ interface AniflowBindingJson {
     seedInputKey?: string;
     motionNodeId?: string;
     motionInputKey?: string;
+    positivePromptNodeId?: string;
+    positivePromptInputKey?: string;
+    negativePromptNodeId?: string;
+    negativePromptInputKey?: string;
     durationNodeId?: string;
     durationInputKey?: string;
     subtitleNodeId?: string;
@@ -210,6 +303,11 @@ interface AniflowBindingJson {
     inputKey: string;
     role: string;
     required?: boolean;
+  }>;
+  outputBindings?: Array<{
+    nodeId: string;
+    role: string;
+    kind?: 'video' | 'image' | 'audio' | 'custom';
   }>;
 }
 
@@ -234,6 +332,12 @@ export function parseAniflowBindingJson(raw: AniflowBindingJson): WorkflowBindin
   }
   if (b.motionNodeId && b.motionInputKey) {
     binding.motionPrompt = { nodeId: b.motionNodeId, inputKey: b.motionInputKey };
+  }
+  if (b.positivePromptNodeId && b.positivePromptInputKey) {
+    binding.positivePrompt = { nodeId: b.positivePromptNodeId, inputKey: b.positivePromptInputKey };
+  }
+  if (b.negativePromptNodeId && b.negativePromptInputKey) {
+    binding.negativePrompt = { nodeId: b.negativePromptNodeId, inputKey: b.negativePromptInputKey };
   }
   if (b.durationNodeId && b.durationInputKey) {
     binding.duration = { nodeId: b.durationNodeId, inputKey: b.durationInputKey };
@@ -287,23 +391,42 @@ export function parseAniflowBindingJson(raw: AniflowBindingJson): WorkflowBindin
     if (locations.length) binding.locationReferences = locations;
   }
 
+  if (raw.outputBindings?.length) {
+    binding.outputs = raw.outputBindings.map((output) => ({
+      nodeId: output.nodeId,
+      role: output.role,
+      kind: output.kind ?? 'custom',
+    }));
+  }
+
   return binding;
 }
 
 /**
  * Infers capabilities from a binding.
  */
-export function capabilitiesFromBinding(binding: WorkflowBinding): WorkflowCapabilities {
+export function capabilitiesFromBinding(
+  binding: WorkflowBinding,
+  workflowJson?: Record<string, unknown>,
+): WorkflowCapabilities {
+  const supports = (node: NodeBinding | undefined): boolean => {
+    if (!node) return false;
+    if (!workflowJson) return true;
+    return nodeExists(workflowJson, node.nodeId) && inputKeyExists(workflowJson, node.nodeId, node.inputKey);
+  };
+  const supportsAny = (nodes: NodeBinding[] | undefined): boolean => (nodes ?? []).some(supports);
   return {
-    mainImage: !!binding.mainImage,
-    startFrame: !!binding.startFrame,
-    endFrame: !!binding.endFrame,
-    characterReference: !!(binding.characterReferences?.length),
-    sceneReference: !!(binding.sceneReferences?.length),
-    locationReference: !!(binding.locationReferences?.length),
-    seed: !!binding.seed,
-    motionPrompt: !!binding.motionPrompt,
-    duration: !!binding.duration,
-    subtitle: !!binding.subtitle,
+    mainImage: supports(binding.mainImage),
+    startFrame: supports(binding.startFrame),
+    endFrame: supports(binding.endFrame),
+    characterReference: supportsAny(binding.characterReferences),
+    sceneReference: supportsAny(binding.sceneReferences),
+    locationReference: supportsAny(binding.locationReferences),
+    seed: supports(binding.seed),
+    motionPrompt: supports(binding.motionPrompt),
+    positivePrompt: supports(binding.positivePrompt ?? binding.motionPrompt),
+    negativePrompt: supports(binding.negativePrompt),
+    duration: supports(binding.duration),
+    subtitle: supports(binding.subtitle),
   };
 }

@@ -32,6 +32,9 @@ import type {
   FocalLength,
   PhotographyTechnique,
 } from '@/types/script';
+import { isActiveStatus } from '@/lib/render/types';
+import { useRenderJobStore } from '@/stores/render-job-store';
+import type { DataStorySpec } from '@/lib/data-story';
 
 // ==================== Types ====================
 
@@ -53,6 +56,12 @@ import type {
   SoundEffectTag,
   EmotionTag,
 } from './director-presets';
+import type {
+  CharacterReferenceSelection,
+  ContinuitySuggestion,
+  ReviewStatus,
+  WorkflowSelection,
+} from '@/lib/render/director-render-input';
 // 閲嶆柊瀵煎嚭锛氫繚鎸佸悜鍚庡吋瀹癸紝鐜版湁鐨?import { SHOT_SIZE_PRESETS } from '@/stores/director-store' 缁х画鍙敤
 export {
   SHOT_SIZE_PRESETS,
@@ -155,6 +164,8 @@ export interface SplitScene {
   videoPrompt: string;
   // 瑙嗛鍔ㄤ綔鎻愮ず璇嶏紙涓枃锛岀敤浜庣敤鎴锋樉绀?缂栬緫锛?
   videoPromptZh: string;
+  /** Optional workflow negative prompt; renderers use a safe default when empty. */
+  negativePrompt?: string;
   // 瑙嗛鐢熸垚鐘舵€?
   videoStatus: GenerationStatus;
   videoProgress: number; // 0-100
@@ -162,6 +173,22 @@ export interface SplitScene {
   videoError: string | null;
   // 濯掍綋搴撳紩鐢紙鐢ㄤ簬鎷栨嫿鍒版椂闂寸嚎锛?
   videoMediaId: string | null;
+  /** Optional local data-story layer used when the shot is a data narrative. */
+  dataStory?: DataStorySpec;
+  dataStoryVideoUrl?: string | null;
+  /** Unified director render governance fields. */
+  continuityMode?: 'independent' | 'shared_boundary';
+  continuitySuggestion?: ContinuitySuggestion;
+  continuityReviewStatus?: ReviewStatus;
+  characterReferenceSelection?: CharacterReferenceSelection;
+  excludedCharacterReferenceIds?: string[];
+  workflowSelection?: WorkflowSelection;
+  renderInputFingerprint?: string;
+  activeRenderJobId?: string;
+  startFrameSource?: 'main' | 'previous_shot' | 'manual';
+  startFrameSourceAssetId?: string;
+  startFrameSourceVersion?: string;
+  startFrameOverrideUri?: string;
   
   // ========== 瑙掕壊涓庢儏缁?==========
   // 瑙掕壊搴撻€夋嫨锛堢敤浜庤棰戠敓鎴愭椂鐨勮鑹蹭竴鑷存€э級
@@ -289,6 +316,8 @@ export interface SplitScene {
   isLocked?: boolean;
   /** True when generation inputs (image, prompt, characters) changed since last render */
   isStale?: boolean;
+  /** Upstream changed while this shot was rendering; apply stale after completion. */
+  continuityStaleAfterActiveJob?: boolean;
   /** Snapshot of inputs used for the last successful render */
   generationSnapshot?: GenerationSnapshot;
 }
@@ -424,7 +453,8 @@ interface DirectorActions {
   
   updateSplitSceneImage: (sceneId: number, imageDataUrl: string, width?: number, height?: number, httpUrl?: string) => void;
   updateSplitSceneImageStatus: (sceneId: number, updates: Partial<Pick<SplitScene, 'imageStatus' | 'imageProgress' | 'imageError'>>) => void;
-  updateSplitSceneVideo: (sceneId: number, updates: Partial<Pick<SplitScene, 'videoStatus' | 'videoProgress' | 'videoUrl' | 'videoError' | 'videoMediaId'>>) => void;
+  updateSplitSceneVideo: (sceneId: number, updates: Partial<Pick<SplitScene, 'videoStatus' | 'videoProgress' | 'videoUrl' | 'videoError' | 'videoMediaId' | 'activeRenderJobId' | 'renderInputFingerprint'>>) => void;
+  updateSplitSceneVideoForProject: (projectId: string, sceneId: number, updates: Partial<Pick<SplitScene, 'videoStatus' | 'videoProgress' | 'videoUrl' | 'videoError' | 'videoMediaId' | 'activeRenderJobId' | 'renderInputFingerprint' | 'isStale' | 'continuityStaleAfterActiveJob'>>) => void;
   // 灏惧抚鍥剧墖涓婁紶/鏇存柊
   updateSplitSceneEndFrame: (sceneId: number, imageUrl: string | null, source?: 'upload' | 'ai-generated' | 'next-scene' | 'video-extracted' | 'prev-scene-cascade', httpUrl?: string | null) => void;
   // 灏惧抚鐢熸垚鐘舵€佹洿鏂?
@@ -562,6 +592,12 @@ interface DirectorActions {
   recordGenerationSnapshot: (sceneId: number, snapshot: GenerationSnapshot) => void;
   /** Mark all shots that reference this character as stale (skips locked shots) */
   markScenesStaleByCharacter: (characterId: string) => void;
+  /** Mark downstream shared-boundary shots stale when an upstream shot changes. */
+  markDownstreamContinuityStale: (sceneId: number) => void;
+  markDownstreamContinuityStaleForProject: (projectId: string, sceneId: number) => void;
+  finalizeContinuityStaleForProject: (projectId: string, sceneId: number) => void;
+  reviewDirectorInputs: (sceneId: number, review: 'auto_accept' | 'confirm' | 'override') => void;
+  reviewHighConfidenceInputs: () => void;
   /** Return all stale (and unlocked) shots for a project */
   getStaleScenes: (projectId: string) => SplitScene[];
 }
@@ -986,6 +1022,21 @@ export const useDirectorStore = create<DirectorStore>()(
       videoUrl: s.videoUrl ?? null,
       videoError: s.videoError ?? null,
       videoMediaId: s.videoMediaId ?? null,
+      dataStory: s.dataStory,
+      dataStoryVideoUrl: s.dataStoryVideoUrl ?? null,
+      continuityMode: s.continuityMode,
+      continuitySuggestion: s.continuitySuggestion,
+      continuityReviewStatus: s.continuityReviewStatus,
+      characterReferenceSelection: s.characterReferenceSelection,
+      excludedCharacterReferenceIds: s.excludedCharacterReferenceIds,
+      workflowSelection: s.workflowSelection,
+      renderInputFingerprint: s.renderInputFingerprint,
+      activeRenderJobId: s.activeRenderJobId,
+      startFrameSource: s.startFrameSource,
+      startFrameSourceAssetId: s.startFrameSourceAssetId,
+      startFrameSourceVersion: s.startFrameSourceVersion,
+      startFrameOverrideUri: s.startFrameOverrideUri,
+      continuityStaleAfterActiveJob: s.continuityStaleAfterActiveJob,
       
       // ========== 瑙掕壊涓庢儏缁?==========
       characterIds: s.characterIds ?? [],
@@ -1212,6 +1263,21 @@ export const useDirectorStore = create<DirectorStore>()(
       projects: {
         ...projects,
         [activeProjectId]: { ...project, splitScenes: updated },
+      },
+    });
+  },
+
+  updateSplitSceneVideoForProject: (projectId, sceneId, updates) => {
+    const { projects } = get();
+    const project = projects[projectId];
+    if (!project) return;
+    set({
+      projects: {
+        ...projects,
+        [projectId]: {
+          ...project,
+          splitScenes: project.splitScenes.map(scene => scene.id === sceneId ? { ...scene, ...updates } : scene),
+        },
       },
     });
   },
@@ -2208,15 +2274,111 @@ export const useDirectorStore = create<DirectorStore>()(
     let changed = false;
     for (const pid of Object.keys(projects)) {
       const project = projects[pid];
+      let projectChanged = false;
       const nextScenes = project.splitScenes.map(s => {
         if (s.isLocked || !s.characterIds.includes(characterId)) return s;
         if (s.videoUrl == null && s.videoStatus !== 'completed') return s;
         changed = true;
+        projectChanged = true;
         return { ...s, isStale: true };
       });
-      nextProjects[pid] = changed ? { ...project, splitScenes: nextScenes } : project;
+      nextProjects[pid] = projectChanged ? { ...project, splitScenes: nextScenes } : project;
     }
     if (changed) set({ projects: nextProjects });
+  },
+
+  markDownstreamContinuityStale: (sceneId) => {
+    const { activeProjectId, projects } = get();
+    if (!activeProjectId) return;
+    get().markDownstreamContinuityStaleForProject(activeProjectId, sceneId);
+  },
+
+  markDownstreamContinuityStaleForProject: (projectId, sceneId) => {
+    const { projects } = get();
+    const project = projects[projectId];
+    if (!project) return;
+    const changedIds = new Set<number>();
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const scene of project.splitScenes) {
+        if (scene.isLocked || scene.continuityMode !== 'shared_boundary' || scene.id <= sceneId || changedIds.has(scene.id)) continue;
+        const previousId = project.splitScenes
+          .filter((candidate) => candidate.id < scene.id)
+          .sort((a, b) => b.id - a.id)[0]?.id;
+        if (previousId === sceneId || (previousId !== undefined && changedIds.has(previousId))) {
+          changedIds.add(scene.id);
+          changed = true;
+        }
+      }
+    }
+    if (changedIds.size === 0) return;
+    set({ projects: { ...projects, [projectId]: {
+      ...project,
+      splitScenes: project.splitScenes.map((scene) => {
+        if (!changedIds.has(scene.id)) return scene;
+        const activeJob = scene.activeRenderJobId ? useRenderJobStore.getState().getJob(scene.activeRenderJobId) : undefined;
+        return activeJob && isActiveStatus(activeJob.status)
+          ? { ...scene, continuityStaleAfterActiveJob: true }
+          : { ...scene, isStale: true };
+      }),
+    } } });
+  },
+
+  finalizeContinuityStaleForProject: (projectId, sceneId) => {
+    const { projects } = get();
+    const project = projects[projectId];
+    if (!project) return;
+    set({ projects: { ...projects, [projectId]: {
+      ...project,
+      splitScenes: project.splitScenes.map((scene) => scene.id === sceneId && scene.continuityMode === 'shared_boundary' && scene.continuityStaleAfterActiveJob
+        ? { ...scene, continuityStaleAfterActiveJob: false, isStale: true }
+        : scene),
+    } } });
+  },
+
+  reviewDirectorInputs: (sceneId, review) => {
+    const { activeProjectId, projects } = get();
+    if (!activeProjectId) return;
+    const project = projects[activeProjectId];
+    if (!project) return;
+    const status = review === 'auto_accept' ? 'auto_accepted' : review === 'confirm' ? 'manually_confirmed' : 'manually_overridden';
+    set({ projects: { ...projects, [activeProjectId]: {
+      ...project,
+      splitScenes: project.splitScenes.map((scene) => scene.id !== sceneId ? scene : {
+        ...scene,
+        continuityMode: scene.continuitySuggestion?.mode ?? scene.continuityMode ?? 'independent',
+        continuityReviewStatus: scene.continuitySuggestion ? status : scene.continuityReviewStatus,
+        characterReferenceSelection: scene.characterReferenceSelection
+          ? { ...scene.characterReferenceSelection, reviewStatus: status }
+          : scene.characterReferenceSelection,
+        isStale: false,
+      }),
+    } } });
+  },
+
+  reviewHighConfidenceInputs: () => {
+    const { activeProjectId, projects } = get();
+    if (!activeProjectId) return;
+    const project = projects[activeProjectId];
+    if (!project) return;
+    set({ projects: { ...projects, [activeProjectId]: {
+      ...project,
+      splitScenes: project.splitScenes.map((scene) => {
+        const continuityReady = Boolean(scene.continuitySuggestion && scene.continuitySuggestion.confidence >= 0.8);
+        const characterReady = Boolean(scene.characterReferenceSelection && scene.characterReferenceSelection.confidence >= 0.8);
+        if (!continuityReady && !characterReady) return scene;
+        return {
+          ...scene,
+          continuityReviewStatus: continuityReady ? 'auto_accepted' : scene.continuityReviewStatus,
+          characterReferenceSelection: characterReady && scene.characterReferenceSelection
+            ? { ...scene.characterReferenceSelection, reviewStatus: 'auto_accepted' }
+            : scene.characterReferenceSelection,
+          continuityMode: continuityReady ? scene.continuitySuggestion!.mode : scene.continuityMode,
+          isStale: false,
+        };
+      }),
+    } } });
   },
 
   getStaleScenes: (projectId) => {
@@ -2388,5 +2550,3 @@ export const useFailedScenesCount = (): number => {
     return count;
   });
 };
-
-

@@ -11,6 +11,7 @@
 import type { WorkflowTemplate, WorkflowBinding } from './workflow-template';
 import { cloneWorkflowForSubmission, validateWorkflowTemplate } from './workflow-template';
 import type { WorkflowValidationResult } from './workflow-template';
+import type { WorkflowInputReport } from './director-render-input';
 
 // ─────────────────────────────────────────────
 // Build input
@@ -27,9 +28,14 @@ export interface ComfyWorkflowBuildInput {
   /** Seed value (positive integer) */
   seed?: number;
   motionPrompt?: string;
+  positivePrompt?: string;
+  negativePrompt?: string;
   /** Duration in seconds (will be rounded to integer) */
   durationSeconds?: number;
   subtitle?: string;
+  /** The director's actual inputs. Unsupported provided inputs must fail. */
+  strictImageCapabilities?: boolean;
+  requiredImageRoles?: Array<'main' | 'startFrame' | 'endFrame'>;
 }
 
 export interface ComfyWorkflowBuildResult {
@@ -38,6 +44,7 @@ export interface ComfyWorkflowBuildResult {
   validation: WorkflowValidationResult;
   /** Fields that were requested but not injected (missing binding or filename) */
   skipped: string[];
+  report: WorkflowInputReport;
 }
 
 // ─────────────────────────────────────────────
@@ -76,6 +83,7 @@ export function buildComfyWorkflow(
 ): ComfyWorkflowBuildResult {
   const validation = validateWorkflowTemplate(template);
   const skipped: string[] = [];
+  const report: WorkflowInputReport = { injected: [], fallback: [], skipped: [], warnings: [], errors: [] };
   const workflow = cloneWorkflowForSubmission(template);
   const b: WorkflowBinding = template.binding;
 
@@ -84,18 +92,27 @@ export function buildComfyWorkflow(
     value: unknown,
     field: string,
   ): void {
-    if (!binding) { skipped.push(field); return; }
-    if (value === undefined || value === null || value === '') { skipped.push(field); return; }
+    if (!binding) { skipped.push(field); report.skipped.push({ field, reason: 'workflow binding missing' }); return; }
+    if (value === undefined || value === null || value === '') { skipped.push(field); report.skipped.push({ field, reason: 'no input provided' }); return; }
     if (!setNodeInput(workflow, binding.nodeId, binding.inputKey, value)) {
       skipped.push(field);
+      report.errors.push(`${field} binding points to an unavailable node input`);
+      report.skipped.push({ field, reason: 'node input unavailable' });
+      return;
     }
+    report.injected.push({ field, nodeId: binding.nodeId, filename: String(value) });
   }
 
   inject(b.mainImage, input.mainImageFilename, 'mainImage');
   inject(b.startFrame, input.startFrameFilename, 'startFrame');
   inject(b.endFrame, input.endFrameFilename, 'endFrame');
   inject(b.seed, input.seed, 'seed');
-  inject(b.motionPrompt, input.motionPrompt, 'motionPrompt');
+  if (b.positivePrompt) {
+    inject(b.positivePrompt, input.positivePrompt ?? input.motionPrompt, 'positivePrompt');
+  } else {
+    inject(b.motionPrompt, input.motionPrompt ?? input.positivePrompt, 'motionPrompt');
+  }
+  inject(b.negativePrompt, input.negativePrompt, 'negativePrompt');
   inject(b.duration, input.durationSeconds !== undefined ? Math.round(input.durationSeconds) : undefined, 'duration');
   inject(b.subtitle, input.subtitle, 'subtitle');
 
@@ -106,8 +123,10 @@ export function buildComfyWorkflow(
     const filename = charFiles[i];
     if (filename) {
       setNodeInput(workflow, charRefs[i].nodeId, charRefs[i].inputKey, filename);
+      report.injected.push({ field: `characterReference[${i}]`, nodeId: charRefs[i].nodeId, filename });
     } else if (charRefs[i].required) {
       skipped.push(`characterReference[${i}]`);
+      report.skipped.push({ field: `characterReference[${i}]`, reason: 'required input missing' });
     }
   }
 
@@ -118,6 +137,7 @@ export function buildComfyWorkflow(
     const filename = sceneFiles[i];
     if (filename) {
       setNodeInput(workflow, sceneRefs[i].nodeId, sceneRefs[i].inputKey, filename);
+      report.injected.push({ field: `sceneReference[${i}]`, nodeId: sceneRefs[i].nodeId, filename });
     }
   }
 
@@ -128,10 +148,20 @@ export function buildComfyWorkflow(
     const filename = locFiles[i];
     if (filename) {
       setNodeInput(workflow, locRefs[i].nodeId, locRefs[i].inputKey, filename);
+      report.injected.push({ field: `locationReference[${i}]`, nodeId: locRefs[i].nodeId, filename });
     }
   }
 
-  return { workflowJson: workflow, validation, skipped };
+  if ((input.characterReferenceFilenames?.length ?? 0) > charRefs.length) {
+    report.warnings.push(`角色参考超过 workflow 槽位，已截断为 ${charRefs.length} 张`);
+  }
+  if ((input.sceneReferenceFilenames?.length ?? 0) > sceneRefs.length) {
+    report.warnings.push(`场景参考超过 workflow 槽位，已截断为 ${sceneRefs.length} 张`);
+  }
+  if ((input.locationReferenceFilenames?.length ?? 0) > locRefs.length) {
+    report.warnings.push(`位置参考超过 workflow 槽位，已截断为 ${locRefs.length} 张`);
+  }
+  return { workflowJson: workflow, validation, skipped, report };
 }
 
 /**
@@ -141,17 +171,36 @@ export function buildComfyWorkflow(
 export function preflightWorkflow(
   template: WorkflowTemplate,
   input: ComfyWorkflowBuildInput,
-): { ok: boolean; errors: string[] } {
+): { ok: boolean; errors: string[]; warnings: string[] } {
   const errors: string[] = [];
+  const warnings: string[] = [];
   const validation = validateWorkflowTemplate(template);
 
   for (const e of validation.errors) {
     errors.push(`Workflow error: ${e.message} (${e.field})`);
   }
 
-  if (template.capabilities.mainImage && !input.mainImageFilename) {
-    errors.push('Main image is required but not uploaded');
-  }
+  const strict = input.strictImageCapabilities !== false;
+  const requiredRoles = new Set(input.requiredImageRoles ?? ['main']);
+  const unsupported = (provided: boolean, supported: boolean, label: string) => {
+    if (provided && !supported && strict) errors.push(`${label} input is present but the selected workflow does not support it`);
+  };
+  unsupported(Boolean(input.mainImageFilename), template.capabilities.mainImage, 'Main image');
+  unsupported(Boolean(input.startFrameFilename), template.capabilities.startFrame, 'Start frame');
+  unsupported(Boolean(input.endFrameFilename), template.capabilities.endFrame, 'End frame');
+  unsupported(Boolean(input.sceneReferenceFilenames?.length), template.capabilities.sceneReference, 'Scene reference');
+  unsupported(Boolean(input.locationReferenceFilenames?.length), template.capabilities.locationReference, 'Location reference');
+  unsupported(Boolean(input.characterReferenceFilenames?.length), template.capabilities.characterReference, 'Character reference');
 
-  return { ok: errors.length === 0, errors };
+  if (requiredRoles.has('startFrame') && !input.startFrameFilename) errors.push('Start frame is required but no input was provided');
+  if (requiredRoles.has('endFrame') && !input.endFrameFilename) errors.push('End frame is required but no input was provided');
+  if (requiredRoles.has('main') && !input.mainImageFilename) errors.push('Main image is required but no input was provided');
+
+  if (template.capabilities.startFrame && !input.startFrameFilename) warnings.push('Workflow supports start frame but no start frame was provided');
+  if (template.capabilities.endFrame && !input.endFrameFilename) warnings.push('Workflow supports end frame but no end frame was provided');
+  if (template.capabilities.sceneReference && !(input.sceneReferenceFilenames?.length)) warnings.push('Workflow supports scene reference but no scene input was provided');
+  if (template.capabilities.locationReference && !(input.locationReferenceFilenames?.length)) warnings.push('Workflow supports location reference but no location input was provided');
+  if (template.capabilities.characterReference && !(input.characterReferenceFilenames?.length)) warnings.push('Workflow supports character reference but no character input was provided');
+
+  return { ok: errors.length === 0, errors, warnings };
 }

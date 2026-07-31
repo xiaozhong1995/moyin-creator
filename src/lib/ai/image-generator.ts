@@ -66,6 +66,41 @@ const ASPECT_RATIO_DIMS: Record<string, { width: number; height: number }> = {
   '21:9': { width: 1512, height: 648 },
 };
 
+// GPT Image 等同步生图模型通常需要超过一分钟，不能沿用普通 API 请求的短超时。
+const IMAGE_REQUEST_TIMEOUT_MS = 180_000;
+
+function createImageRequestController(parentSignal?: AbortSignal): {
+  controller: AbortController;
+  didTimeout: () => boolean;
+  cleanup: () => void;
+} {
+  const controller = new AbortController();
+  let didTimeout = false;
+  const onParentAbort = () => controller.abort();
+
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      controller.abort();
+    } else {
+      parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
+
+  const timeoutId = setTimeout(() => {
+    didTimeout = true;
+    controller.abort();
+  }, IMAGE_REQUEST_TIMEOUT_MS);
+
+  return {
+    controller,
+    didTimeout: () => didTimeout,
+    cleanup: () => {
+      clearTimeout(timeoutId);
+      parentSignal?.removeEventListener('abort', onParentAbort);
+    },
+  };
+}
+
 /**
  * Resolution + aspect ratio → target pixel dimensions for chat completions models
  * 非 Gemini 图片模型走 prompt 文本提示；Gemini 图片模型走官方 image_size 参数。
@@ -129,11 +164,21 @@ function normalizeResolutionForGemini(resolution?: string): string {
 
 /**
  * 判断模型是否需要像素尺寸格式 (如 "1024x1024") 而非比例格式 (如 "1:1")
- * doubao-seedream, cogview 等国产模型需要像素尺寸
+ * GPT Image、doubao-seedream、cogview 等模型需要像素尺寸。
  */
 function needsPixelSize(model: string): boolean {
   const m = model.toLowerCase();
-  return m.includes('doubao') || m.includes('seedream') || m.includes('cogview') || false /* zhipu removed */;
+  return m.includes('gpt-image') || m.includes('doubao') || m.includes('seedream') || m.includes('cogview');
+}
+
+/**
+ * 将界面使用的比例转换为图像 API 要求的尺寸值。
+ * 不需要像素尺寸的模型继续使用原始比例，保持兼容性。
+ */
+export function getImageSizeValue(model: string | undefined, aspectRatio: string): string {
+  if (!model || !needsPixelSize(model)) return aspectRatio;
+  const dims = ASPECT_RATIO_DIMS[aspectRatio];
+  return dims ? `${dims.width}x${dims.height}` : aspectRatio;
 }
 
 /**
@@ -354,18 +399,8 @@ async function submitViaChatCompletions(
 
   const response = await retryOperation(async () => {
     // 每次重试独立创建 AbortController，避免共享 controller 在重试时已超时
-    const controller = new AbortController();
-    const timeoutId = setTimeout(
-      () => controller.abort(new DOMException('图片生成请求超时（60秒），请检查网络后重试', 'TimeoutError')),
-      60000
-    );
-
-    // 外部 signal 取消时同步取消内部 controller，并传播 reason
-    const onExternalAbort = () => controller.abort(signal?.reason || new Error('用户已取消'));
-    if (signal) {
-      if (signal.aborted) throw new Error('用户已取消');
-      signal.addEventListener('abort', onExternalAbort, { once: true });
-    }
+    if (signal?.aborted) throw new Error('用户已取消');
+    const request = createImageRequestController(signal);
 
     // 每次重试动态取当前 key（利用 keyManager rotate 后的新 key）
     const currentApiKey = keyManager?.getCurrentKey?.() || apiKey;
@@ -378,7 +413,7 @@ async function submitViaChatCompletions(
           'Authorization': `Bearer ${currentApiKey}`,
         },
         body: JSON.stringify(requestBody),
-        signal: controller.signal,
+        signal: request.controller.signal,
       });
 
       if (!resp.ok) {
@@ -409,9 +444,15 @@ async function submitViaChatCompletions(
 
       return resp;
     } catch (fetchErr: any) {
+      if (request.didTimeout() && !signal?.aborted) {
+        throw new Error(`API 请求超时（${IMAGE_REQUEST_TIMEOUT_MS / 1000}秒）`);
+      }
+      if (signal?.aborted) {
+        throw new Error('用户已取消');
+      }
       // 将 DOMException abort 转换为可读错误信息
       if (fetchErr instanceof DOMException && fetchErr.name === 'AbortError') {
-        const reason = controller.signal.reason;
+        const reason = request.controller.signal.reason;
         const readableMsg = reason instanceof Error
           ? reason.message
           : (typeof reason === 'string' ? reason : '请求被中止，请重试');
@@ -420,8 +461,7 @@ async function submitViaChatCompletions(
       }
       throw fetchErr;
     } finally {
-      clearTimeout(timeoutId);
-      if (signal) signal.removeEventListener('abort', onExternalAbort);
+      request.cleanup();
     }
   }, {
     maxRetries: 3,
@@ -539,13 +579,7 @@ async function submitImageTask(
     throw new Error('请先在设置中配置图片生成服务映射');
   }
   // 根据模型决定 size 格式
-  let sizeValue: string = aspectRatio;
-  if (model && needsPixelSize(model)) {
-    const dims = ASPECT_RATIO_DIMS[aspectRatio];
-    if (dims) {
-      sizeValue = `${dims.width}x${dims.height}`;
-    }
-  }
+  const sizeValue = getImageSizeValue(model, aspectRatio);
 
   const requestData: Record<string, unknown> = {
     model: model,
@@ -570,8 +604,7 @@ async function submitImageTask(
   try {
     const data = await retryOperation(async () => {
       // 每次重试独立创建 AbortController，避免共享 controller 在重试时已超时
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 60000);
+      const request = createImageRequestController();
 
       // 每次重试动态取当前 key（利用 keyManager rotate 后的新 key）
       const currentApiKey = keyManager?.getCurrentKey?.() || apiKey;
@@ -586,7 +619,7 @@ async function submitImageTask(
             'Authorization': `Bearer ${currentApiKey}`,
           },
           body: JSON.stringify(requestData),
-          signal: controller.signal,
+          signal: request.controller.signal,
         });
 
         if (!response.ok) {
@@ -636,7 +669,7 @@ async function submitImageTask(
           throw new Error(`无法解析图片 API 响应: ${text.substring(0, 100)}`);
         }
       } finally {
-        clearTimeout(timeoutId);
+        request.cleanup();
       }
     }, {
       maxRetries: 3,
@@ -685,7 +718,9 @@ async function submitImageTask(
     return { taskId, pollUrl };
   } catch (error) {
     if (error instanceof Error) {
-      if (error.name === 'AbortError') throw new Error('API 请求超时');
+      if (error.name === 'AbortError') {
+        throw new Error(`API 请求超时（${IMAGE_REQUEST_TIMEOUT_MS / 1000}秒）`);
+      }
       throw error;
     }
     throw new Error('调用图片生成 API 时发生未知错误');
@@ -759,7 +794,7 @@ async function pollTaskStatus(
 
       await new Promise(resolve => setTimeout(resolve, pollInterval));
     } catch (error) {
-      if (error instanceof Error && 
+      if (error instanceof Error &&
           (error.message.includes('Task failed') || error.message.includes('no URL') || error.message.includes('Task not found'))) {
         throw error;
       }
@@ -816,8 +851,12 @@ export async function submitGridImageRequest(params: {
     model,
     prompt,
     n: 1,
-    aspect_ratio: aspectRatio,
   };
+  if (needsPixelSize(model)) {
+    requestBody.size = getImageSizeValue(model, aspectRatio);
+  } else {
+    requestBody.aspect_ratio = aspectRatio;
+  }
   if (resolution) {
     requestBody.resolution = resolution;
   }
@@ -831,34 +870,44 @@ export async function submitGridImageRequest(params: {
     // 每次重试动态取当前 key（利用 keyManager rotate 后的新 key）
     const currentApiKey = keyManager?.getCurrentKey?.() || apiKey;
     if (signal?.aborted) throw new Error('用户已取消');
-    const response = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${currentApiKey}`,
-      },
-      body: JSON.stringify(requestBody),
-      signal,
-    });
+    const request = createImageRequestController(signal);
+    try {
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${currentApiKey}`,
+        },
+        body: JSON.stringify(requestBody),
+        signal: request.controller.signal,
+      });
 
-    if (!response.ok) {
-      const errorText = await response.text();
-      // 通知 keyManager 处理错误（触发 rotate）
-      if (keyManager?.handleError) {
-        keyManager.handleError(response.status, errorText);
+      if (!response.ok) {
+        const errorText = await response.text();
+        // 通知 keyManager 处理错误（触发 rotate）
+        if (keyManager?.handleError) {
+          keyManager.handleError(response.status, errorText);
+        }
+        let errorMessage = `API 失败: ${response.status}`;
+        try {
+          const errJson = JSON.parse(errorText);
+          errorMessage = errJson.error?.message || errJson.message || errorMessage;
+        } catch { /* ignore */ }
+        if (errorText && errorText.length < 200) errorMessage = errorMessage || errorText;
+        const err = new Error(errorMessage) as Error & { status?: number };
+        err.status = response.status;
+        throw err;
       }
-      let errorMessage = `API 失败: ${response.status}`;
-      try {
-        const errJson = JSON.parse(errorText);
-        errorMessage = errJson.error?.message || errJson.message || errorMessage;
-      } catch { /* ignore */ }
-      if (errorText && errorText.length < 200) errorMessage = errorMessage || errorText;
-      const err = new Error(errorMessage) as Error & { status?: number };
-      err.status = response.status;
-      throw err;
-    }
 
-    return response.json();
+      return response.json();
+    } catch (error) {
+      if (request.didTimeout() && !signal?.aborted) {
+        throw new Error(`API 请求超时（${IMAGE_REQUEST_TIMEOUT_MS / 1000}秒）`);
+      }
+      throw error;
+    } finally {
+      request.cleanup();
+    }
   }, {
     maxRetries: 3,
     baseDelay: 3000,
@@ -1010,7 +1059,7 @@ export async function imageUrlToBase64(url: string): Promise<string> {
   if (url.startsWith('data:image/') || url.startsWith('local-image://')) {
     return url;
   }
-  
+
   // Try to use Electron local storage first
   if (typeof window !== 'undefined' && window.imageStorage) {
     try {
@@ -1024,7 +1073,7 @@ export async function imageUrlToBase64(url: string): Promise<string> {
       console.warn('[ImageGenerator] Local save failed, falling back to base64:', error);
     }
   }
-  
+
   // Fallback to base64 for non-Electron environments
   const convertBlobToBase64 = (blob: Blob): Promise<string> => {
     return new Promise((resolve, reject) => {
@@ -1034,7 +1083,7 @@ export async function imageUrlToBase64(url: string): Promise<string> {
       reader.readAsDataURL(blob);
     });
   };
-  
+
   // Try direct fetch first
   try {
     const response = await fetch(url, { mode: 'cors' });
@@ -1045,7 +1094,7 @@ export async function imageUrlToBase64(url: string): Promise<string> {
   } catch (error) {
     console.warn('[ImageGenerator] Direct fetch failed, trying proxy:', error);
   }
-  
+
   // Fallback: use our API proxy to fetch the image
   try {
     const proxyUrl = `/api/proxy-image?url=${encodeURIComponent(url)}`;

@@ -111,6 +111,14 @@ contextBridge.exposeInMainWorld('renderAPI', {
     ipcRenderer.invoke('credential-save', key, value),
   deleteCredential: (key: string) =>
     ipcRenderer.invoke('credential-delete', key),
+  xgcConnect: (token: string) => ipcRenderer.invoke('xgc-connect', token),
+  xgcDisconnect: () => ipcRenderer.invoke('xgc-disconnect'),
+  xgcGetAccount: () => ipcRenderer.invoke('xgc-account'),
+  xgcListInstances: () => ipcRenderer.invoke('xgc-list-instances'),
+  xgcDeploy: (input: Record<string, unknown>) => ipcRenderer.invoke('xgc-deploy', input),
+  xgcInstanceAction: (input: Record<string, unknown>) => ipcRenderer.invoke('xgc-instance-action', input),
+  xgcCheckComfy: (instanceId: string) => ipcRenderer.invoke('xgc-check-comfy', instanceId),
+  readBuiltinWorkflow: (filename: string) => ipcRenderer.invoke('render-read-builtin-workflow', { filename }),
 })
 
 contextBridge.exposeInMainWorld('audioAPI', {

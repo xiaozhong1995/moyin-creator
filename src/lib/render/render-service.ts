@@ -9,7 +9,7 @@
  */
 
 import type { GenerationJob } from '@/lib/render/types';
-import { normalizeRenderError, isTerminalStatus } from '@/lib/render/types';
+import { normalizeRenderError, isTerminalStatus, isActiveStatus } from '@/lib/render/types';
 import type { RenderRequest } from './providers/provider-adapter';
 import { getAdapter } from './render-router';
 import { useRenderJobStore } from '@/stores/render-job-store';
@@ -33,7 +33,7 @@ export async function submitRenderJob(input: RenderRequest): Promise<string> {
 
   // Check for existing active/completed job with same fingerprint
   const duplicate = store.findDuplicate(input);
-  if (duplicate && (duplicate.status === 'submitted' || duplicate.status === 'running')) {
+  if (duplicate && isActiveStatus(duplicate.status)) {
     return duplicate.id;
   }
 
@@ -64,6 +64,7 @@ export async function submitRenderJob(input: RenderRequest): Promise<string> {
 
   // Submit to remote
   try {
+    store.markUploading(job.id);
     const submitted = await adapter.submit(input);
     store.markSubmitted(job.id, submitted.remoteTaskId, submitted.instanceId);
     return job.id;
@@ -72,6 +73,38 @@ export async function submitRenderJob(input: RenderRequest): Promise<string> {
     store.markFailed(job.id, error.code, error.message, error.unknownOutcome);
     throw err;
   }
+}
+
+/** Re-submit a completed failure as a new remote job while preserving its request parameters. */
+export async function retryRenderJob(jobId: string): Promise<string> {
+  const job = useRenderJobStore.getState().getJob(jobId);
+  if (!job) throw new Error(`Render job ${jobId} not found`);
+  if (job.status !== 'failed' && job.status !== 'archive_failed') {
+    throw new Error(`Render job ${jobId} is not retryable from status ${job.status}`);
+  }
+  return submitRenderJob({
+    projectId: job.projectId,
+    shotId: job.shotId,
+    type: job.type,
+    backend: job.backend,
+    providerId: job.providerId,
+    modelId: job.modelId,
+    workflowId: job.workflowId,
+    inputAssetIds: job.inputAssetIds,
+    prompt: job.prompt,
+    negativePrompt: job.negativePrompt,
+    parameters: job.parameters,
+  });
+}
+
+/** Cancels a remote task when the backend supports cancellation, then closes the local job. */
+export async function cancelRenderJob(jobId: string): Promise<void> {
+  const store = useRenderJobStore.getState();
+  const job = store.getJob(jobId);
+  if (!job || !isActiveStatus(job.status)) return;
+  const adapter = getAdapter(job.backend);
+  await adapter.cancel?.(job);
+  store.markCancelled(jobId);
 }
 
 /** Dedupes concurrent pollers for the same job so only one poll loop runs at a time. */
@@ -122,7 +155,7 @@ async function pollJobUntilDoneInternal(jobId: string): Promise<GenerationJob> {
           useRenderJobStore.getState().markRunning(jobId, statusResult.progress);
         } else if (statusResult.status === 'succeeded') {
           // Downloads are handled separately to keep this function lightweight
-          useRenderJobStore.getState().markSucceeded(jobId, statusResult.outputAssetIds ?? []);
+          useRenderJobStore.getState().markSucceeded(jobId, statusResult.outputAssetIds ?? [], statusResult.remoteOutputs);
           resolve(useRenderJobStore.getState().getJob(jobId)!);
           return;
         } else if (statusResult.status === 'failed') {
@@ -164,18 +197,20 @@ async function pollJobUntilDoneInternal(jobId: string): Promise<GenerationJob> {
  */
 export async function downloadJobOutputs(
   jobId: string,
-  onAssetCreated: (asset: import('@/lib/render/types').AssetRecord) => void,
+  onAssetCreated: (asset: import('@/lib/render/types').AssetRecord) => void | Promise<void>,
 ): Promise<void> {
   const job = useRenderJobStore.getState().getJob(jobId);
-  if (!job || job.status !== 'succeeded') return;
+  if (!job || !['succeeded', 'downloading', 'importing'].includes(job.status)) return;
 
   const adapter = getAdapter(job.backend);
   if (!adapter.downloadOutputs) return;
 
+  useRenderJobStore.getState().markDownloading(jobId);
   const assets = await adapter.downloadOutputs(job);
+  useRenderJobStore.getState().markImporting(jobId);
   for (const asset of assets) {
-    onAssetCreated(asset);
+    await onAssetCreated(asset);
   }
 
-  useRenderJobStore.getState().markSucceeded(jobId, assets.map((a) => a.id));
+  useRenderJobStore.getState().markImported(jobId, assets.map((a) => a.id));
 }

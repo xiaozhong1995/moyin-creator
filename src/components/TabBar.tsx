@@ -19,14 +19,14 @@ export function TabBar() {
   // Dashboard mode
   if (!inProject) {
     return (
-      <div className="flex flex-col w-14 bg-panel border-r border-border py-2">
+      <div className="flex h-full min-h-0 flex-col w-14 bg-panel border-r border-border py-2">
         <div className="p-2">
           <div className="w-8 h-8 bg-primary text-primary-foreground flex items-center justify-center mx-auto rounded">
             <span className="text-sm font-bold">M</span>
           </div>
         </div>
         {/* Dashboard nav */}
-        <nav className="flex-1 py-1">
+        <nav className="min-h-0 flex-1 overflow-y-auto py-1 overscroll-contain">
           <TooltipProvider delayDuration={300}>
             <Tooltip>
               <TooltipTrigger asChild>
@@ -106,7 +106,7 @@ export function TabBar() {
 
   // Project mode - flat navigation
   return (
-    <div className="flex flex-col w-14 bg-panel border-r border-border">
+    <div className="flex h-full min-h-0 flex-col w-14 bg-panel border-r border-border">
       {/* Logo + Back */}
       <div className="p-2 border-b border-border">
         <div className="w-8 h-8 bg-primary text-primary-foreground flex items-center justify-center mx-auto rounded mb-1">
@@ -128,7 +128,7 @@ export function TabBar() {
       </div>
 
       {/* Main Navigation */}
-      <nav className="flex-1 py-1">
+      <nav className="min-h-0 flex-1 overflow-y-auto py-1 overscroll-contain">
         {mainNavItems.map((item) => {
           const isActive = activeTab === item.id;
           const Icon = item.icon;
@@ -160,7 +160,7 @@ export function TabBar() {
       </nav>
 
       {/* Bottom: Help + Settings + Theme */}
-      <div className="mt-auto border-t border-border py-1">
+      <div className="mt-auto shrink-0 border-t border-border py-1">
         <TooltipProvider delayDuration={300}>
           <Tooltip>
             <TooltipTrigger asChild>

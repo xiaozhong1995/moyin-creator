@@ -61,7 +61,6 @@ import {
 
 import { generateScenePrompts } from "@/lib/storyboard/scene-prompt-generator";
 import { useAPIConfigStore } from "@/stores/api-config-store";
-import { parseApiKeys } from "@/lib/api-key-manager";
 import { getFeatureConfig, getFeatureNotConfiguredMessage } from "@/lib/ai/feature-router";
 import { submitGridImageRequest } from "@/lib/ai/image-generator";
 import { uploadToImageHost, isImageHostConfigured } from "@/lib/image-host";
@@ -79,7 +78,7 @@ import {
 } from "@/components/ui/select";
 import { Monitor, Smartphone } from "lucide-react";
 import { AngleSwitchDialog, AngleSwitchResultDialog, type AngleSwitchResult } from "@/components/angle-switch";
-import { generateAngleSwitch } from "@/lib/ai/runninghub-client";
+import { generateAngleSwitch } from "@/lib/ai/angle-switch-service";
 import { getAngleLabel, type HorizontalDirection, type ElevationAngle, type ShotSize } from "@/lib/ai/runninghub-angles";
 import { SplitSceneCard } from "./split-scene-card";
 import { QuadGridDialog, QuadGridResultDialog, type QuadVariationType, type QuadGridResult } from "@/components/quad-grid";
@@ -454,7 +453,7 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
     toast.success(`已切换为 ${ratio === '16:9' ? '横屏' : '竖屏'} 模式`);
   }, [setStoryboardConfig]);
 
-  const { getApiKey, getProviderByPlatform, concurrency } = useAPIConfigStore();
+  const { getApiKey, concurrency } = useAPIConfigStore();
   const { addMediaFromUrl, getOrCreateCategoryFolder } = useMediaStore();
   
   // Get system category folder IDs for auto-saving (images → AI图片, videos → AI视频)
@@ -703,17 +702,6 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
     if (!angleSwitchTarget) return;
     const { direction, elevation, shotSize } = params;
 
-    // Get RunningHub provider config
-    const runninghubProvider = getProviderByPlatform('runninghub');
-    const runninghubKey = parseApiKeys(runninghubProvider?.apiKey || '')[0];
-    const runninghubBaseUrl = runninghubProvider?.baseUrl?.trim();
-    const runninghubAppId = runninghubProvider?.model?.[0];
-    if (!runninghubKey || !runninghubBaseUrl || !runninghubAppId) {
-      toast.error("请先在设置中配置 RunningHub（API Key / Base URL / 模型AppId）");
-      setAngleSwitchOpen(false);
-      return;
-    }
-
     const scene = splitScenes.find(s => s.id === angleSwitchTarget.sceneId);
     if (!scene) return;
 
@@ -733,9 +721,6 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
         direction,
         elevation,
         shotSize,
-        apiKey: runninghubKey,
-        baseUrl: runninghubBaseUrl,
-        appId: runninghubAppId,
         onProgress: (progress, status) => {
           console.log(`[AngleSwitch] Progress: ${progress}%, Status: ${status}`);
         },
@@ -775,7 +760,7 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
     } finally {
       setIsAngleSwitching(false);
     }
-  }, [angleSwitchTarget, splitScenes, getProviderByPlatform, addAngleSwitchHistory]);
+  }, [angleSwitchTarget, splitScenes, addAngleSwitchHistory]);
 
   // 根据情绪标签生成氛围描述 - 使用统一 prompt-builder 模块
   const buildEmotionDescription = useCallback((emotionTags: EmotionTag[]): string => {

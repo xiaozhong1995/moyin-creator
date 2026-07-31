@@ -11,6 +11,7 @@
 import type { GenerationJob } from '@/lib/render/types';
 import { useRenderJobStore } from '@/stores/render-job-store';
 import { getAdapter } from './render-router';
+import { archiveDirectorRenderJob } from './director-render-service';
 
 export type ReconciliationResult = {
   jobId: string;
@@ -37,9 +38,13 @@ export async function reconcileJobs(projectId: string): Promise<ReconciliationRe
   const store = useRenderJobStore.getState();
   const jobs = store.getJobsByProject(projectId).filter(
     (j) =>
-      j.status === 'submitted' ||
-      j.status === 'running' ||
-      j.status === 'unknown',
+    j.status === 'submitted' ||
+    j.status === 'running' ||
+    j.status === 'unknown' ||
+    j.status === 'succeeded' ||
+    j.status === 'downloading' ||
+    j.status === 'importing' ||
+    j.status === 'archive_failed',
   );
 
   const results: ReconciliationResult[] = [];
@@ -51,12 +56,20 @@ export async function reconcileJobs(projectId: string): Promise<ReconciliationRe
     let result: ReconciliationResult;
 
     try {
+      if (['succeeded', 'downloading', 'importing', 'archive_failed'].includes(job.status)) {
+        await archiveDirectorRenderJob(job.id);
+        result = { jobId: job.id, previousStatus: previous, newStatus: 'imported', message: '已完成并归档' };
+        updated++;
+        results.push(result);
+        continue;
+      }
       const adapter = getAdapter(job.backend);
       const statusResult = await adapter.getStatus(job);
 
       if (statusResult.status === 'succeeded') {
-        store.markSucceeded(job.id, statusResult.outputAssetIds ?? []);
-        result = { jobId: job.id, previousStatus: previous, newStatus: 'succeeded', message: '已完成' };
+        store.markSucceeded(job.id, statusResult.outputAssetIds ?? [], statusResult.remoteOutputs);
+        await archiveDirectorRenderJob(job.id);
+        result = { jobId: job.id, previousStatus: previous, newStatus: 'imported', message: '已完成并归档' };
         updated++;
       } else if (statusResult.status === 'failed') {
         store.markFailed(
@@ -78,14 +91,20 @@ export async function reconcileJobs(projectId: string): Promise<ReconciliationRe
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      // Network error during reconciliation — leave as unknown, do not mark failed
-      store.updateJob(job.id, {
-        status: 'unknown',
-        unknownOutcome: true,
-        errorMessage: `对账时网络错误: ${message}`,
-      });
-      result = { jobId: job.id, previousStatus: previous, newStatus: 'unknown', message: `网络错误: ${message}` };
-      stillUnknown++;
+      const currentStatus = useRenderJobStore.getState().getJob(job.id)?.status;
+      if (['succeeded', 'downloading', 'importing', 'archive_failed'].includes(job.status) || currentStatus === 'archive_failed') {
+        store.markArchiveFailed(job.id, message);
+        result = { jobId: job.id, previousStatus: previous, newStatus: 'archive_failed', message };
+      } else {
+        // Network error during remote reconciliation: keep outcome unknown.
+        store.updateJob(job.id, {
+          status: 'unknown',
+          unknownOutcome: true,
+          errorMessage: `对账时网络错误: ${message}`,
+        });
+        result = { jobId: job.id, previousStatus: previous, newStatus: 'unknown', message: `网络错误: ${message}` };
+        stillUnknown++;
+      }
     }
 
     results.push(result);

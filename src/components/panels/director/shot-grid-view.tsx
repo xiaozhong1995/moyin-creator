@@ -46,10 +46,8 @@ import { cn } from "@/lib/utils";
 import { toast } from "sonner";
 import { delay, RATE_LIMITS } from "@/lib/utils/rate-limiter";
 import { AngleSwitchDialog, AngleSwitchResultDialog, type AngleSwitchResult } from "@/components/angle-switch";
-import { generateAngleSwitch } from "@/lib/ai/runninghub-client";
+import { generateAngleSwitch } from "@/lib/ai/angle-switch-service";
 import { getAngleLabel, type HorizontalDirection, type ElevationAngle, type ShotSize } from "@/lib/ai/runninghub-angles";
-import { useAPIConfigStore } from "@/stores/api-config-store";
-import { parseApiKeys } from "@/lib/api-key-manager";
 
 interface ShotGridViewProps {
   onGenerateImage?: (shot: Shot, type: "start" | "end") => Promise<string>;
@@ -256,18 +254,6 @@ export function ShotGridView({ onGenerateImage, onGenerateVideo }: ShotGridViewP
     if (!activeShot) return;
     const { direction, elevation, shotSize } = params;
 
-    // Get RunningHub API key
-    const runninghubProvider = useAPIConfigStore.getState().getProviderByPlatform('runninghub');
-    const apiKey = parseApiKeys(runninghubProvider?.apiKey || '')[0];
-    const baseUrl = runninghubProvider?.baseUrl?.trim();
-    const appId = runninghubProvider?.model?.[0];
-
-    if (!apiKey || !baseUrl || !appId) {
-      toast.error("请先在设置中配置 RunningHub（API Key / Base URL / 模型AppId）");
-      setAngleSwitchOpen(false);
-      return;
-    }
-
     const originalImage = angleSwitchTarget === "start"
       ? (startKf?.imageUrl || activeShot.imageUrl)
       : endKf?.imageUrl;
@@ -285,9 +271,6 @@ export function ShotGridView({ onGenerateImage, onGenerateVideo }: ShotGridViewP
         direction,
         elevation,
         shotSize,
-        apiKey,
-        baseUrl,
-        appId,
         onProgress: (progress, status) => {
           console.log(`[AngleSwitch] Progress: ${progress}%, Status: ${status}`);
         },
