@@ -14,6 +14,7 @@ import type {
   GenerateScreenplayCommand,
   ExecuteSceneCommand,
   CancelCommand,
+  ComfyImageResultCommand,
 } from '@opencut/ai-core/protocol';
 import type { AIScreenplay, AIScene, GenerationConfig, AICharacter, CharacterBibleLike } from '@opencut/ai-core';
 import { PromptCompiler } from '@opencut/ai-core/services/prompt-compiler';
@@ -86,6 +87,11 @@ function getBibleCharacters(characterBible?: CharacterBibleLike | string, fallba
 
 let cancelled = false;
 
+const pendingComfyImageRequests = new Map<string, {
+  resolve: (imageUrl: string) => void;
+  reject: (error: Error) => void;
+}>();
+
 // ==================== Message Handler ====================
 
 self.onmessage = async (e: MessageEvent<WorkerCommand>) => {
@@ -119,6 +125,10 @@ self.onmessage = async (e: MessageEvent<WorkerCommand>) => {
         
       case 'CANCEL':
         handleCancel(command);
+        break;
+
+      case 'COMFY_IMAGE_RESULT':
+        handleComfyImageResult(command);
         break;
         
       default:
@@ -228,8 +238,24 @@ async function generateImage(
   negativePrompt: string,
   config: Partial<GenerationConfig> & { apiKey?: string },
   onProgress?: (progress: number) => void,
-  referenceImages?: string[]
+  referenceImages?: string[],
+  imageType: 'image' | 'character' | 'scene' = 'scene',
 ): Promise<string> {
+  if (config.imageBackend === 'comfyui') {
+    onProgress?.(0);
+    const imageUrl = await requestComfyImageFromMainThread({
+      projectId: config.projectId,
+      type: imageType,
+      prompt,
+      negativePrompt,
+      aspectRatio: config.aspectRatio,
+      resolution: config.imageSize,
+      referenceImages,
+    });
+    onProgress?.(100);
+    return imageUrl;
+  }
+
   const apiKey = config.apiKey || (config as any).imageApiKey || '';
   const provider = (config as any).imageProvider || 'memefast';
   
@@ -676,7 +702,7 @@ async function handleExecuteScreenplayImages(command: { type: string; payload: {
   
   // Validate API key (required for image generation)
   const imageKey = apiKeys.memefast || '';
-  if (!imageKey && !mockImage) {
+  if (config.imageBackend !== 'comfyui' && !imageKey && !mockImage) {
     console.error('[AI Worker] Image API Key not configured');
     postEvent({
       type: 'ALL_IMAGES_COMPLETED',
@@ -1194,7 +1220,48 @@ async function executeSceneInternal(
 function handleCancel(command: CancelCommand): void {
   console.log('[AI Worker] Cancelling operations');
   cancelled = true;
+  rejectPendingComfyImageRequests(new Error('Cancelled'));
   // 不自动重置 cancelled 标志，由新的生成操作启动时重置
+}
+
+function rejectPendingComfyImageRequests(error: Error): void {
+  for (const pending of pendingComfyImageRequests.values()) pending.reject(error);
+  pendingComfyImageRequests.clear();
+}
+
+function handleComfyImageResult(command: ComfyImageResultCommand): void {
+  const pending = pendingComfyImageRequests.get(command.payload.requestId);
+  if (!pending) return;
+  pendingComfyImageRequests.delete(command.payload.requestId);
+  if (command.payload.error) {
+    pending.reject(new Error(command.payload.error));
+    return;
+  }
+  if (!command.payload.imageUrl) {
+    pending.reject(new Error('ComfyUI 图片请求未返回图片'));
+    return;
+  }
+  pending.resolve(command.payload.imageUrl);
+}
+
+function requestComfyImageFromMainThread(params: {
+  projectId?: string;
+  type: 'image' | 'character' | 'scene';
+  prompt: string;
+  negativePrompt?: string;
+  aspectRatio?: string;
+  resolution?: string;
+  referenceImages?: string[];
+}): Promise<string> {
+  if (cancelled) return Promise.reject(new Error('Cancelled'));
+  const requestId = `comfy_image_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+  return new Promise((resolve, reject) => {
+    pendingComfyImageRequests.set(requestId, { resolve, reject });
+    postEvent({
+      type: 'COMFY_IMAGE_REQUEST',
+      payload: { requestId, ...params },
+    });
+  });
 }
 
 // ==================== Helpers ====================

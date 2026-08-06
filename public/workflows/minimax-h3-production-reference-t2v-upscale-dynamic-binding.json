@@ -1,0 +1,81 @@
+{
+  "name": "MiniMax H3 多模态参考生视频（动态媒体）",
+  "version": "1.0.0",
+  "workflowFile": "minimax-h3-production-reference-t2v-upscale-canvas.json",
+  "bindings": {
+    "mediaLoaderNodeId": "36",
+    "mediaLoaderInputKey": "media_state",
+    "positivePromptNodeId": "16",
+    "positivePromptInputKey": "prompt_text",
+    "motionNodeId": "16",
+    "motionInputKey": "prompt_text",
+    "seedNodeId": "8",
+    "seedInputKey": "noise_seed",
+    "widthNodeId": "6",
+    "widthInputKey": "width",
+    "heightNodeId": "6",
+    "heightInputKey": "height",
+    "frameLengthNodeId": "6",
+    "frameLengthInputKey": "length",
+    "imageNodeId": "16",
+    "imageInputKey": "picture_1",
+    "imageInputType": "image",
+    "mainImageRequired": false
+  },
+  "imageSlots": [
+    {
+      "nodeId": "16",
+      "inputKey": "picture_1",
+      "role": "main",
+      "required": false,
+      "imageInputType": "image"
+    },
+    {
+      "nodeId": "16",
+      "inputKey": "picture_2",
+      "role": "character_reference",
+      "required": false,
+      "imageInputType": "image"
+    },
+    {
+      "nodeId": "16",
+      "inputKey": "picture_3",
+      "role": "character_reference",
+      "required": false,
+      "imageInputType": "image"
+    },
+    {
+      "nodeId": "16",
+      "inputKey": "picture_4",
+      "role": "character_reference",
+      "required": false,
+      "imageInputType": "image"
+    },
+    {
+      "nodeId": "16",
+      "inputKey": "picture_5",
+      "role": "scene",
+      "required": false,
+      "imageInputType": "image"
+    },
+    {
+      "nodeId": "16",
+      "inputKey": "picture_6",
+      "role": "location",
+      "required": false,
+      "imageInputType": "image"
+    }
+  ],
+  "outputBindings": [
+    {
+      "nodeId": "15",
+      "role": "video_result",
+      "kind": "video"
+    }
+  ],
+  "notes": [
+    "参考媒体由 MiniMaxH3MediaLoader 动态管理：图片最多 9 个，视频最多 3 个，视频配套音频最多 3 个，独立音频最多 3 个。",
+    "应用只注入实际选择的媒体，空槽位保持为空，不要求固定上传 6 张图片。",
+    "视频的 audioMode 可选 paired、standalone 或 off。"
+  ]
+}

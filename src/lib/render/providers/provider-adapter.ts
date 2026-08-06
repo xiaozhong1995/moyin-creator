@@ -8,6 +8,7 @@
  */
 
 import type { GenerationJob, AssetRecord, RenderError } from '@/lib/render/types';
+import type { DirectorReferenceMedia } from '@/lib/render/director-render-input';
 
 export interface RenderRequest {
   projectId: string;
@@ -22,6 +23,8 @@ export interface RenderRequest {
   negativePrompt?: string;
   parameters: Record<string, unknown>;
 }
+
+export type RenderReferenceMedia = DirectorReferenceMedia;
 
 export interface SubmitResult {
   remoteTaskId: string;

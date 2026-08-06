@@ -2,8 +2,8 @@
 // Licensed under AGPL-3.0-or-later. See LICENSE for details.
 
 export const XGC_API_BASE = 'https://api.xiangongyun.com';
-import { XGC_GPU_MODELS } from '../src/lib/render/xgc-types';
-export { XGC_GPU_MODELS } from '../src/lib/render/xgc-types';
+import { XGC_GPU_MODELS, normalizeXgcComfyUrl } from '../src/lib/render/xgc-types';
+export { XGC_GPU_MODELS, normalizeXgcComfyUrl } from '../src/lib/render/xgc-types';
 
 export type XgcAction = 'boot' | 'shutdown' | 'release_gpu' | 'destroy' | 'shutdown_destroy';
 
@@ -136,7 +136,10 @@ export function parseXgcInstance(value: any): XgcInstance | null {
     status: readString(value, ['status', 'state', 'instance_status']) ?? 'unknown',
     gpuModel: readString(value, ['gpu_model', 'gpuModel', 'gpu_name']) ?? null,
     createdAt: readString(value, ['created_at', 'createdAt', 'create_time', 'created']) ?? null,
-    webUrl: readString(value, ['web_url', 'webUrl', 'url', 'webui_url']) ?? null,
+    webUrl: (() => {
+      const webUrl = readString(value, ['web_url', 'webUrl', 'url', 'webui_url']);
+      return webUrl ? normalizeXgcComfyUrl(webUrl) : null;
+    })(),
   };
 }
 

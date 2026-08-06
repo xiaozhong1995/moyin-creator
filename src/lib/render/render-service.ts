@@ -19,6 +19,32 @@ export interface RenderServiceOptions {
   maxPollDurationMs?: number;
 }
 
+/**
+ * Creates a persisted job and lets the instance scheduler submit it when a
+ * compatible GPU is free. This is the entry point for multi-instance render
+ * queues; submitRenderJob remains available for providers that submit inline.
+ */
+export async function enqueueRenderJob(input: RenderRequest): Promise<string> {
+  const store = useRenderJobStore.getState();
+  const duplicate = store.findDuplicate(input);
+  if (duplicate && isActiveStatus(duplicate.status)) return duplicate.id;
+
+  const job = store.createJob({
+    projectId: input.projectId,
+    shotId: input.shotId,
+    type: input.type,
+    backend: input.backend,
+    providerId: input.providerId,
+    modelId: input.modelId,
+    workflowId: input.workflowId,
+    inputAssetIds: input.inputAssetIds,
+    prompt: input.prompt,
+    negativePrompt: input.negativePrompt,
+    parameters: input.parameters,
+  });
+  return job.id;
+}
+
 const DEFAULT_POLL_INTERVAL_MS = 2000;
 const SLOW_POLL_AFTER_MS = 30_000;
 const SLOW_POLL_INTERVAL_MS = 5000;
@@ -82,7 +108,7 @@ export async function retryRenderJob(jobId: string): Promise<string> {
   if (job.status !== 'failed' && job.status !== 'archive_failed') {
     throw new Error(`Render job ${jobId} is not retryable from status ${job.status}`);
   }
-  return submitRenderJob({
+  const request: RenderRequest = {
     projectId: job.projectId,
     shotId: job.shotId,
     type: job.type,
@@ -94,7 +120,8 @@ export async function retryRenderJob(jobId: string): Promise<string> {
     prompt: job.prompt,
     negativePrompt: job.negativePrompt,
     parameters: job.parameters,
-  });
+  };
+  return job.backend === 'comfyui' || job.backend === 'comfyui_image' ? enqueueRenderJob(request) : submitRenderJob(request);
 }
 
 /** Cancels a remote task when the backend supports cancellation, then closes the local job. */
@@ -135,6 +162,10 @@ async function pollJobUntilDoneInternal(jobId: string): Promise<GenerationJob> {
       if (!job) { reject(new Error(`Job ${jobId} not found`)); return; }
       if (isTerminalStatus(job.status)) {
         resolve(job);
+        return;
+      }
+      if (job.status === 'queued') {
+        setTimeout(poll, DEFAULT_POLL_INTERVAL_MS);
         return;
       }
 
@@ -205,12 +236,14 @@ export async function downloadJobOutputs(
   const adapter = getAdapter(job.backend);
   if (!adapter.downloadOutputs) return;
 
-  useRenderJobStore.getState().markDownloading(jobId);
-  const assets = await adapter.downloadOutputs(job);
-  useRenderJobStore.getState().markImporting(jobId);
-  for (const asset of assets) {
-    await onAssetCreated(asset);
+  try {
+    useRenderJobStore.getState().markDownloading(jobId);
+    const assets = await adapter.downloadOutputs(job);
+    useRenderJobStore.getState().markImporting(jobId);
+    for (const asset of assets) await onAssetCreated(asset);
+    useRenderJobStore.getState().markImported(jobId, assets.map((a) => a.id));
+  } catch (error) {
+    useRenderJobStore.getState().markArchiveFailed(jobId, error instanceof Error ? error.message : String(error));
+    throw error;
   }
-
-  useRenderJobStore.getState().markImported(jobId, assets.map((a) => a.id));
 }

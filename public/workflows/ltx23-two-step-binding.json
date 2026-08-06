@@ -1,0 +1,38 @@
+{
+  "name": "LTX-2.3 两步高质量视频",
+  "version": "1.0.0",
+  "workflowFile": "ltx23-two-step.json",
+  "bindings": {
+    "imageNodeId": "2004",
+    "imageInputKey": "image",
+    "mainImageRequired": false,
+    "imageBypassBindings": [
+      { "nodeId": "3159", "inputKey": "bypass" },
+      { "nodeId": "4970", "inputKey": "bypass" }
+    ],
+    "positivePromptNodeId": "2483",
+    "positivePromptInputKey": "text",
+    "motionNodeId": "2483",
+    "motionInputKey": "text",
+    "negativePromptNodeId": "2612",
+    "negativePromptInputKey": "text",
+    "seedBindings": [
+      { "nodeId": "4967", "inputKey": "noise_seed" },
+      { "nodeId": "4832", "inputKey": "noise_seed" }
+    ],
+    "widthNodeId": "3059",
+    "widthInputKey": "width",
+    "heightNodeId": "3059",
+    "heightInputKey": "height",
+    "frameLengthNodeId": "4988",
+    "frameLengthInputKey": "value",
+    "frameRateNodeId": "4989",
+    "frameRateInputKey": "value"
+  },
+  "imageSlots": [
+    { "nodeId": "2004", "inputKey": "image", "role": "main", "required": false }
+  ],
+  "outputBindings": [
+    { "nodeId": "4852", "role": "video_result", "kind": "video" }
+  ]
+}

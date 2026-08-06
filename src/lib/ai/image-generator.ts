@@ -11,16 +11,25 @@ import { getFeatureConfig, getFeatureNotConfiguredMessage } from '@/lib/ai/featu
 import { retryOperation } from '@/lib/utils/retry';
 import { resolveImageApiFormat } from '@/lib/api-key-manager';
 import { useAPIConfigStore } from '@/stores/api-config-store';
+import { extractImageResponseValue } from '@/lib/ai/image-response';
+import { useAppSettingsStore, type ImageGenerationBackend } from '@/stores/app-settings-store';
+import { useProjectStore } from '@/stores/project-store';
+import { useRenderJobStore } from '@/stores/render-job-store';
+import { cancelRenderJob, enqueueRenderJob, downloadJobOutputs, pollJobUntilDone } from '@/lib/render/render-service';
+import { startRenderScheduler } from '@/lib/render/render-scheduler';
 
 export interface ImageGenerationParams {
+  projectId?: string;
   prompt: string;
   negativePrompt?: string;
   width?: number;
   height?: number;
-  aspectRatio?: '1:1' | '16:9' | '9:16' | '4:3' | '3:4';
+  aspectRatio?: '1:1' | '16:9' | '9:16' | '4:3' | '3:4' | '3:2' | '2:3' | '21:9';
   resolution?: '1K' | '2K' | '4K';
   referenceImages?: string[];  // Base64 encoded images
   styleId?: string;
+  seed?: number;
+  signal?: AbortSignal;
 }
 
 export interface ImageGenerationResult {
@@ -185,6 +194,7 @@ export function getImageSizeValue(model: string | undefined, aspectRatio: string
  * Generate image for character
  */
 export async function generateCharacterImage(params: ImageGenerationParams): Promise<ImageGenerationResult> {
+  if (getImageGenerationBackend() === 'comfyui') return generateImageByComfyUI(params, 'character');
   return generateImage(params, 'character_generation');
 }
 
@@ -192,7 +202,92 @@ export async function generateCharacterImage(params: ImageGenerationParams): Pro
  * Generate image for scene
  */
 export async function generateSceneImage(params: ImageGenerationParams): Promise<ImageGenerationResult> {
+  if (getImageGenerationBackend() === 'comfyui') return generateImageByComfyUI(params, 'scene');
   return generateImage(params, 'character_generation');
+}
+
+export function getImageGenerationBackend(): ImageGenerationBackend {
+  return useAppSettingsStore.getState().imageGeneration?.backend ?? 'provider_api';
+}
+
+export function isComfyUIImageBackend(): boolean {
+  return getImageGenerationBackend() === 'comfyui';
+}
+
+export function getComfyUIImageWorkflowId(
+  settings: Pick<NonNullable<ReturnType<typeof useAppSettingsStore.getState>['imageGeneration']>, 'workflowId' | 'referenceWorkflowId'>,
+  hasReferences: boolean,
+): string | undefined {
+  return hasReferences ? (settings.referenceWorkflowId || settings.workflowId) : settings.workflowId;
+}
+
+// Keep ComfyUI dimensions in sync with the shared aspect-ratio mapping above.
+const IMAGE_DIMS = ASPECT_RATIO_DIMS;
+
+export function getComfyUIImageDimensions(
+  params: Pick<ImageGenerationParams, 'width' | 'height' | 'aspectRatio'>,
+): { width: number; height: number } {
+  return params.width && params.height
+    ? { width: params.width, height: params.height }
+    : IMAGE_DIMS[params.aspectRatio ?? '1:1'] ?? IMAGE_DIMS['1:1'];
+}
+
+/** Creates and waits for a ComfyUI image job; never falls back to Provider API. */
+export async function generateImageByComfyUI(
+  params: ImageGenerationParams,
+  type: 'image' | 'character' | 'scene' = 'image',
+): Promise<ImageGenerationResult> {
+  if (params.signal?.aborted) throw new Error('用户已取消');
+  const settings = useAppSettingsStore.getState().imageGeneration;
+  const references = params.referenceImages ?? [];
+  const workflowId = getComfyUIImageWorkflowId(settings, references.length > 0);
+  if (!workflowId) throw new Error(references.length > 0
+    ? '请先在设置中选择 ComfyUI 参考图工作流'
+    : '请先在设置中选择 ComfyUI 图片工作流');
+  const dimensions = getComfyUIImageDimensions(params);
+  const projectId = params.projectId || useProjectStore.getState().activeProjectId || 'global';
+  const jobId = await enqueueRenderJob({
+    projectId,
+    type,
+    backend: 'comfyui_image',
+    workflowId,
+    inputAssetIds: [],
+    prompt: params.prompt,
+    negativePrompt: params.negativePrompt,
+    parameters: {
+      useWorkstationPool: settings.useWorkstationPool,
+      instanceUrl: settings.useWorkstationPool ? undefined : settings.manualInstanceUrl?.trim() || undefined,
+      width: dimensions.width,
+      height: dimensions.height,
+      aspectRatio: params.aspectRatio ?? '1:1',
+      resolution: params.resolution ?? '1K',
+      seed: params.seed,
+      mainImageUri: references[0],
+      referenceImages: references,
+      imagePurpose: type,
+    },
+  });
+  startRenderScheduler();
+  const handleAbort = () => {
+    void cancelRenderJob(jobId).catch((error) => {
+      console.warn('[ImageGenerator] Failed to cancel ComfyUI image job:', error);
+    });
+  };
+  params.signal?.addEventListener('abort', handleAbort, { once: true });
+  let finished;
+  try {
+    finished = await pollJobUntilDone(jobId);
+  } finally {
+    params.signal?.removeEventListener('abort', handleAbort);
+  }
+  if (finished.status !== 'succeeded') throw new Error(finished.errorMessage || `ComfyUI 图片任务未完成：${finished.status}`);
+  let imageUrl: string | undefined;
+  await downloadJobOutputs(jobId, async (asset) => {
+    if (asset.kind === 'image') imageUrl = asset.localUri || asset.remoteUrl;
+  });
+  const finalJob = useRenderJobStore.getState().getJob(jobId);
+  if (!imageUrl || finalJob?.status !== 'imported') throw new Error('ComfyUI 图片输出归档失败');
+  return { imageUrl, taskId: finished.remoteTaskId };
 }
 
 /**
@@ -525,38 +620,8 @@ async function submitViaChatCompletions(
   }
   console.log('[ImageGenerator] Chat completions response received');
 
-  // Extract image from response - multiple possible formats
-  const choice = data.choices?.[0];
-  if (!choice) throw new Error('响应中无有效内容');
-
-  const message = choice.message;
-
-  // Format 1: content is array with image parts (OpenAI multimodal)
-  if (Array.isArray(message?.content)) {
-    for (const part of message.content) {
-      if (part.type === 'image_url' && part.image_url?.url) {
-        return { imageUrl: part.image_url.url };
-      }
-      // Base64 inline image
-      if (part.type === 'image' && part.image?.url) {
-        return { imageUrl: part.image.url };
-      }
-      // Some APIs return base64 in data field
-      if (part.type === 'image' && part.data) {
-        return { imageUrl: `data:image/png;base64,${part.data}` };
-      }
-    }
-  }
-
-  // Format 2: content is string with markdown image link
-  if (typeof message?.content === 'string') {
-    // Try to extract image URL from markdown: ![...](url)
-    const mdMatch = message.content.match(/!\[.*?\]\((https?:\/\/[^)]+)\)/);
-    if (mdMatch) return { imageUrl: mdMatch[1] };
-    // Try to extract base64 data URI
-    const b64Match = message.content.match(/(data:image\/[^;]+;base64,[A-Za-z0-9+/=]+)/);
-    if (b64Match) return { imageUrl: b64Match[1] };
-  }
+  const imageUrl = extractImageResponseValue(data);
+  if (imageUrl) return { imageUrl };
 
   throw new Error('未能从响应中提取图片 URL');
 }
@@ -681,19 +746,8 @@ async function submitImageTask(
     });
     console.log('[ImageGenerator] API response:', data);
 
-    // GPT Image 返回 choices 格式（MemeFast 文档确认）
-    if (data.choices?.[0]?.message?.content) {
-      const content = data.choices[0].message.content;
-      // 可能是 markdown 图片链接
-      const mdMatch = content.match(/!\[.*?\]\((https?:\/\/[^)]+)\)/);
-      if (mdMatch) return { imageUrl: mdMatch[1] };
-      // 可能是 base64
-      const b64Match = content.match(/(data:image\/[^;]+;base64,[A-Za-z0-9+/=]+)/);
-      if (b64Match) return { imageUrl: b64Match[1] };
-      // 可能直接是 URL
-      const urlMatch = content.match(/(https?:\/\/[^\s"']+\.(?:png|jpg|jpeg|webp|gif)[^\s"']*)/i);
-      if (urlMatch) return { imageUrl: urlMatch[1] };
-    }
+    const extractedImage = extractImageResponseValue(data);
+    if (extractedImage) return { imageUrl: extractedImage };
 
     // 标准格式: { data: [{ url }] }
     let taskId: string | undefined;
@@ -812,6 +866,8 @@ async function pollTaskStatus(
  * Used by merged generation (九宫格) and quad grid (四宫格) in director and sclass panels.
  */
 export async function submitGridImageRequest(params: {
+  projectId?: string;
+  imageType?: 'image' | 'character' | 'scene';
   model: string;
   prompt: string;
   apiKey: string;
@@ -824,6 +880,17 @@ export async function submitGridImageRequest(params: {
   /** 外部中止信号，用于停止生成时真正取消网络请求 */
   signal?: AbortSignal;
 }): Promise<{ imageUrl?: string; taskId?: string; pollUrl?: string }> {
+  if (isComfyUIImageBackend()) {
+    const result = await generateImageByComfyUI({
+      projectId: params.projectId,
+      prompt: params.prompt,
+      aspectRatio: params.aspectRatio as ImageGenerationParams['aspectRatio'],
+      resolution: params.resolution as ImageGenerationParams['resolution'],
+      referenceImages: params.referenceImages,
+      signal: params.signal,
+    }, params.imageType ?? 'image');
+    return { imageUrl: result.imageUrl, taskId: result.taskId };
+  }
   const { model, prompt, apiKey, baseUrl, aspectRatio, resolution, referenceImages, keyManager, signal } = params;
   const normalizedBase = baseUrl.replace(/\/+$/, '');
 

@@ -1,0 +1,41 @@
+{
+  "name": "MiniMax H3 多图参考生视频",
+  "version": "1.0.0",
+  "workflowFile": "minimax-h3-production-reference-t2v.json",
+  "bindings": {
+    "imageNodeId": "16",
+    "imageInputKey": "picture_1",
+    "imageInputType": "image",
+    "mainImageRequired": false,
+    "positivePromptNodeId": "16",
+    "positivePromptInputKey": "prompt_text",
+    "motionNodeId": "16",
+    "motionInputKey": "prompt_text",
+    "seedNodeId": "8",
+    "seedInputKey": "noise_seed",
+    "widthNodeId": "6",
+    "widthInputKey": "width",
+    "heightNodeId": "6",
+    "heightInputKey": "height",
+    "frameLengthNodeId": "6",
+    "frameLengthInputKey": "length"
+  },
+  "imageSlots": [
+    { "nodeId": "16", "inputKey": "picture_1", "role": "main", "required": false, "imageInputType": "image" },
+    { "nodeId": "16", "inputKey": "picture_2", "role": "character_reference", "required": false, "imageInputType": "image" },
+    { "nodeId": "16", "inputKey": "picture_3", "role": "character_reference", "required": false, "imageInputType": "image" },
+    { "nodeId": "16", "inputKey": "picture_4", "role": "character_reference", "required": false, "imageInputType": "image" },
+    { "nodeId": "16", "inputKey": "picture_5", "role": "scene", "required": false, "imageInputType": "image" },
+    { "nodeId": "16", "inputKey": "picture_6", "role": "location", "required": false, "imageInputType": "image" }
+  ],
+  "outputBindings": [
+    { "nodeId": "15", "role": "video_result", "kind": "video" }
+  ],
+  "notes": [
+    "最多 6 张图片参考：1 张主图、3 张角色参考、1 张场景参考、1 张位置参考。",
+    "参考图片通过 MiniMaxH3ReferenceToVideo 的 Qwen3-VL 参考编码进入每一步采样。",
+    "提示词中使用 Picture 1 至 Picture 6 指定对应图片；未使用的槽位会被省略。",
+    "使用官方剪枝配对权重：minimax_h3_ref2va_pruned_int8_convrot.safetensors 与 qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors。两者必须成对使用；不要把 pruned 主模型和 qwen3vl_32b_minimax_h3_int8_convrot 混配。H3 本地权重支持视频生成，不是独立的文生图 checkpoint。",
+    "提示词必须用 <Picture 1> 至 <Picture 6> 明确引用对应图片；不要只写 from the reference images。"
+  ]
+}

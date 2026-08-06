@@ -22,7 +22,8 @@ export type WorkerCommand =
   | ExecuteSceneCommand
   | RetrySceneCommand
   | CancelCommand
-  | UpdateConfigCommand;
+  | UpdateConfigCommand
+  | ComfyImageResultCommand;
 
 export interface PingCommand {
   type: 'PING';
@@ -94,6 +95,16 @@ export interface UpdateConfigCommand {
   payload: Partial<GenerationConfig>;
 }
 
+/** Main-thread response to a ComfyUI image request emitted by the worker. */
+export interface ComfyImageResultCommand {
+  type: 'COMFY_IMAGE_RESULT';
+  payload: {
+    requestId: string;
+    imageUrl?: string;
+    error?: string;
+  };
+}
+
 // ==================== Worker -> Main Thread Events ====================
 
 /**
@@ -110,7 +121,23 @@ export type WorkerEvent =
   | SceneFailedEvent
   | AllScenesCompletedEvent
   | WorkerErrorEvent
-  | WorkerReadyEvent;
+  | WorkerReadyEvent
+  | ComfyImageRequestEvent;
+
+/** Worker request for an image that must be executed on the main thread. */
+export interface ComfyImageRequestEvent {
+  type: 'COMFY_IMAGE_REQUEST';
+  payload: {
+    requestId: string;
+    projectId?: string;
+    type: 'image' | 'character' | 'scene';
+    prompt: string;
+    negativePrompt?: string;
+    aspectRatio?: string;
+    resolution?: string;
+    referenceImages?: string[];
+  };
+}
 
 export interface PongEvent {
   type: 'PONG';

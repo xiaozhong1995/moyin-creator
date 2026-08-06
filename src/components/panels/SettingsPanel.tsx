@@ -128,10 +128,12 @@ export function SettingsPanel() {
     storagePaths,
     cacheSettings,
     updateSettings,
+    imageGeneration,
     setResourceSharing,
     setStoragePaths,
     setCacheSettings,
     setUpdateSettings,
+    setImageGeneration,
   } = useAppSettingsStore();
   const { activeProjectId } = useProjectStore();
   const { assignProjectToUnscoped: assignCharactersToProject } = useCharacterLibraryStore();
@@ -1370,6 +1372,19 @@ export function SettingsPanel() {
               <div>
                 <h3 className="text-lg font-bold text-foreground flex items-center gap-2"><Folder className="h-5 w-5" />ComfyUI 工作流</h3>
                 <p className="text-sm text-muted-foreground mt-1">导入画布 JSON 后自动转换为 API Prompt JSON，转换后的工作流会立即出现在渲染中心。</p>
+              </div>
+              <div className="border border-border bg-card p-4 space-y-4">
+                <div>
+                  <h4 className="font-medium">图片生成后端</h4>
+                  <p className="mt-1 text-xs text-muted-foreground">默认使用原有云端模型 API；只有显式选择 ComfyUI 后，角色和场景图片才会进入 GPU 任务队列。</p>
+                </div>
+                <div className="grid gap-3 md:grid-cols-2">
+                  <label className="space-y-1 text-sm"><span>后端</span><select className="flex h-10 w-full rounded-md border border-input bg-accent/50 px-3" value={imageGeneration.backend} onChange={(event) => setImageGeneration({ backend: event.target.value as 'provider_api' | 'comfyui' })}><option value="provider_api">云端模型 API（默认）</option><option value="comfyui">ComfyUI / GPU 实例</option></select></label>
+                  <label className="space-y-1 text-sm"><span>文生图工作流</span><select className="flex h-10 w-full rounded-md border border-input bg-accent/50 px-3" value={imageGeneration.workflowId ?? ''} onChange={(event) => setImageGeneration({ workflowId: event.target.value || undefined })}><option value="">选择工作流</option>{workflowTemplates.filter((template) => template.id.startsWith('comfy-image-')).map((template) => <option key={template.id} value={template.id}>{template.name}</option>)}</select></label>
+                  <label className="space-y-1 text-sm"><span>参考图工作流</span><select className="flex h-10 w-full rounded-md border border-input bg-accent/50 px-3" value={imageGeneration.referenceWorkflowId ?? ''} onChange={(event) => setImageGeneration({ referenceWorkflowId: event.target.value || undefined })}><option value="">跟随文生图工作流</option>{workflowTemplates.filter((template) => template.id.startsWith('comfy-image-')).map((template) => <option key={template.id} value={template.id}>{template.name}</option>)}</select></label>
+                  <label className="space-y-1 text-sm"><span>手动 ComfyUI 地址（可选）</span><Input value={imageGeneration.manualInstanceUrl ?? ''} onChange={(event) => setImageGeneration({ manualInstanceUrl: event.target.value })} placeholder="http://127.0.0.1:8188" /></label>
+                </div>
+                <div className="flex flex-wrap items-center gap-4 text-sm"><label className="flex items-center gap-2"><Switch checked={imageGeneration.useWorkstationPool} onCheckedChange={(checked) => setImageGeneration({ useWorkstationPool: checked })} />使用 GPU 实例池</label><label className="flex items-center gap-2"><Switch checked={imageGeneration.autoBoot} onCheckedChange={(checked) => setImageGeneration({ autoBoot: checked })} />自动启动已有实例（默认关闭）</label></div>
               </div>
               <div className="border border-border bg-card p-4 space-y-3">
                 <Label htmlFor="workflow-name">工作流名称（可选）</Label>

@@ -35,6 +35,7 @@ import type {
 import { isActiveStatus } from '@/lib/render/types';
 import { useRenderJobStore } from '@/stores/render-job-store';
 import type { DataStorySpec } from '@/lib/data-story';
+import type { DirectorReferenceMedia } from '@/lib/render/director-render-input';
 
 // ==================== Types ====================
 
@@ -171,6 +172,8 @@ export interface SplitScene {
   videoProgress: number; // 0-100
   videoUrl: string | null;
   videoError: string | null;
+  /** Extra user-selected H3 reference pictures, videos, or audio. */
+  referenceMedia?: DirectorReferenceMedia[];
   // 濯掍綋搴撳紩鐢紙鐢ㄤ簬鎷栨嫿鍒版椂闂寸嚎锛?
   videoMediaId: string | null;
   /** Optional local data-story layer used when the shot is a data narrative. */

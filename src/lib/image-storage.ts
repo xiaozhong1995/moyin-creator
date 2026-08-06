@@ -19,7 +19,7 @@ declare global {
   }
 }
 
-export type ImageCategory = 'characters' | 'scenes' | 'shots' | 'wardrobe' | 'videos' | 'styles' | 'props';
+export type ImageCategory = 'characters' | 'scenes' | 'shots' | 'wardrobe' | 'videos' | 'audio' | 'styles' | 'props';
 
 /**
  * Check if running in Electron environment
@@ -206,4 +206,14 @@ export async function saveVideoToLocal(
     console.error('Error saving video:', error);
     return url;
   }
+}
+
+/** Persist arbitrary reference media so ComfyUI can upload it from a local path. */
+export async function saveMediaToLocal(
+  dataUrl: string,
+  kind: 'picture' | 'video' | 'audio',
+  filename: string,
+): Promise<string> {
+  const category: ImageCategory = kind === 'picture' ? 'shots' : kind === 'video' ? 'videos' : 'audio';
+  return saveImageToLocal(dataUrl, category, filename);
 }

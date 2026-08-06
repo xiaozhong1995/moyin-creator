@@ -9,6 +9,7 @@
 import type { Shot } from "@/types/script";
 import { retryOperation } from "@/lib/utils/retry";
 import { delay, RATE_LIMITS } from "@/lib/utils/rate-limiter";
+import { generateImageByComfyUI, isComfyUIImageBackend } from '@/lib/ai/image-generator';
 
 const buildEndpoint = (baseUrl: string, path: string) => {
   const normalized = baseUrl.replace(/\/+$/, '');
@@ -16,6 +17,7 @@ const buildEndpoint = (baseUrl: string, path: string) => {
 };
 
 export interface ShotGenerationConfig {
+  projectId?: string;
   apiKey: string;
   provider?: string;
   baseUrl: string;
@@ -137,6 +139,22 @@ export async function generateShotImage(
   onProgress?: (progress: number) => void
 ): Promise<string> {
   const { apiKey, baseUrl, model, aspectRatio = '16:9', styleTokens = [], referenceImages = [] } = config;
+
+  if (isComfyUIImageBackend()) {
+    let prompt = shot.imagePrompt || shot.visualPrompt || shot.actionSummary;
+    if (styleTokens.length > 0) prompt = `${styleTokens.join(', ')}, ${prompt}`;
+    prompt = `cinematic, highly detailed, 8k resolution, professional lighting, ${prompt}`;
+    onProgress?.(10);
+    const result = await generateImageByComfyUI({
+      projectId: config.projectId,
+      prompt,
+      aspectRatio,
+      resolution: config.imageResolution || '2K',
+      referenceImages: referenceImages.length > 0 ? referenceImages : undefined,
+    }, 'image');
+    onProgress?.(100);
+    return result.imageUrl;
+  }
 
   if (!apiKey) {
     throw new Error('API Key is required');

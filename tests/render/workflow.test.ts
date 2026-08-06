@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildComfyWorkflow, preflightWorkflow } from '../../src/lib/render/comfy-workflow-builder.ts';
+import { buildComfyWorkflow, normalizeComfyWorkflowCompatibility, preflightWorkflow } from '../../src/lib/render/comfy-workflow-builder.ts';
 import { validateWorkflowTemplate } from '../../src/lib/render/workflow-template.ts';
 import type { WorkflowTemplate } from '../../src/lib/render/workflow-template.ts';
 
@@ -53,6 +53,47 @@ test('injects all bound input roles without mutating the template', () => {
   assert.equal(source.workflowJson['1'].inputs.image, 'old-main');
 });
 
+test('injects a variable H3 media manifest without requiring six pictures', () => {
+  const source = template();
+  source.workflowJson['12'] = { class_type: 'MiniMaxH3MediaLoader', inputs: { media_state: '[]' } };
+  source.binding.mediaLoader = { nodeId: '12', inputKey: 'media_state', mediaType: 'manifest' };
+  source.capabilities.referenceMedia = true;
+  const result = buildComfyWorkflow(source, {
+    referenceMedia: [
+      { kind: 'picture', uri: 'one.png', name: 'one.png' },
+      { kind: 'video', uri: 'clip.mp4', name: 'clip.mp4', hasAudio: true, audioMode: 'paired' },
+      { kind: 'audio', uri: 'voice.wav', name: 'voice.wav' },
+    ],
+    referenceMediaFiles: ['remote-one.png', 'remote-clip.mp4', 'remote-voice.wav'],
+  });
+  assert.equal(result.report.errors.length, 0);
+  assert.deepEqual(JSON.parse((result.workflowJson['12'] as { inputs: { media_state: string } }).inputs.media_state), [
+    { kind: 'picture', file: 'remote-one.png [input]', name: 'one.png', duration: null, has_audio: false, audio_mode: 'off', enabled: true },
+    { kind: 'video', file: 'remote-clip.mp4 [input]', name: 'clip.mp4', duration: null, has_audio: true, audio_mode: 'paired', enabled: true },
+    { kind: 'audio', file: 'remote-voice.wav [input]', name: 'voice.wav', duration: null, has_audio: false, audio_mode: 'off', enabled: true },
+  ]);
+});
+
+test('inserts LoadImage for direct image sockets and injects generic video parameters', () => {
+  const source = template();
+  source.binding = {
+    mainImage: { nodeId: '1', inputKey: 'image', valueType: 'image', required: false },
+    width: { nodeId: '8', inputKey: 'value' },
+    height: { nodeId: '8', inputKey: 'height' },
+    frameLength: { nodeId: '8', inputKey: 'length' },
+  };
+  source.workflowJson['8'] = { inputs: { value: 1, height: 1, length: 1 } };
+  const result = buildComfyWorkflow(source, {
+    mainImageFilename: 'main.png', width: 960, height: 544, frameLength: 121,
+  });
+  const loadNode = Object.values(result.workflowJson).find((node) => (node as { class_type?: string }).class_type === 'LoadImage') as { inputs: { image: string } } | undefined;
+  assert.equal(loadNode?.inputs.image, 'main.png');
+  assert.deepEqual(result.workflowJson['1'].inputs.image, [Object.keys(result.workflowJson).find((id) => result.workflowJson[id] === loadNode), 0]);
+  assert.equal(result.workflowJson['8'].inputs.value, 960);
+  assert.equal(result.workflowJson['8'].inputs.height, 544);
+  assert.equal(result.workflowJson['8'].inputs.length, 121);
+});
+
 test('falls back to the legacy motion prompt binding', () => {
   const source = template();
   delete source.binding.positivePrompt;
@@ -60,11 +101,63 @@ test('falls back to the legacy motion prompt binding', () => {
   assert.equal(result.workflowJson['7'].inputs.text, 'legacy prompt');
 });
 
-test('preflight rejects an unsupported actual input and missing required frame', () => {
+test('replaces the unavailable Comfyroll float-to-integer node for XGPU LTX images', () => {
+  const workflow = {
+    '17': { class_type: 'CR Float To Integer', inputs: { _float: ['132', 0] } },
+    '132': { class_type: 'PrimitiveFloat', inputs: { value: 24 } },
+  };
+  const normalized = normalizeComfyWorkflowCompatibility(workflow);
+  assert.deepEqual(normalized['17'], { class_type: 'LTXFloatToInt', inputs: { a: ['132', 0] } });
+  assert.deepEqual(workflow['132'], { class_type: 'PrimitiveFloat', inputs: { value: 24 } });
+});
+
+test('namespaces LTX dynamic guide inputs for current ComfyUI API', () => {
+  const workflow = {
+    '146': {
+      class_type: 'LTXVAddGuideMulti',
+      inputs: {
+        image_1: ['102', 0],
+        image_2: ['103', 0],
+        frame_idx_1: 0,
+        strength_1: 1,
+        frame_idx_2: 120,
+        strength_2: 1,
+        num_guides: 2,
+      },
+    },
+  };
+
+  const normalized = normalizeComfyWorkflowCompatibility(workflow);
+  const inputs = normalized['146'].inputs;
+  assert.equal(inputs.num_guides, '2');
+  assert.deepEqual(inputs['num_guides.image_1'], ['102', 0]);
+  assert.deepEqual(inputs['num_guides.image_2'], ['103', 0]);
+  assert.equal(inputs['num_guides.frame_idx_1'], 0);
+  assert.equal(inputs['num_guides.strength_2'], 1);
+  assert.equal(inputs.image_1, undefined);
+  assert.equal(inputs.frame_idx_1, undefined);
+});
+
+test('preflight ignores unsupported extra inputs and still rejects missing required frame', () => {
   const source = template();
   source.capabilities.sceneReference = false;
-  assert.equal(preflightWorkflow(source, { mainImageFilename: 'main.png', sceneReferenceFilenames: ['scene.png'] }).ok, false);
+  assert.equal(preflightWorkflow(source, { mainImageFilename: 'main.png', sceneReferenceFilenames: ['scene.png'] }).ok, true);
   assert.equal(preflightWorkflow(source, { mainImageFilename: 'main.png', requiredImageRoles: ['startFrame'] }).ok, false);
+});
+
+test('updates LTX temporal guide positions to the requested video boundary', () => {
+  const source = template();
+  source.workflowJson['12'] = {
+    class_type: 'LTXVAddGuideMulti',
+    inputs: { frame_idx_1: 0, strength_1: 1, frame_idx_2: 120, strength_2: 0.8 },
+  };
+  source.binding.temporalGuides = [{ nodeId: '12', startFrameInputKey: 'frame_idx_1', endFrameInputKey: 'frame_idx_2' }];
+  const fiveSeconds = buildComfyWorkflow(source, { durationSeconds: 5 });
+  assert.equal((fiveSeconds.workflowJson['12'] as { inputs: Record<string, unknown> }).inputs.frame_idx_1, 0);
+  assert.equal((fiveSeconds.workflowJson['12'] as { inputs: Record<string, unknown> }).inputs.frame_idx_2, 120);
+  assert.equal((fiveSeconds.workflowJson['12'] as { inputs: Record<string, unknown> }).inputs.strength_2, 0.8);
+  const eightSeconds = buildComfyWorkflow(source, { durationSeconds: 8 });
+  assert.equal((eightSeconds.workflowJson['12'] as { inputs: Record<string, unknown> }).inputs.frame_idx_2, 192);
 });
 
 test('validates declared output contract', () => {

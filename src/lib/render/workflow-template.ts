@@ -17,6 +17,15 @@ export interface NodeBinding {
   role?: string;
   required?: boolean;
   fallbackRole?: string;
+  /** For direct IMAGE inputs, the builder inserts a LoadImage node. */
+  valueType?: 'filename' | 'image';
+}
+
+export type WorkflowMediaKind = 'picture' | 'video' | 'audio';
+
+export interface WorkflowMediaLoaderBinding extends NodeBinding {
+  /** Input accepts the MiniMax H3 loader's JSON media manifest. */
+  mediaType: 'manifest';
 }
 
 export interface WorkflowOutputBinding {
@@ -25,8 +34,16 @@ export interface WorkflowOutputBinding {
   kind: 'video' | 'image' | 'audio' | 'custom';
 }
 
+export interface TemporalGuideBinding {
+  nodeId: string;
+  startFrameInputKey?: string;
+  endFrameInputKey?: string;
+}
+
 export interface WorkflowCapabilities {
   mainImage: boolean;
+  /** Whether a main image must be supplied when this workflow is submitted. */
+  mainImageRequired?: boolean;
   startFrame: boolean;
   endFrame: boolean;
   characterReference: boolean;
@@ -38,21 +55,31 @@ export interface WorkflowCapabilities {
   negativePrompt?: boolean;
   duration: boolean;
   subtitle: boolean;
+  referenceMedia?: boolean;
 }
 
 export interface WorkflowBinding {
   mainImage?: NodeBinding;
   startFrame?: NodeBinding;
   endFrame?: NodeBinding;
+  temporalGuides?: TemporalGuideBinding[];
   characterReferences?: NodeBinding[];
   sceneReferences?: NodeBinding[];
   locationReferences?: NodeBinding[];
   seed?: NodeBinding;
+  seedBindings?: NodeBinding[];
+  imageBypass?: NodeBinding;
+  imageBypassBindings?: NodeBinding[];
   motionPrompt?: NodeBinding;
   positivePrompt?: NodeBinding;
   negativePrompt?: NodeBinding;
   duration?: NodeBinding;
+  width?: NodeBinding;
+  height?: NodeBinding;
+  frameLength?: NodeBinding;
+  frameRate?: NodeBinding;
   subtitle?: NodeBinding;
+  mediaLoader?: WorkflowMediaLoaderBinding;
   outputs?: WorkflowOutputBinding[];
 }
 
@@ -210,12 +237,32 @@ export function validateWorkflowTemplate(template: WorkflowTemplate): WorkflowVa
   validateBinding(nodes, template.binding.mainImage, 'mainImage', template.capabilities.mainImage, errors);
   validateBinding(nodes, template.binding.startFrame, 'startFrame', false, errors);
   validateBinding(nodes, template.binding.endFrame, 'endFrame', false, errors);
+  for (const guide of template.binding.temporalGuides ?? []) {
+    if (!nodeExists(nodes, guide.nodeId)) {
+      errors.push({ field: 'temporalGuide', nodeId: guide.nodeId, message: `Node "${guide.nodeId}" does not exist in workflow` });
+      continue;
+    }
+    if (guide.startFrameInputKey && !inputKeyExists(nodes, guide.nodeId, guide.startFrameInputKey)) {
+      errors.push({ field: 'temporalGuide.startFrame', nodeId: guide.nodeId, inputKey: guide.startFrameInputKey, message: `Input "${guide.startFrameInputKey}" not found on node "${guide.nodeId}"` });
+    }
+    if (guide.endFrameInputKey && !inputKeyExists(nodes, guide.nodeId, guide.endFrameInputKey)) {
+      errors.push({ field: 'temporalGuide.endFrame', nodeId: guide.nodeId, inputKey: guide.endFrameInputKey, message: `Input "${guide.endFrameInputKey}" not found on node "${guide.nodeId}"` });
+    }
+  }
   validateBinding(nodes, template.binding.seed, 'seed', false, errors);
+  for (const seed of template.binding.seedBindings ?? []) validateBinding(nodes, seed, `seed[${seed.nodeId}]`, false, errors);
+  validateBinding(nodes, template.binding.imageBypass, 'imageBypass', false, errors);
+  for (const bypass of template.binding.imageBypassBindings ?? []) validateBinding(nodes, bypass, `imageBypass[${bypass.nodeId}]`, false, errors);
   validateBinding(nodes, template.binding.motionPrompt, 'motionPrompt', false, errors);
   validateBinding(nodes, template.binding.positivePrompt, 'positivePrompt', false, errors);
   validateBinding(nodes, template.binding.negativePrompt, 'negativePrompt', false, errors);
   validateBinding(nodes, template.binding.duration, 'duration', false, errors);
+  validateBinding(nodes, template.binding.width, 'width', false, errors);
+  validateBinding(nodes, template.binding.height, 'height', false, errors);
+  validateBinding(nodes, template.binding.frameLength, 'frameLength', false, errors);
+  validateBinding(nodes, template.binding.frameRate, 'frameRate', false, errors);
   validateBinding(nodes, template.binding.subtitle, 'subtitle', false, errors);
+  validateBinding(nodes, template.binding.mediaLoader, 'mediaLoader', false, errors);
 
   for (const ref of template.binding.characterReferences ?? []) {
     validateBinding(nodes, ref, `characterReference[${ref.nodeId}]`, false, errors);
@@ -246,12 +293,21 @@ export function validateWorkflowTemplate(template: WorkflowTemplate): WorkflowVa
     if (output.kind === 'audio' && output.role !== 'audio_track') {
       errors.push({ field: `output[${output.role}]`, nodeId: output.nodeId, message: 'Audio output must use role "audio_track"' });
     }
+    if (output.kind === 'image' && output.role !== 'image_result') {
+      errors.push({ field: `output[${output.role}]`, nodeId: output.nodeId, message: 'Image output must use role "image_result"' });
+    }
+    if (output.role === 'image_result' && output.kind !== 'image') {
+      errors.push({ field: `output[${output.role}]`, nodeId: output.nodeId, message: 'image_result must declare kind "image"' });
+    }
     if (output.role === 'video_result' && output.kind !== 'video') {
       errors.push({ field: `output[${output.role}]`, nodeId: output.nodeId, message: 'video_result must declare kind "video"' });
     }
   }
   if (outputs.some((output) => output.kind === 'video' || output.role === 'video_result') && outputs.filter((output) => output.role === 'video_result').length !== 1) {
     errors.push({ field: 'outputs', message: 'A video workflow must declare exactly one video_result output' });
+  }
+  if (outputs.some((output) => output.kind === 'image' || output.role === 'image_result') && outputs.filter((output) => output.role === 'image_result').length !== 1) {
+    errors.push({ field: 'outputs', message: 'An image workflow must declare exactly one image_result output' });
   }
 
   return { valid: errors.length === 0, errors, warnings };
@@ -280,12 +336,23 @@ interface AniflowBindingJson {
   bindings?: {
     imageNodeId?: string;
     imageInputKey?: string;
+    imageInputType?: 'filename' | 'image';
+    mainImageRequired?: boolean;
     startFrameNodeId?: string;
     startFrameInputKey?: string;
+    startFrameInputType?: 'filename' | 'image';
     endFrameNodeId?: string;
     endFrameInputKey?: string;
+    endFrameInputType?: 'filename' | 'image';
+    temporalGuideNodeId?: string;
+    temporalGuideStartFrameInputKey?: string;
+    temporalGuideEndFrameInputKey?: string;
     seedNodeId?: string;
     seedInputKey?: string;
+    seedBindings?: Array<{ nodeId: string; inputKey: string }>;
+    imageBypassNodeId?: string;
+    imageBypassInputKey?: string;
+    imageBypassBindings?: Array<{ nodeId: string; inputKey: string }>;
     motionNodeId?: string;
     motionInputKey?: string;
     positivePromptNodeId?: string;
@@ -294,15 +361,26 @@ interface AniflowBindingJson {
     negativePromptInputKey?: string;
     durationNodeId?: string;
     durationInputKey?: string;
+    widthNodeId?: string;
+    widthInputKey?: string;
+    heightNodeId?: string;
+    heightInputKey?: string;
+    frameLengthNodeId?: string;
+    frameLengthInputKey?: string;
+    frameRateNodeId?: string;
+    frameRateInputKey?: string;
     subtitleNodeId?: string;
     subtitleInputKey?: string;
     referenceImageBindingsJson?: string;
+    mediaLoaderNodeId?: string;
+    mediaLoaderInputKey?: string;
   };
   imageSlots?: Array<{
     nodeId: string;
     inputKey: string;
     role: string;
     required?: boolean;
+    imageInputType?: 'filename' | 'image';
   }>;
   outputBindings?: Array<{
     nodeId: string;
@@ -319,17 +397,27 @@ export function parseAniflowBindingJson(raw: AniflowBindingJson): WorkflowBindin
   const binding: WorkflowBinding = {};
 
   if (b.imageNodeId && b.imageInputKey) {
-    binding.mainImage = { nodeId: b.imageNodeId, inputKey: b.imageInputKey, required: true };
+    binding.mainImage = { nodeId: b.imageNodeId, inputKey: b.imageInputKey, required: b.mainImageRequired !== false, valueType: b.imageInputType };
   }
   if (b.startFrameNodeId && b.startFrameInputKey) {
-    binding.startFrame = { nodeId: b.startFrameNodeId, inputKey: b.startFrameInputKey };
+    binding.startFrame = { nodeId: b.startFrameNodeId, inputKey: b.startFrameInputKey, valueType: b.startFrameInputType };
   }
   if (b.endFrameNodeId && b.endFrameInputKey) {
-    binding.endFrame = { nodeId: b.endFrameNodeId, inputKey: b.endFrameInputKey };
+    binding.endFrame = { nodeId: b.endFrameNodeId, inputKey: b.endFrameInputKey, valueType: b.endFrameInputType };
+  }
+  if (b.temporalGuideNodeId && (b.temporalGuideStartFrameInputKey || b.temporalGuideEndFrameInputKey)) {
+    binding.temporalGuides = [{
+      nodeId: b.temporalGuideNodeId,
+      startFrameInputKey: b.temporalGuideStartFrameInputKey,
+      endFrameInputKey: b.temporalGuideEndFrameInputKey,
+    }];
   }
   if (b.seedNodeId && b.seedInputKey) {
     binding.seed = { nodeId: b.seedNodeId, inputKey: b.seedInputKey };
   }
+  if (b.seedBindings?.length) binding.seedBindings = b.seedBindings.map((seed) => ({ nodeId: seed.nodeId, inputKey: seed.inputKey }));
+  if (b.imageBypassNodeId && b.imageBypassInputKey) binding.imageBypass = { nodeId: b.imageBypassNodeId, inputKey: b.imageBypassInputKey };
+  if (b.imageBypassBindings?.length) binding.imageBypassBindings = b.imageBypassBindings.map((item) => ({ nodeId: item.nodeId, inputKey: item.inputKey }));
   if (b.motionNodeId && b.motionInputKey) {
     binding.motionPrompt = { nodeId: b.motionNodeId, inputKey: b.motionInputKey };
   }
@@ -342,8 +430,15 @@ export function parseAniflowBindingJson(raw: AniflowBindingJson): WorkflowBindin
   if (b.durationNodeId && b.durationInputKey) {
     binding.duration = { nodeId: b.durationNodeId, inputKey: b.durationInputKey };
   }
+  if (b.widthNodeId && b.widthInputKey) binding.width = { nodeId: b.widthNodeId, inputKey: b.widthInputKey };
+  if (b.heightNodeId && b.heightInputKey) binding.height = { nodeId: b.heightNodeId, inputKey: b.heightInputKey };
+  if (b.frameLengthNodeId && b.frameLengthInputKey) binding.frameLength = { nodeId: b.frameLengthNodeId, inputKey: b.frameLengthInputKey };
+  if (b.frameRateNodeId && b.frameRateInputKey) binding.frameRate = { nodeId: b.frameRateNodeId, inputKey: b.frameRateInputKey };
   if (b.subtitleNodeId && b.subtitleInputKey) {
     binding.subtitle = { nodeId: b.subtitleNodeId, inputKey: b.subtitleInputKey };
+  }
+  if (b.mediaLoaderNodeId && b.mediaLoaderInputKey) {
+    binding.mediaLoader = { nodeId: b.mediaLoaderNodeId, inputKey: b.mediaLoaderInputKey, mediaType: 'manifest' };
   }
 
   // Parse referenceImageBindingsJson
@@ -378,12 +473,13 @@ export function parseAniflowBindingJson(raw: AniflowBindingJson): WorkflowBindin
     const scenes: NodeBinding[] = binding.sceneReferences ?? [];
     const locations: NodeBinding[] = binding.locationReferences ?? [];
     for (const slot of raw.imageSlots) {
-      if (slot.role === 'character_reference' && !characters.some(c => c.nodeId === slot.nodeId)) {
-        characters.push({ nodeId: slot.nodeId, inputKey: slot.inputKey, role: slot.role, required: slot.required });
-      } else if (slot.role === 'scene' && !scenes.some(s => s.nodeId === slot.nodeId)) {
-        scenes.push({ nodeId: slot.nodeId, inputKey: slot.inputKey, role: slot.role });
-      } else if (slot.role === 'location' && !locations.some(l => l.nodeId === slot.nodeId)) {
-        locations.push({ nodeId: slot.nodeId, inputKey: slot.inputKey, role: slot.role });
+      const binding = { nodeId: slot.nodeId, inputKey: slot.inputKey, role: slot.role, required: slot.required, valueType: slot.imageInputType };
+      if (slot.role === 'character_reference' && !characters.some(c => c.nodeId === slot.nodeId && c.inputKey === slot.inputKey)) {
+        characters.push(binding);
+      } else if (slot.role === 'scene' && !scenes.some(s => s.nodeId === slot.nodeId && s.inputKey === slot.inputKey)) {
+        scenes.push(binding);
+      } else if (slot.role === 'location' && !locations.some(l => l.nodeId === slot.nodeId && l.inputKey === slot.inputKey)) {
+        locations.push(binding);
       }
     }
     if (characters.length) binding.characterReferences = characters;
@@ -417,6 +513,7 @@ export function capabilitiesFromBinding(
   const supportsAny = (nodes: NodeBinding[] | undefined): boolean => (nodes ?? []).some(supports);
   return {
     mainImage: supports(binding.mainImage),
+    mainImageRequired: supports(binding.mainImage) && binding.mainImage?.required !== false,
     startFrame: supports(binding.startFrame),
     endFrame: supports(binding.endFrame),
     characterReference: supportsAny(binding.characterReferences),
@@ -428,5 +525,6 @@ export function capabilitiesFromBinding(
     negativePrompt: supports(binding.negativePrompt),
     duration: supports(binding.duration),
     subtitle: supports(binding.subtitle),
+    referenceMedia: supports(binding.mediaLoader),
   };
 }

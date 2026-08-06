@@ -22,6 +22,8 @@ import { cn } from "@/lib/utils";
 import { useMemo, useCallback, useEffect, useRef } from "react";
 import { getWorkerBridge } from "@/lib/ai/worker-bridge";
 import { useAPIConfigStore } from "@/stores/api-config-store";
+import { useAppSettingsStore } from "@/stores/app-settings-store";
+import { useProjectStore } from "@/stores/project-store";
 
 export function GenerationProgress() {
   // Get current project data
@@ -46,6 +48,8 @@ export function GenerationProgress() {
 
   // Get API keys from config store
   const apiKeys = useAPIConfigStore((state) => state.apiKeys);
+  const imageBackend = useAppSettingsStore((state) => state.imageGeneration.backend);
+  const activeProjectId = useProjectStore((state) => state.activeProjectId);
 
   // Calculate overall progress
   const overallProgress = useMemo(() => {
@@ -145,6 +149,8 @@ export function GenerationProgress() {
       const execConfig = {
         ...config,
         apiKeys: apiKeysCopy,
+        imageBackend,
+        projectId: activeProjectId || undefined,
         imageOnly: isImageMode,  // Flag to only generate images
       };
       
@@ -164,7 +170,7 @@ export function GenerationProgress() {
     } catch (error) {
       console.error('[GenerationProgress] Failed to start generation:', error);
     }
-  }, [screenplay, config, apiKeys, isImageMode, onSceneProgressUpdate, onSceneImageCompleted, onSceneCompleted, onSceneFailed, onAllImagesCompleted, onAllCompleted]);
+  }, [screenplay, config, apiKeys, imageBackend, activeProjectId, isImageMode, onSceneProgressUpdate, onSceneImageCompleted, onSceneCompleted, onSceneFailed, onAllImagesCompleted, onAllCompleted]);
 
   // Track if we've already started generation for this screenplay
   const hasStartedRef = useRef<string | null>(null);

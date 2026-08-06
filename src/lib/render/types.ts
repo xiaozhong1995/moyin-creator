@@ -115,7 +115,7 @@ export interface LegacySourceRef {
 // Generation Job
 // ─────────────────────────────────────────────
 
-export type RenderBackend = 'provider_api' | 'comfyui' | 'local_canvas';
+export type RenderBackend = 'provider_api' | 'comfyui' | 'comfyui_image' | 'local_canvas';
 
 export type GenerationJobStatus =
   | 'queued'

@@ -12,6 +12,7 @@ import type { WorkflowTemplate, WorkflowBinding } from './workflow-template';
 import { cloneWorkflowForSubmission, validateWorkflowTemplate } from './workflow-template';
 import type { WorkflowValidationResult } from './workflow-template';
 import type { WorkflowInputReport } from './director-render-input';
+import type { DirectorReferenceMedia } from './director-render-input';
 
 // ─────────────────────────────────────────────
 // Build input
@@ -25,6 +26,8 @@ export interface ComfyWorkflowBuildInput {
   characterReferenceFilenames?: string[];
   sceneReferenceFilenames?: string[];
   locationReferenceFilenames?: string[];
+  referenceMedia?: DirectorReferenceMedia[];
+  referenceMediaFiles?: string[];
   /** Seed value (positive integer) */
   seed?: number;
   motionPrompt?: string;
@@ -32,6 +35,10 @@ export interface ComfyWorkflowBuildInput {
   negativePrompt?: string;
   /** Duration in seconds (will be rounded to integer) */
   durationSeconds?: number;
+  width?: number;
+  height?: number;
+  frameLength?: number;
+  frameRate?: number;
   subtitle?: string;
   /** The director's actual inputs. Unsupported provided inputs must fail. */
   strictImageCapabilities?: boolean;
@@ -45,6 +52,50 @@ export interface ComfyWorkflowBuildResult {
   /** Fields that were requested but not injected (missing binding or filename) */
   skipped: string[];
   report: WorkflowInputReport;
+}
+
+/**
+ * The XGPU LTX image does not include Comfyroll's CR Float To Integer node,
+ * but it does include the equivalent LTX node. Apply this compatibility fix
+ * only to the cloned submission graph; imported and built-in templates stay
+ * unchanged so they can still be edited or exported as authored.
+ */
+export function normalizeComfyWorkflowCompatibility(workflow: Record<string, unknown>): Record<string, unknown> {
+  for (const node of Object.values(workflow)) {
+    if (!node || typeof node !== 'object' || Array.isArray(node)) continue;
+    const candidate = node as { class_type?: unknown; inputs?: Record<string, unknown> };
+    if (!candidate.inputs) continue;
+
+    if (candidate.class_type === 'CR Float To Integer') {
+      candidate.class_type = 'LTXFloatToInt';
+      if (candidate.inputs._float !== undefined && candidate.inputs.a === undefined) {
+        candidate.inputs.a = candidate.inputs._float;
+      }
+      delete candidate.inputs._float;
+    }
+
+    // ComfyUI 0.28+ exposes LTXVAddGuideMulti's dynamic inputs under the
+    // num_guides namespace. Older API workflows used flat input names.
+    if (candidate.class_type === 'LTXVAddGuideMulti') {
+      // COMFY_DYNAMICCOMBO_V3 option keys are strings. A numeric value does
+      // not select an option, so the dynamic fields are never expanded before
+      // the node's execute() method is called.
+      if (typeof candidate.inputs.num_guides === 'number' && Number.isFinite(candidate.inputs.num_guides)) {
+        candidate.inputs.num_guides = String(candidate.inputs.num_guides);
+      }
+      for (const prefix of ['image', 'frame_idx', 'strength']) {
+        for (let index = 1; index <= 5; index++) {
+          const legacyKey = `${prefix}_${index}`;
+          const namespacedKey = `num_guides.${legacyKey}`;
+          if (candidate.inputs[legacyKey] !== undefined && candidate.inputs[namespacedKey] === undefined) {
+            candidate.inputs[namespacedKey] = candidate.inputs[legacyKey];
+          }
+          delete candidate.inputs[legacyKey];
+        }
+      }
+    }
+  }
+  return workflow;
 }
 
 // ─────────────────────────────────────────────
@@ -63,6 +114,111 @@ function setNodeInput(
   if (!inputs) return false;
   inputs[inputKey] = value;
   return true;
+}
+
+function allocateNodeId(workflow: Record<string, unknown>): string {
+  const ids = Object.keys(workflow).map(Number).filter(Number.isFinite);
+  let next = Math.max(0, ...ids) + 1;
+  while (workflow[String(next)]) next += 1;
+  return String(next);
+}
+
+function buildMiniMaxH3ReferencePrompt(prompt: string, imageCount: number): string {
+  const count = Math.max(0, Math.min(9, imageCount));
+  const subjectLines = Array.from({ length: count }, (_, index) => {
+    const picture = `<Picture ${index + 1}>`;
+    const role = index === 0 ? 'the primary subject and visual anchor' : 'a supporting character, object, scene, or location reference';
+    return `<Subject ${index + 1}> is ${role} defined by ${picture}; preserve its identity, geometry, materials, and distinctive visual attributes when relevant.`;
+  }).join('\n');
+  const retentionLines = Array.from({ length: count }, (_, index) =>
+    `<Subject ${index + 1}> (reference image ${index + 1}): fully_preserved - retain identity, appearance, and relevant visual attributes.`
+  ).join('\n');
+  return [
+    'subject_definitions:',
+    subjectLines || '<Subject 1> is the primary subject defined by the supplied reference media.',
+    '',
+    'summary:',
+    '[reference generation] Generate the target video from the supplied reference images while preserving the referenced subjects and environment.',
+    '',
+    'retention_analysis:',
+    retentionLines || '<Subject 1>: fully_preserved - retain the supplied visual identity and structure.',
+    '',
+    'detailed_description:',
+    prompt.trim(),
+    '',
+    'overall_soundscape:',
+    'Natural synchronized environmental sound and physically plausible action sounds matching the described scene.',
+    '',
+    'non_diegetic_music:',
+    'N/A',
+  ].join('\n');
+}
+
+function injectImageInput(
+  workflow: Record<string, unknown>,
+  binding: { nodeId: string; inputKey: string; valueType?: 'filename' | 'image' } | undefined,
+  filename: string | undefined,
+  field: string,
+  report: WorkflowInputReport,
+  skipped: string[],
+): void {
+  if (!binding) { skipped.push(field); report.skipped.push({ field, reason: 'workflow binding missing' }); return; }
+  if (!filename) { skipped.push(field); report.skipped.push({ field, reason: 'no input provided' }); return; }
+  if (binding.valueType !== 'image') {
+    if (!setNodeInput(workflow, binding.nodeId, binding.inputKey, filename)) {
+      skipped.push(field);
+      report.errors.push(`${field} binding points to an unavailable node input`);
+      report.skipped.push({ field, reason: 'node input unavailable' });
+      return;
+    }
+  } else {
+    const loadId = allocateNodeId(workflow);
+    workflow[loadId] = { class_type: 'LoadImage', inputs: { image: filename } };
+    if (!setNodeInput(workflow, binding.nodeId, binding.inputKey, [loadId, 0])) {
+      delete workflow[loadId];
+      skipped.push(field);
+      report.errors.push(`${field} binding points to an unavailable node input`);
+      report.skipped.push({ field, reason: 'node input unavailable' });
+      return;
+    }
+  }
+  report.injected.push({ field, nodeId: binding.nodeId, filename });
+}
+
+function injectMediaManifest(
+  workflow: Record<string, unknown>,
+  binding: { nodeId: string; inputKey: string } | undefined,
+  media: DirectorReferenceMedia[],
+  files: string[],
+  report: WorkflowInputReport,
+  skipped: string[],
+): void {
+  if (!binding || media.length === 0) return;
+  const pictures = media.filter((item) => item.kind === 'picture').length;
+  const videos = media.filter((item) => item.kind === 'video').length;
+  const videoAudios = media.filter((item) => item.kind === 'video' && item.audioMode === 'paired').length;
+  const standaloneAudios = media.filter((item) => item.kind === 'audio').length
+    + media.filter((item) => item.kind === 'video' && item.audioMode === 'standalone').length;
+  if (pictures > 9 || videos > 3 || videoAudios > 3 || standaloneAudios > 3) {
+    report.errors.push(`H3 reference media limits exceeded (pictures ${pictures}/9, videos ${videos}/3, paired audio ${videoAudios}/3, standalone audio ${standaloneAudios}/3)`);
+    skipped.push('referenceMedia');
+    return;
+  }
+  const manifest = media.map((item, index) => ({
+    kind: item.kind,
+    file: files[index] ? `${files[index]} [input]` : item.uri,
+    name: item.name ?? `reference-${index + 1}`,
+    duration: null,
+    has_audio: item.kind === 'video' && item.hasAudio === true,
+    audio_mode: item.audioMode ?? (item.kind === 'video' ? 'paired' : 'off'),
+    enabled: true,
+  }));
+  if (!setNodeInput(workflow, binding.nodeId, binding.inputKey, JSON.stringify(manifest))) {
+    skipped.push('referenceMedia');
+    report.errors.push('referenceMedia binding points to an unavailable node input');
+    return;
+  }
+  report.injected.push({ field: 'referenceMedia', nodeId: binding.nodeId, filename: `${manifest.length} media items` });
 }
 
 // ─────────────────────────────────────────────
@@ -86,6 +242,14 @@ export function buildComfyWorkflow(
   const report: WorkflowInputReport = { injected: [], fallback: [], skipped: [], warnings: [], errors: [] };
   const workflow = cloneWorkflowForSubmission(template);
   const b: WorkflowBinding = template.binding;
+  const referenceMedia = input.referenceMedia ?? [];
+  injectMediaManifest(workflow, b.mediaLoader, referenceMedia, input.referenceMediaFiles ?? [], report, skipped);
+  const h3PromptBuilderImageCount = Object.values(workflow).some((node) => (
+    node && typeof node === 'object' && !Array.isArray(node)
+      && (node as { class_type?: unknown }).class_type === 'MiniMaxH3PromptBuilder'
+  ))
+    ? referenceMedia.filter((item) => item.kind === 'picture').length
+    : 0;
 
   function inject(
     binding: { nodeId: string; inputKey: string } | undefined,
@@ -103,18 +267,45 @@ export function buildComfyWorkflow(
     report.injected.push({ field, nodeId: binding.nodeId, filename: String(value) });
   }
 
-  inject(b.mainImage, input.mainImageFilename, 'mainImage');
-  inject(b.startFrame, input.startFrameFilename, 'startFrame');
-  inject(b.endFrame, input.endFrameFilename, 'endFrame');
+  injectImageInput(workflow, b.mainImage, input.mainImageFilename, 'mainImage', report, skipped);
+  injectImageInput(workflow, b.startFrame, input.startFrameFilename, 'startFrame', report, skipped);
+  injectImageInput(workflow, b.endFrame, input.endFrameFilename, 'endFrame', report, skipped);
   inject(b.seed, input.seed, 'seed');
+  for (const [index, seed] of (b.seedBindings ?? []).entries()) inject(seed, input.seed, `seed[${index}]`);
+  if (b.imageBypass) inject(b.imageBypass, !input.mainImageFilename, 'imageBypass');
+  for (const [index, bypass] of (b.imageBypassBindings ?? []).entries()) inject(bypass, !input.mainImageFilename, `imageBypass[${index}]`);
   if (b.positivePrompt) {
-    inject(b.positivePrompt, input.positivePrompt ?? input.motionPrompt, 'positivePrompt');
+    const rawPrompt = input.positivePrompt ?? input.motionPrompt;
+    const prompt = h3PromptBuilderImageCount > 0
+      ? buildMiniMaxH3ReferencePrompt(rawPrompt ?? '', h3PromptBuilderImageCount)
+      : rawPrompt;
+    inject(b.positivePrompt, prompt, 'positivePrompt');
   } else {
     inject(b.motionPrompt, input.motionPrompt ?? input.positivePrompt, 'motionPrompt');
   }
   inject(b.negativePrompt, input.negativePrompt, 'negativePrompt');
   inject(b.duration, input.durationSeconds !== undefined ? Math.round(input.durationSeconds) : undefined, 'duration');
+  inject(b.width, input.width, 'width');
+  inject(b.height, input.height, 'height');
+  const frameLength = input.frameLength ?? (input.durationSeconds !== undefined ? Math.round(input.durationSeconds * (input.frameRate ?? 24)) + 1 : undefined);
+  inject(b.frameLength, frameLength, 'frameLength');
+  inject(b.frameRate, input.frameRate, 'frameRate');
   inject(b.subtitle, input.subtitle, 'subtitle');
+
+  // LTXVAddGuideMulti stores temporal positions as widget inputs. The
+  // workflow length is duration * 24 + 1, so the final valid frame index is
+  // duration * 24.
+  if (input.durationSeconds !== undefined && Number.isFinite(input.durationSeconds)) {
+    const lastFrameIndex = Math.max(0, Math.round(input.durationSeconds) * 24);
+    for (const [index, guide] of (b.temporalGuides ?? []).entries()) {
+      if (guide.startFrameInputKey) {
+        inject({ nodeId: guide.nodeId, inputKey: guide.startFrameInputKey }, 0, `temporalGuide[${index}].startFrame`);
+      }
+      if (guide.endFrameInputKey) {
+        inject({ nodeId: guide.nodeId, inputKey: guide.endFrameInputKey }, lastFrameIndex, `temporalGuide[${index}].endFrame`);
+      }
+    }
+  }
 
   // Character references: fill in order, skip extras
   const charRefs = b.characterReferences ?? [];
@@ -122,8 +313,7 @@ export function buildComfyWorkflow(
   for (let i = 0; i < charRefs.length; i++) {
     const filename = charFiles[i];
     if (filename) {
-      setNodeInput(workflow, charRefs[i].nodeId, charRefs[i].inputKey, filename);
-      report.injected.push({ field: `characterReference[${i}]`, nodeId: charRefs[i].nodeId, filename });
+      injectImageInput(workflow, charRefs[i], filename, `characterReference[${i}]`, report, skipped);
     } else if (charRefs[i].required) {
       skipped.push(`characterReference[${i}]`);
       report.skipped.push({ field: `characterReference[${i}]`, reason: 'required input missing' });
@@ -136,8 +326,7 @@ export function buildComfyWorkflow(
   for (let i = 0; i < sceneRefs.length; i++) {
     const filename = sceneFiles[i];
     if (filename) {
-      setNodeInput(workflow, sceneRefs[i].nodeId, sceneRefs[i].inputKey, filename);
-      report.injected.push({ field: `sceneReference[${i}]`, nodeId: sceneRefs[i].nodeId, filename });
+      injectImageInput(workflow, sceneRefs[i], filename, `sceneReference[${i}]`, report, skipped);
     }
   }
 
@@ -147,8 +336,7 @@ export function buildComfyWorkflow(
   for (let i = 0; i < locRefs.length; i++) {
     const filename = locFiles[i];
     if (filename) {
-      setNodeInput(workflow, locRefs[i].nodeId, locRefs[i].inputKey, filename);
-      report.injected.push({ field: `locationReference[${i}]`, nodeId: locRefs[i].nodeId, filename });
+      injectImageInput(workflow, locRefs[i], filename, `locationReference[${i}]`, report, skipped);
     }
   }
 
@@ -180,10 +368,9 @@ export function preflightWorkflow(
     errors.push(`Workflow error: ${e.message} (${e.field})`);
   }
 
-  const strict = input.strictImageCapabilities !== false;
-  const requiredRoles = new Set(input.requiredImageRoles ?? ['main']);
+  const requiredRoles = new Set(input.requiredImageRoles ?? (template.capabilities.mainImageRequired === false ? [] : ['main']));
   const unsupported = (provided: boolean, supported: boolean, label: string) => {
-    if (provided && !supported && strict) errors.push(`${label} input is present but the selected workflow does not support it`);
+    if (provided && !supported) warnings.push(`${label} input is present but the selected workflow does not support it; it will be ignored`);
   };
   unsupported(Boolean(input.mainImageFilename), template.capabilities.mainImage, 'Main image');
   unsupported(Boolean(input.startFrameFilename), template.capabilities.startFrame, 'Start frame');

@@ -62,7 +62,7 @@ import {
 import { generateScenePrompts } from "@/lib/storyboard/scene-prompt-generator";
 import { useAPIConfigStore } from "@/stores/api-config-store";
 import { getFeatureConfig, getFeatureNotConfiguredMessage } from "@/lib/ai/feature-router";
-import { submitGridImageRequest } from "@/lib/ai/image-generator";
+import { isComfyUIImageBackend, submitGridImageRequest } from "@/lib/ai/image-generator";
 import { uploadToImageHost, isImageHostConfigured } from "@/lib/image-host";
 import { saveVideoToLocal, readImageAsBase64 } from '@/lib/image-storage';
 import { callVideoGenerationApi, extractLastFrameFromVideo, isContentModerationError } from './use-video-generation';
@@ -946,29 +946,30 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
     }
 
     // Get API key - 使用服务映射配置
+    const comfyui = isComfyUIImageBackend();
     const featureConfig = getFeatureConfig('character_generation');
-    if (!featureConfig) {
+    if (!comfyui && !featureConfig) {
       toast.error('请先在设置中配置图片生成 API');
       setQuadGridOpen(false);
       return;
     }
     
-    const keyManager = featureConfig.keyManager;
-    const apiKey = keyManager.getCurrentKey() || '';
-    if (!apiKey) {
+    const keyManager = featureConfig?.keyManager;
+    const apiKey = keyManager?.getCurrentKey() || '';
+    if (!comfyui && !apiKey) {
       toast.error('请先在设置中配置图片生成服务映射');
       setQuadGridOpen(false);
       return;
     }
-    const platform = featureConfig.platform;
-    const model = featureConfig.models?.[0];
-    if (!model) {
+    const platform = featureConfig?.platform || 'comfyui';
+    const model = featureConfig?.models?.[0] || '';
+    if (!comfyui && !model) {
       toast.error('请先在设置中配置图片生成模型');
       setQuadGridOpen(false);
       return;
     }
-    const imageBaseUrl = featureConfig.baseUrl?.replace(/\/+$/, '');
-    if (!imageBaseUrl) {
+    const imageBaseUrl = featureConfig?.baseUrl?.replace(/\/+$/, '') || '';
+    if (!comfyui && !imageBaseUrl) {
       toast.error('请先在设置中配置图片生成服务映射');
       setQuadGridOpen(false);
       return;
@@ -1112,6 +1113,7 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
       // 调用 API - 使用智能路由（自动选择 chat completions 或 images/generations）
       console.log('[QuadGrid] Calling API, model:', model);
       const apiResult = await submitGridImageRequest({
+        projectId: mediaProjectId,
         model,
         prompt: gridPrompt,
         apiKey,
@@ -1909,27 +1911,28 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
     if (!scene) return;
 
     // 使用服务映射配置 - 不再 fallback 到硬编码
+    const comfyui = isComfyUIImageBackend();
     const featureConfig = getFeatureConfig('character_generation');
-    if (!featureConfig) {
+    if (!comfyui && !featureConfig) {
       toast.error('请先在设置中配置图片生成服务映射');
       return;
     }
     
-    const keyManager = featureConfig.keyManager;
-    const apiKey = keyManager.getCurrentKey() || '';
-    if (!apiKey) {
+    const keyManager = featureConfig?.keyManager;
+    const apiKey = keyManager?.getCurrentKey() || '';
+    if (!comfyui && !apiKey) {
       toast.error('请先在设置中配置图片生成服务映射');
       return;
     }
-    const platform = featureConfig.platform;
-    const model = featureConfig.models?.[0];
-    if (!model) {
+    const platform = featureConfig?.platform || 'comfyui';
+    const model = featureConfig?.models?.[0] || '';
+    if (!comfyui && !model) {
       toast.error('请先在设置中配置图片生成模型');
       return;
     }
     
-    const imageBaseUrl = featureConfig.baseUrl?.replace(/\/+$/, '');
-    if (!imageBaseUrl) {
+    const imageBaseUrl = featureConfig?.baseUrl?.replace(/\/+$/, '') || '';
+    if (!comfyui && !imageBaseUrl) {
       toast.error('请先在设置中配置图片生成服务映射');
       return;
     }
@@ -2032,6 +2035,7 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
 
       // Call image generation API with smart routing (auto-selects chat/completions or images/generations)
       const apiResult = await submitGridImageRequest({
+        projectId: mediaProjectId,
         model,
         prompt: enhancedPrompt,
         apiKey,
@@ -2265,26 +2269,27 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
     }
 
     // 获取图像生成能力 - 使用服务映射配置
+    const comfyui = isComfyUIImageBackend();
     const featureConfig = getFeatureConfig('character_generation');
-    if (!featureConfig) {
+    if (!comfyui && !featureConfig) {
       toast.error('请先在设置中配置图片生成服务映射');
       return;
     }
     
-    const keyManager = featureConfig.keyManager;
-    const apiKey = keyManager.getCurrentKey() || '';
-    if (!apiKey) {
+    const keyManager = featureConfig?.keyManager;
+    const apiKey = keyManager?.getCurrentKey() || '';
+    if (!comfyui && !apiKey) {
       toast.error('请先在设置中配置图片生成服务映射');
       return;
     }
-    const platform = featureConfig.platform;
-    const model = featureConfig.models?.[0];
-    if (!model) {
+    const platform = featureConfig?.platform || 'comfyui';
+    const model = featureConfig?.models?.[0] || '';
+    if (!comfyui && !model) {
       toast.error('请先在设置中配置图片生成模型');
       return;
     }
-    const imageBaseUrl = featureConfig.baseUrl?.replace(/\/+$/, '');
-    if (!imageBaseUrl) {
+    const imageBaseUrl = featureConfig?.baseUrl?.replace(/\/+$/, '') || '';
+    if (!comfyui && !imageBaseUrl) {
       toast.error('请先在设置中配置图片生成服务映射');
       return;
     }
@@ -2671,6 +2676,7 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
       // 调用 API 生成九宫格图片 - 使用智能路由（自动选择 chat completions 或 images/generations）
       console.log('[MergedGen] Calling API with', apiReferenceImages.length, 'reference images, model:', model);
       const apiResult = await submitGridImageRequest({
+        projectId: mediaProjectId,
         model,
         prompt: gridPrompt,
         apiKey,
@@ -2935,27 +2941,29 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
       updateSplitSceneImageStatus(sceneId, { imageStatus: 'generating', imageProgress: 0, imageError: null });
     }
     // 使用服务映射配置
+    const comfyui = isComfyUIImageBackend();
     const featureConfig = getFeatureConfig('character_generation');
-    if (!featureConfig) {
+    if (!comfyui && !featureConfig) {
       throw new Error('请先在设置中配置图片生成服务映射');
     }
-    const platform = featureConfig.platform;
-    const model = featureConfig.models?.[0];
-    if (!model) {
+    const platform = featureConfig?.platform || 'comfyui';
+    const model = featureConfig?.models?.[0] || '';
+    if (!comfyui && !model) {
       throw new Error('请先在设置中配置图片生成模型');
     }
-    const apiKeyToUse = apiKey || featureConfig.keyManager.getCurrentKey() || '';
-    if (!apiKeyToUse) {
+    const apiKeyToUse = apiKey || featureConfig?.keyManager?.getCurrentKey() || '';
+    if (!comfyui && !apiKeyToUse) {
       throw new Error('请先在设置中配置图片生成服务映射');
     }
-    const imageBaseUrl = featureConfig.baseUrl?.replace(/\/+$/, '');
-    if (!imageBaseUrl) {
+    const imageBaseUrl = featureConfig?.baseUrl?.replace(/\/+$/, '') || '';
+    if (!comfyui && !imageBaseUrl) {
       throw new Error('请先在设置中配置图片生成服务映射');
     }
 
     // Call image generation API with smart routing
-    const mergedKeyManager = featureConfig.keyManager;
+    const mergedKeyManager = featureConfig?.keyManager;
     const apiResult = await submitGridImageRequest({
+      projectId: mediaProjectId,
       model,
       prompt,
       apiKey: apiKeyToUse,
@@ -2974,6 +2982,7 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
       // 对非常规响应：尝试一次"无参考"重试（保持合并模式，不降级到单图通道）
       if (refUrls.length > 0 && strategy !== 'none') {
         const retryResult = await submitGridImageRequest({
+          projectId: mediaProjectId,
           model,
           prompt,
           apiKey: apiKeyToUse,
@@ -3043,25 +3052,26 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
     }
 
     // 使用服务映射配置
+    const comfyui = isComfyUIImageBackend();
     const featureConfig = getFeatureConfig('character_generation');
-    if (!featureConfig) {
+    if (!comfyui && !featureConfig) {
       toast.error('请先在设置中配置图片生成服务映射');
       return;
     }
-    const keyManager = featureConfig.keyManager;
-    const apiKey = keyManager.getCurrentKey() || '';
-    if (!apiKey) {
+    const keyManager = featureConfig?.keyManager;
+    const apiKey = keyManager?.getCurrentKey() || '';
+    if (!comfyui && !apiKey) {
       toast.error('请先在设置中配置图片生成服务映射');
       return;
     }
-    const platform = featureConfig.platform;
-    const model = featureConfig.models?.[0];
-    if (!model) {
+    const platform = featureConfig?.platform || 'comfyui';
+    const model = featureConfig?.models?.[0] || '';
+    if (!comfyui && !model) {
       toast.error('请先在设置中配置图片生成模型');
       return;
     }
-    const imageBaseUrl = featureConfig.baseUrl?.replace(/\/+$/, '');
-    if (!imageBaseUrl) {
+    const imageBaseUrl = featureConfig?.baseUrl?.replace(/\/+$/, '') || '';
+    if (!comfyui && !imageBaseUrl) {
       toast.error('请先在设置中配置图片生成服务映射');
       return;
     }
@@ -3152,6 +3162,7 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
 
       // Call image generation API with smart routing
       const apiResult = await submitGridImageRequest({
+        projectId: mediaProjectId,
         model,
         prompt: enhancedPrompt,
         apiKey,

@@ -6,11 +6,29 @@ import { useSceneStore, type Scene } from '@/stores/scene-store';
 import { useRenderJobStore } from '@/stores/render-job-store';
 import { isActiveStatus } from './types';
 import type { SplitScene } from '@/stores/director-store';
+import { useScriptStore } from '@/stores/script-store';
+import type { PromptLanguage } from '@/types/script';
+import {
+  CAMERA_ANGLE_PRESETS,
+  CAMERA_MOVEMENT_PRESETS,
+  CAMERA_RIG_PRESETS,
+  COLOR_TEMPERATURE_PRESETS,
+  DEPTH_OF_FIELD_PRESETS,
+  FOCUS_TRANSITION_PRESETS,
+  FOCAL_LENGTH_PRESETS,
+  LIGHTING_DIRECTION_PRESETS,
+  LIGHTING_STYLE_PRESETS,
+  MOVEMENT_SPEED_PRESETS,
+  PHOTOGRAPHY_TECHNIQUE_PRESETS,
+  SHOT_SIZE_PRESETS,
+  SPECIAL_TECHNIQUE_PRESETS,
+} from '@/stores/director-presets';
 import {
   allDirectorImageInputs,
   stableRenderFingerprint,
   type DirectorImageInput,
   type DirectorInputResolutionReport,
+  type DirectorReferenceMedia,
   type DirectorRenderInputs,
   type InputResolutionNote,
 } from './director-render-input';
@@ -38,8 +56,59 @@ export interface DirectorRenderInputBuildResult {
 export const DEFAULT_DIRECTOR_NEGATIVE_PROMPT =
   '画面闪烁，人物变形，额外肢体，错误手指，角色身份变化，服装变化，场景结构变化，构图漂移，错误透视，镜头抖动，模糊，低清晰度，过曝，欠曝，明显运动拖影，口型错位，字幕，水印，错误文字，新增角色，错误动作，非预期转场。';
 
-export function buildDirectorNegativePrompt(scene: SplitScene): string {
-  return scene.negativePrompt?.trim() || DEFAULT_DIRECTOR_NEGATIVE_PROMPT;
+export const DEFAULT_DIRECTOR_NEGATIVE_PROMPT_EN =
+  'flicker, deformed characters, extra limbs, incorrect fingers, identity drift, clothing changes, scene structure changes, composition drift, wrong perspective, camera shake, blur, low resolution, overexposure, underexposure, obvious motion trails, lip-sync mismatch, subtitles, watermark, malformed text, new characters, incorrect actions, unintended transitions.';
+
+export type DirectorPromptLanguage = 'zh' | 'en';
+
+export function getDirectorPromptLanguage(language?: PromptLanguage): DirectorPromptLanguage {
+  if (language) return language === 'en' ? 'en' : 'zh';
+  try {
+    return useScriptStore.getState().projects[useScriptStore.getState().activeProjectId ?? '']?.promptLanguage === 'en' ? 'en' : 'zh';
+  } catch {
+    return 'zh';
+  }
+}
+
+function hasChinese(value: string): boolean {
+  return /[\u3400-\u9fff]/.test(value);
+}
+
+function compatibleText(value: string | undefined, language: DirectorPromptLanguage): string | undefined {
+  const text = value?.trim();
+  if (!text || (language === 'en' && hasChinese(text)) || (language === 'zh' && /[A-Za-z]/.test(text))) return undefined;
+  return text;
+}
+
+function presetLabel<T extends { id: string; label: string; labelEn: string }>(presets: readonly T[], value: string | undefined, language: DirectorPromptLanguage): string | undefined {
+  if (!value) return undefined;
+  const preset = presets.find((item) => item.id === value);
+  return preset ? (language === 'en' ? preset.labelEn : preset.label) : compatibleText(value, language);
+}
+
+function selectPromptLanguage(scene: SplitScene, requested: DirectorPromptLanguage): DirectorPromptLanguage {
+  const hasZh = Boolean(scene.imagePromptZh?.trim() || scene.videoPromptZh?.trim() || scene.endFramePromptZh?.trim());
+  const hasEn = Boolean(scene.imagePrompt?.trim() || scene.videoPrompt?.trim() || scene.endFramePrompt?.trim());
+  if (requested === 'zh' && !hasZh && hasEn) return 'en';
+  if (requested === 'en' && !hasEn && hasZh) return 'zh';
+  return requested;
+}
+
+function localizedPrompt(scene: SplitScene, language: DirectorPromptLanguage): { image: string | undefined; video: string | undefined; endFrame: string | undefined } {
+  return language === 'en'
+    ? { image: scene.imagePrompt?.trim(), video: scene.videoPrompt?.trim(), endFrame: scene.endFramePrompt?.trim() }
+    : { image: scene.imagePromptZh?.trim(), video: scene.videoPromptZh?.trim(), endFrame: scene.endFramePromptZh?.trim() };
+}
+
+export function buildDirectorNegativePrompt(scene: SplitScene, language?: PromptLanguage): string {
+  const selected = getDirectorPromptLanguage(language);
+  const custom = scene.negativePrompt?.trim();
+  if (custom) {
+    const tokens = custom.split(/[,，;；\n]+/).map((token) => token.trim()).filter(Boolean);
+    const filtered = tokens.filter((token) => selected === 'zh' ? hasChinese(token) : !hasChinese(token));
+    if (filtered.length > 0) return filtered.join(selected === 'zh' ? '，' : ', ');
+  }
+  return selected === 'en' ? DEFAULT_DIRECTOR_NEGATIVE_PROMPT_EN : DEFAULT_DIRECTOR_NEGATIVE_PROMPT;
 }
 
 /**
@@ -47,29 +116,32 @@ export function buildDirectorNegativePrompt(scene: SplitScene): string {
  * The video prompt describes motion, while the other fields carry the visual
  * and cinematography decisions that must also reach a workflow renderer.
  */
-export function buildDirectorRenderPrompt(scene: SplitScene): string {
+export function buildDirectorRenderPrompt(scene: SplitScene, language?: PromptLanguage): string {
+  const selected = selectPromptLanguage(scene, getDirectorPromptLanguage(language));
+  const prompts = localizedPrompt(scene, selected);
+  const label = (zh: string, en: string) => selected === 'en' ? en : zh;
   const sections: Array<[string, string | undefined]> = [
-    ['画面设定', scene.imagePrompt || scene.imagePromptZh],
-    ['动作与视频', scene.videoPrompt || scene.videoPromptZh],
-    ['画面描述', scene.visualDescription],
-    ['动作摘要', scene.actionSummary],
-    ['镜头运动', scene.cameraMovement],
-    ['景别', scene.shotSize ?? undefined],
-    ['机位', scene.cameraPosition],
-    ['人物调度', scene.characterBlocking],
-    ['灯光', [scene.lightingStyle, scene.lightingDirection, scene.lightingNotes].filter(Boolean).join('，') || undefined],
-    ['景深与焦点', [scene.depthOfField, scene.focusTarget, scene.focusTransition].filter(Boolean).join('，') || undefined],
-    ['摄影器材', [scene.cameraRig, scene.movementSpeed].filter(Boolean).join('，') || undefined],
-    ['拍摄参数', [scene.cameraAngle, scene.focalLength, scene.photographyTechnique, scene.specialTechnique].filter(Boolean).join('，') || undefined],
-    ['环境声', scene.ambientSound],
-    ['音效', scene.soundEffectText || scene.soundEffects?.join('，')],
-    ['对白', scene.dialogue],
-    ['尾帧状态', scene.needsEndFrame ? (scene.endFramePrompt || scene.endFramePromptZh) : undefined],
-    ['参考图说明', '主图=基础画面与整体构图；首帧=镜头开始状态；尾帧=镜头结束状态；场景参考图=环境外观与空间结构；位置参考图=机位、位置关系与环境布局；角色参考图=角色身份、外观与服装。角色参考图可能是带角色名称标注的参考图网格。'],
+    [label('画面设定', 'Visual setup'), prompts.image],
+    [label('动作与视频', 'Motion'), prompts.video],
+    [label('画面描述', 'Visual description'), compatibleText(scene.visualDescription, selected)],
+    [label('动作摘要', 'Action summary'), compatibleText(scene.actionSummary, selected)],
+    [label('镜头运动', 'Camera movement'), presetLabel(CAMERA_MOVEMENT_PRESETS, scene.cameraMovement, selected)],
+    [label('景别', 'Shot size'), presetLabel(SHOT_SIZE_PRESETS, scene.shotSize ?? undefined, selected)],
+    [label('机位', 'Camera position'), compatibleText(scene.cameraPosition, selected)],
+    [label('人物调度', 'Character blocking'), compatibleText(scene.characterBlocking, selected)],
+    [label('灯光', 'Lighting'), [presetLabel(LIGHTING_STYLE_PRESETS, scene.lightingStyle, selected), presetLabel(LIGHTING_DIRECTION_PRESETS, scene.lightingDirection, selected), presetLabel(COLOR_TEMPERATURE_PRESETS, scene.colorTemperature, selected), compatibleText(scene.lightingNotes, selected)].filter(Boolean).join(selected === 'en' ? ', ' : '，') || undefined],
+    [label('景深与焦点', 'Depth and focus'), [presetLabel(DEPTH_OF_FIELD_PRESETS, scene.depthOfField, selected), compatibleText(scene.focusTarget, selected), presetLabel(FOCUS_TRANSITION_PRESETS, scene.focusTransition, selected)].filter(Boolean).join(selected === 'en' ? ', ' : '，') || undefined],
+    [label('摄影器材', 'Camera rig'), [presetLabel(CAMERA_RIG_PRESETS, scene.cameraRig, selected), presetLabel(MOVEMENT_SPEED_PRESETS, scene.movementSpeed, selected)].filter(Boolean).join(selected === 'en' ? ', ' : '，') || undefined],
+    [label('拍摄参数', 'Camera settings'), [presetLabel(CAMERA_ANGLE_PRESETS, scene.cameraAngle, selected), presetLabel(FOCAL_LENGTH_PRESETS, scene.focalLength, selected), presetLabel(PHOTOGRAPHY_TECHNIQUE_PRESETS, scene.photographyTechnique, selected), presetLabel(SPECIAL_TECHNIQUE_PRESETS, scene.specialTechnique, selected)].filter(Boolean).join(selected === 'en' ? ', ' : '，') || undefined],
+    [label('环境声', 'Ambient sound'), compatibleText(scene.ambientSound, selected)],
+    [label('音效', 'Sound effects'), compatibleText(scene.soundEffectText, selected) || (scene.soundEffects?.length ? scene.soundEffects.join(selected === 'en' ? ', ' : '，') : undefined)],
+    [label('对白', 'Dialogue'), compatibleText(scene.dialogue, selected)],
+    [label('尾帧状态', 'End frame'), scene.needsEndFrame ? prompts.endFrame : undefined],
+    [label('参考图说明', 'Reference images'), selected === 'en' ? 'Main image: base composition; start frame: opening state; end frame: closing state; scene reference: environment and spatial structure; location reference: camera position and layout; character reference: identity, appearance, and clothing.' : '主图=基础画面与整体构图；首帧=镜头开始状态；尾帧=镜头结束状态；场景参考图=环境外观与空间结构；位置参考图=机位、位置关系与环境布局；角色参考图=角色身份、外观与服装。'],
   ];
   return sections
     .filter(([, value]) => Boolean(value?.trim()))
-    .map(([label, value]) => `${label}：${value!.trim()}`)
+    .map(([sectionLabel, value]) => `${sectionLabel}${selected === 'en' ? ': ' : '：'}${value!.trim()}`)
     .join('\n');
 }
 
@@ -110,12 +182,6 @@ export function getDirectorRenderGovernanceErrors(
   }
   if (selectedWorkflowId && scene.workflowSelection?.manuallyOverridden && scene.workflowSelection.selectedWorkflowId !== selectedWorkflowId) {
     errors.push('当前手动选择的 workflow 与分镜审核结果不一致');
-  }
-  if (scene.continuityMode === 'shared_boundary') {
-    const previous = [...previousScenes].filter((candidate) => candidate.id < scene.id).sort((a, b) => b.id - a.id)[0];
-    const job = previous?.activeRenderJobId ? renderJobs.getJob(previous.activeRenderJobId) : undefined;
-    const upstreamIsActive = Boolean(job && isActiveStatus(job.status));
-    if (upstreamIsActive) errors.push('上一镜正在重新生成，连续镜头暂时不可提交');
   }
   return errors;
 }
@@ -219,17 +285,22 @@ export function buildDirectorRenderInputs(
   const characters = options.characters ?? useCharacterLibraryStore.getState().characters;
   const scenes = options.scenes ?? useSceneStore.getState().scenes;
   const continuityMode = options.continuityMode ?? scene.continuityMode ?? 'independent';
+  const hasReferenceMedia = Boolean((scene as SplitScene & { referenceMedia?: DirectorReferenceMedia[] }).referenceMedia?.length);
+  const mediaOnlyH3 = options.workflowId === 'minimax-h3-production-reference-t2v-upscale-canvas' && hasReferenceMedia;
 
   const mainUri = imageUri(scene.imageDataUrl, scene.imageHttpUrl);
-  const main = makeInput('main', mainUri, 'explicit', { required: true, sourceId: String(scene.id) });
+  const main = makeInput('main', mainUri, 'explicit', { required: !mediaOnlyH3, sourceId: String(scene.id) });
   if (main) note(report, 'main', 'explicit', '使用当前分镜主图', String(scene.id));
-  else {
+  else if (!mediaOnlyH3) {
     note(report, 'main', 'missing', '主图缺失');
     report.errors.push('主图缺失，无法提交渲染');
+  } else {
+    note(report, 'main', 'missing', '动态 H3 参考媒体模式允许不提供主图');
   }
 
   let startFrame: DirectorImageInput | undefined;
   if (continuityMode === 'shared_boundary') {
+    const previousShot = previousScenes[0];
     const previous = previousScenes.find((item) => {
       const uri = imageUri(item.endFrameImageUrl, item.endFrameHttpUrl);
       const hasArchivedVideo = Boolean(item.videoMediaId);
@@ -247,6 +318,14 @@ export function buildDirectorRenderInputs(
         sourceVersion: previous.videoMediaId ?? previous.endFrameHttpUrl ?? previous.endFrameImageUrl ?? undefined,
       });
       note(report, 'start_frame', 'previous_shot', '使用上一镜最近一次可用尾帧', String(previous.id), startFrame?.sourceVersion);
+    } else if (previousShot?.activeRenderJobId) {
+      const upstreamJob = useRenderJobStore.getState().getJob(previousShot.activeRenderJobId);
+      if (upstreamJob && isActiveStatus(upstreamJob.status)) {
+        note(report, 'start_frame', 'previous_shot', '等待上一镜归档尾帧后再注入首帧', String(previousShot.id));
+      } else {
+        note(report, 'start_frame', 'missing', '连续镜头没有可用上游尾帧或人工首帧');
+        report.errors.push('连续镜头缺少首帧，等待上游尾帧或提供人工替代首帧');
+      }
     } else {
       note(report, 'start_frame', 'missing', '连续镜头没有可用上游尾帧或人工首帧');
       report.errors.push('连续镜头缺少首帧，等待上游尾帧或提供人工替代首帧');
@@ -297,6 +376,9 @@ export function buildDirectorRenderInputs(
     sceneReferences: references.sceneReferences.slice(0, 1),
     locationReferences: references.locationReferences.slice(0, 1),
     characterReferences: characterReferences.slice(0, 4),
+    referenceMedia: ((scene as SplitScene & { referenceMedia?: DirectorReferenceMedia[] }).referenceMedia ?? [])
+      .filter((item) => item && typeof item.uri === 'string' && item.uri.trim())
+      .map((item) => ({ ...item, uri: item.uri.trim() })),
   };
   const fingerprint = stableRenderFingerprint({
     sceneId: scene.id,
@@ -310,6 +392,7 @@ export function buildDirectorRenderInputs(
     videoResolution: options.videoResolution,
     seed: options.seed,
     inputs: allDirectorImageInputs(inputs),
+    referenceMedia: inputs.referenceMedia ?? [],
   });
   return { inputs, report, fingerprint };
 }

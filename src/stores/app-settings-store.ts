@@ -24,11 +24,23 @@ export interface UpdateSettings {
   ignoredVersion: string;
 }
 
+export type ImageGenerationBackend = 'provider_api' | 'comfyui';
+
+export interface ImageGenerationSettings {
+  backend: ImageGenerationBackend;
+  workflowId?: string;
+  referenceWorkflowId?: string;
+  useWorkstationPool: boolean;
+  autoBoot: boolean;
+  manualInstanceUrl?: string;
+}
+
 interface AppSettingsState {
   resourceSharing: ResourceSharingSettings;
   storagePaths: StoragePathSettings;
   cacheSettings: CacheSettings;
   updateSettings: UpdateSettings;
+  imageGeneration: ImageGenerationSettings;
 }
 
 interface AppSettingsActions {
@@ -36,6 +48,7 @@ interface AppSettingsActions {
   setStoragePaths: (paths: Partial<StoragePathSettings>) => void;
   setCacheSettings: (settings: Partial<CacheSettings>) => void;
   setUpdateSettings: (settings: Partial<UpdateSettings>) => void;
+  setImageGeneration: (settings: Partial<ImageGenerationSettings>) => void;
 }
 
 const defaultState: AppSettingsState = {
@@ -54,6 +67,12 @@ const defaultState: AppSettingsState = {
   updateSettings: {
     autoCheckEnabled: true,
     ignoredVersion: "",
+  },
+  imageGeneration: {
+    backend: 'provider_api',
+    useWorkstationPool: true,
+    autoBoot: false,
+    manualInstanceUrl: '',
   },
 };
 
@@ -77,10 +96,26 @@ export const useAppSettingsStore = create<AppSettingsState & AppSettingsActions>
         set((state) => ({
           updateSettings: { ...state.updateSettings, ...settings },
         })),
+      setImageGeneration: (settings) =>
+        set((state) => ({
+          imageGeneration: { ...state.imageGeneration, ...settings },
+        })),
     }),
     {
       name: "moyin-app-settings",
       storage: createJSONStorage(() => fileStorage),
+      merge: (persisted, current) => {
+        const saved = (persisted ?? {}) as Partial<AppSettingsState>;
+        return {
+          ...current,
+          ...saved,
+          resourceSharing: { ...current.resourceSharing, ...(saved.resourceSharing ?? {}) },
+          storagePaths: { ...current.storagePaths, ...(saved.storagePaths ?? {}) },
+          cacheSettings: { ...current.cacheSettings, ...(saved.cacheSettings ?? {}) },
+          updateSettings: { ...current.updateSettings, ...(saved.updateSettings ?? {}) },
+          imageGeneration: { ...current.imageGeneration, ...(saved.imageGeneration ?? {}) },
+        };
+      },
     }
   )
 );

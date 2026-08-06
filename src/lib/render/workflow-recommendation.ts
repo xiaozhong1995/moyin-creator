@@ -27,6 +27,7 @@ export function recommendDirectorWorkflow(
     inputs.sceneReferences.length ? { label: '场景参考', supported: (template: WorkflowTemplate) => template.capabilities.sceneReference } : null,
     inputs.locationReferences.length ? { label: '位置参考', supported: (template: WorkflowTemplate) => template.capabilities.locationReference } : null,
     inputs.characterReferences.length ? { label: '角色参考', supported: (template: WorkflowTemplate) => template.capabilities.characterReference } : null,
+    inputs.referenceMedia?.length ? { label: '多模态参考媒体', supported: (template: WorkflowTemplate) => template.capabilities.referenceMedia === true } : null,
   ].filter((item): item is { label: string; supported: (template: WorkflowTemplate) => boolean } => Boolean(item));
 
   const candidates = templates.map((template) => {
@@ -38,6 +39,7 @@ export function recommendDirectorWorkflow(
       template.capabilities.sceneReference,
       template.capabilities.locationReference,
       template.capabilities.characterReference,
+      template.capabilities.referenceMedia,
     ].filter(Boolean).length;
     return { template, unsupported, matched, optionalCapabilityCount };
   });

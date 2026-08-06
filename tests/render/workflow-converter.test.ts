@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
-import { convertComfyCanvasToApi, inferComfyApiBindingWithMetadata } from '../../src/lib/render/comfy-workflow-converter.ts';
+import { applyBuiltinVideoEnhancements, convertComfyCanvasToApi, inferComfyApiBindingWithMetadata } from '../../src/lib/render/comfy-workflow-converter.ts';
 import { capabilitiesFromBinding, getWorkflowImageSlots, validateWorkflowTemplate } from '../../src/lib/render/workflow-template.ts';
 
 test('converts a ComfyUI canvas graph into API prompt references', () => {
@@ -12,6 +12,8 @@ test('converts a ComfyUI canvas graph into API prompt references', () => {
   assert.equal(converted.binding.mainImage?.nodeId, '3');
   assert.equal(converted.binding.startFrame?.nodeId, '1');
   assert.equal(converted.binding.endFrame?.nodeId, '2');
+  assert.deepEqual(converted.binding.temporalGuides, [{ nodeId: '19', startFrameInputKey: 'frame_idx_1', endFrameInputKey: 'frame_idx_2' }]);
+  assert.equal((converted.workflowJson['19'] as { inputs: Record<string, unknown> }).inputs.frame_idx_2, 120);
   assert.equal(converted.binding.outputs?.[0].role, 'video_result');
   const template = {
     id: 'canvas', name: 'canvas', version: '1', workflowJson: converted.workflowJson,
@@ -19,6 +21,20 @@ test('converts a ComfyUI canvas graph into API prompt references', () => {
     source: 'imported' as const, licenseStatus: 'pending' as const, createdAt: 0, updatedAt: 0,
   };
   assert.equal(validateWorkflowTemplate(template).valid, true);
+});
+
+test('applies built-in video enhancements without mutating the source workflow', () => {
+  const workflow = {
+    '1': { class_type: 'VAEDecodeTiled', inputs: {} },
+    '2': { class_type: 'CFGGuider', inputs: { cfg: 1 } },
+    '3': { class_type: 'VHS_VideoCombine', inputs: { images: ['1', 0], frame_rate: ['10', 0] } },
+  };
+  const enhanced = applyBuiltinVideoEnhancements(workflow);
+  assert.equal((enhanced['2'] as { inputs: Record<string, unknown> }).inputs.cfg, 2);
+  assert.equal((enhanced['3'] as { inputs: Record<string, unknown> }).inputs.frame_rate, 48);
+  const rifeId = ((enhanced['3'] as { inputs: Record<string, unknown> }).inputs.images as [string, number])[0];
+  assert.equal((enhanced[rifeId] as { class_type: string }).class_type, 'RIFE VFI');
+  assert.deepEqual(workflow['3'].inputs.images, ['1', 0]);
 });
 
 test('keeps single-purpose first-frame canvas workflows renderable via main fallback', () => {
@@ -149,4 +165,66 @@ test('keeps every builtin canvas workflow link table consistent', () => {
       assert.equal(target.inputs?.[link[4]]?.link, link[0], `${filename}: link target record mismatch`);
     }
   }
+});
+
+test('auto-binds the MiniMax H3 multimodal node', () => {
+  const canvas = JSON.parse(fs.readFileSync('public/workflows/minimax-h3-production-t2v-i2v.json', 'utf8'));
+  const converted = convertComfyCanvasToApi(canvas);
+  assert.deepEqual(converted.binding.mainImage, { nodeId: '6', inputKey: 'first_frame', valueType: 'image', required: false });
+  assert.deepEqual(converted.binding.endFrame, { nodeId: '6', inputKey: 'last_frame', valueType: 'image', required: false });
+  assert.deepEqual(converted.binding.positivePrompt, { nodeId: '6', inputKey: 'prompt' });
+  assert.deepEqual(converted.binding.width, { nodeId: '6', inputKey: 'width' });
+  assert.deepEqual(converted.binding.frameLength, { nodeId: '6', inputKey: 'length' });
+  assert.equal(converted.binding.outputs?.[0].nodeId, '15');
+});
+
+test('preserves MiniMax H3 reference autogrow names and links', () => {
+  const canvas = JSON.parse(fs.readFileSync('public/workflows/minimax-h3-production-reference-t2v-canvas.json', 'utf8'));
+  const reference = canvas.nodes.find((node: { type: string }) => node.type === 'MiniMaxH3ReferenceToVideo');
+  assert.ok(reference);
+  const imageInputs = reference.inputs.filter((input: { type: string }) => input.type === 'IMAGE');
+  assert.deepEqual(imageInputs.map((input: { name: string; label?: string }) => [input.name, input.label]), [
+    ['ref_images.ref_image_0', 'ref_image_0'],
+    ['ref_images.ref_image_1', 'ref_image_1'],
+    ['ref_images.ref_image_2', 'ref_image_2'],
+    ['ref_images.ref_image_3', 'ref_image_3'],
+    ['ref_images.ref_image_4', 'ref_image_4'],
+    ['ref_images.ref_image_5', 'ref_image_5'],
+  ]);
+  const converted = convertComfyCanvasToApi(canvas);
+  const inputs = (converted.workflowJson['6'] as { inputs: Record<string, unknown> }).inputs;
+  for (let index = 0; index < 6; index += 1) {
+    assert.deepEqual(inputs[`ref_images.ref_image_${index}`], [String(22 + index), 0]);
+    assert.equal(inputs[`ref_image_${index}`], undefined);
+  }
+});
+
+test('converts the dynamic MiniMax H3 media canvas and exposes the media loader binding', () => {
+  const canvas = JSON.parse(fs.readFileSync('public/workflows/minimax-h3-production-reference-t2v-upscale-canvas.json', 'utf8'));
+  const converted = convertComfyCanvasToApi(canvas);
+  const template = {
+    id: 'dynamic-h3', name: 'dynamic-h3', version: '1', workflowJson: converted.workflowJson,
+    binding: { ...converted.binding, mediaLoader: { nodeId: '36', inputKey: 'media_state', mediaType: 'manifest' as const } },
+    capabilities: capabilitiesFromBinding({ ...converted.binding, mediaLoader: { nodeId: '36', inputKey: 'media_state', mediaType: 'manifest' as const } }, converted.workflowJson),
+    source: 'imported' as const, licenseStatus: 'pending' as const, createdAt: 0, updatedAt: 0,
+  };
+  assert.equal(validateWorkflowTemplate(template).valid, true);
+  assert.equal(converted.workflowJson['36'].class_type, 'MiniMaxH3MediaLoader');
+  assert.equal(converted.workflowJson['16'].inputs.references[0], '36');
+  assert.deepEqual((converted.workflowJson['6'].inputs['ref_images.ref_image_8']), ['16', 9]);
+  assert.deepEqual((converted.workflowJson['6'].inputs['ref_videos.ref_video_2']), ['16', 12]);
+  assert.deepEqual((converted.workflowJson['6'].inputs['ref_audios.ref_audio_2']), ['16', 18]);
+});
+
+test('auto-binds the LTX two-step prompt, image, frames, seeds and output', () => {
+  const canvas = JSON.parse(fs.readFileSync('public/workflows/ltx23-two-step.json', 'utf8'));
+  const converted = convertComfyCanvasToApi(canvas);
+  assert.equal(converted.binding.mainImage?.nodeId, '2004');
+  assert.equal(converted.binding.positivePrompt?.nodeId, '2483');
+  assert.equal(converted.binding.negativePrompt?.nodeId, '2612');
+  assert.equal(converted.binding.width?.nodeId, '3059');
+  assert.equal(converted.binding.frameLength?.nodeId, '4988');
+  assert.equal(converted.binding.frameRate?.nodeId, '4989');
+  assert.equal(converted.binding.seedBindings?.length, 2);
+  assert.equal(converted.binding.outputs?.[0].nodeId, '4852');
 });

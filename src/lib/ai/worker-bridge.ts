@@ -17,10 +17,14 @@ import type {
   SceneProgress,
   SceneCompletedEvent,
   SceneFailedEvent,
+  ComfyImageRequestEvent,
 } from '@opencut/ai-core';
 import { useMediaStore } from '@/stores/media-store';
 import { useProjectStore } from '@/stores/project-store';
 import { useDirectorStore } from '@/stores/director-store';
+import { generateImageByComfyUI } from '@/lib/ai/image-generator';
+import type { ImageGenerationParams } from '@/lib/ai/image-generator';
+import { useAppSettingsStore } from '@/stores/app-settings-store';
 
 type PromiseCallbacks = {
   resolve: (value: unknown) => void;
@@ -34,6 +38,8 @@ export class AIWorkerBridge {
   private isReady = false;
   private readyPromise: Promise<void>;
   private readyResolve: (() => void) | null = null;
+  private comfyImageControllers = new Map<string, AbortController>();
+  private comfyImageCancelled = false;
 
   constructor() {
     this.readyPromise = new Promise((resolve) => {
@@ -68,6 +74,9 @@ export class AIWorkerBridge {
    * Terminate the worker
    */
   terminate(): void {
+    this.comfyImageCancelled = true;
+    for (const controller of this.comfyImageControllers.values()) controller.abort();
+    this.comfyImageControllers.clear();
     if (this.worker) {
       this.worker.terminate();
       this.worker = null;
@@ -161,12 +170,14 @@ export class AIWorkerBridge {
     characterBible?: string,
     characterReferenceImages?: string[]
   ): void {
+    this.comfyImageCancelled = false;
+    const workerConfig = this.withImageBackend(config);
     this.sendCommand({
       type: 'EXECUTE_SCENE',
       payload: {
         screenplayId,
         scene,
-        config,
+        config: workerConfig,
         characterBible,
         characterReferenceImages,
       },
@@ -177,9 +188,11 @@ export class AIWorkerBridge {
    * Execute entire screenplay (images + videos)
    */
   executeScreenplay(screenplay: AIScreenplay, config: GenerationConfig): void {
+    this.comfyImageCancelled = false;
+    const workerConfig = this.withImageBackend(config);
     this.sendCommand({
       type: 'EXECUTE_SCREENPLAY',
-      payload: { screenplay, config },
+      payload: { screenplay, config: workerConfig },
     });
   }
 
@@ -188,9 +201,11 @@ export class AIWorkerBridge {
    * Generates images for all scenes without videos
    */
   executeScreenplayImages(screenplay: AIScreenplay, config: GenerationConfig): void {
+    this.comfyImageCancelled = false;
+    const workerConfig = this.withImageBackend(config);
     this.sendCommand({
       type: 'EXECUTE_SCREENPLAY_IMAGES',
-      payload: { screenplay, config },
+      payload: { screenplay, config: workerConfig },
     });
   }
 
@@ -199,9 +214,11 @@ export class AIWorkerBridge {
    * Generates videos from existing scene images
    */
   executeScreenplayVideos(screenplay: AIScreenplay, config: GenerationConfig): void {
+    this.comfyImageCancelled = false;
+    const workerConfig = this.withImageBackend(config);
     this.sendCommand({
       type: 'EXECUTE_SCREENPLAY_VIDEOS',
-      payload: { screenplay, config },
+      payload: { screenplay, config: workerConfig },
     });
   }
 
@@ -219,6 +236,10 @@ export class AIWorkerBridge {
    * Cancel all or specific operations
    */
   cancel(screenplayId?: string, sceneId?: number): void {
+    this.comfyImageCancelled = true;
+    for (const controller of this.comfyImageControllers.values()) controller.abort();
+    this.comfyImageControllers.clear();
+    if (!this.worker) return;
     this.sendCommand({
       type: 'CANCEL',
       payload: screenplayId || sceneId ? { screenplayId, sceneId } : undefined,
@@ -232,6 +253,14 @@ export class AIWorkerBridge {
       throw new Error('Worker not initialized');
     }
     this.worker.postMessage(command);
+  }
+
+  private withImageBackend(config: GenerationConfig): GenerationConfig {
+    return {
+      ...config,
+      imageBackend: config.imageBackend ?? useAppSettingsStore.getState().imageGeneration.backend,
+      projectId: config.projectId || useProjectStore.getState().activeProjectId || undefined,
+    };
   }
 
   private handleWorkerMessage(e: MessageEvent<WorkerEvent>): void {
@@ -283,6 +312,10 @@ export class AIWorkerBridge {
         this.eventHandlers.SCENE_PROGRESS?.(event.payload);
         break;
 
+      case 'COMFY_IMAGE_REQUEST':
+        void this.handleComfyImageRequest(event);
+        break;
+
       case 'SCENE_IMAGE_COMPLETED':
         // Image-only completion (Step 1 of two-step flow)
         this.eventHandlers.SCENE_IMAGE_COMPLETED?.(event.payload);
@@ -319,8 +352,44 @@ export class AIWorkerBridge {
     }
   }
 
+  private async handleComfyImageRequest(event: ComfyImageRequestEvent): Promise<void> {
+    const { requestId, projectId, type, prompt, negativePrompt, aspectRatio, resolution, referenceImages } = event.payload;
+    if (this.comfyImageCancelled) {
+      this.trySendCommand({ type: 'COMFY_IMAGE_RESULT', payload: { requestId, error: 'Cancelled' } });
+      return;
+    }
+    const controller = new AbortController();
+    this.comfyImageControllers.set(requestId, controller);
+    try {
+      const result = await generateImageByComfyUI({
+        projectId,
+        prompt,
+        negativePrompt,
+        aspectRatio: aspectRatio as ImageGenerationParams['aspectRatio'],
+        resolution: resolution as ImageGenerationParams['resolution'],
+        referenceImages,
+        signal: controller.signal,
+      }, type);
+      this.trySendCommand({ type: 'COMFY_IMAGE_RESULT', payload: { requestId, imageUrl: result.imageUrl } });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.trySendCommand({ type: 'COMFY_IMAGE_RESULT', payload: { requestId, error: message } });
+    } finally {
+      this.comfyImageControllers.delete(requestId);
+    }
+  }
+
+  private trySendCommand(command: WorkerCommand): boolean {
+    if (!this.worker) return false;
+    this.worker.postMessage(command);
+    return true;
+  }
+
   private handleWorkerError(error: ErrorEvent): void {
     console.error('[WorkerBridge] Worker error event:', error);
+    this.comfyImageCancelled = true;
+    for (const controller of this.comfyImageControllers.values()) controller.abort();
+    this.comfyImageControllers.clear();
     
     // Reject all pending promises
     for (const [id, callbacks] of this.pendingPromises) {

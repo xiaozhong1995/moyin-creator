@@ -1,0 +1,40 @@
+{
+  "name": "MiniMax H3 多图参考生视频（两阶段 Latent 放大）",
+  "version": "1.0.0",
+  "workflowFile": "minimax-h3-production-reference-t2v-upscale.json",
+  "bindings": {
+    "imageNodeId": "16",
+    "imageInputKey": "picture_1",
+    "imageInputType": "image",
+    "mainImageRequired": false,
+    "positivePromptNodeId": "16",
+    "positivePromptInputKey": "prompt_text",
+    "motionNodeId": "16",
+    "motionInputKey": "prompt_text",
+    "seedNodeId": "8",
+    "seedInputKey": "noise_seed",
+    "widthNodeId": "6",
+    "widthInputKey": "width",
+    "heightNodeId": "6",
+    "heightInputKey": "height",
+    "frameLengthNodeId": "6",
+    "frameLengthInputKey": "length"
+  },
+  "imageSlots": [
+    { "nodeId": "16", "inputKey": "picture_1", "role": "main", "required": false, "imageInputType": "image" },
+    { "nodeId": "16", "inputKey": "picture_2", "role": "character_reference", "required": false, "imageInputType": "image" },
+    { "nodeId": "16", "inputKey": "picture_3", "role": "character_reference", "required": false, "imageInputType": "image" },
+    { "nodeId": "16", "inputKey": "picture_4", "role": "character_reference", "required": false, "imageInputType": "image" },
+    { "nodeId": "16", "inputKey": "picture_5", "role": "scene", "required": false, "imageInputType": "image" },
+    { "nodeId": "16", "inputKey": "picture_6", "role": "location", "required": false, "imageInputType": "image" }
+  ],
+  "outputBindings": [
+    { "nodeId": "15", "role": "video_result", "kind": "video" }
+  ],
+  "notes": [
+    "第一阶段使用 14 steps 生成基础视频 latent；第二阶段使用 MiniMax H3 Latent Upscale Combined 放大 1.5 倍并细化 6 steps。",
+    "第二阶段使用 DisableNoise，避免把已放大的 latent 当作全新随机 latent。",
+    "audio_denoise=0，锁定第一阶段音频，避免重新采样造成杂音；如需音频重混，可在 ComfyUI 中改为 0.25–0.35。",
+    "该工作流需要 ComfyUI-Fantastic-MiniMaxH3-PromptBuilder 与 ComfyUI-MiniMaxH3_LatentUpscaler。"
+  ]
+}

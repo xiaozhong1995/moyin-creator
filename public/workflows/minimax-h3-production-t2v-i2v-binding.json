@@ -1,0 +1,33 @@
+{
+  "name": "MiniMax H3 T2V / I2V",
+  "version": "1.0.0",
+  "workflowFile": "minimax-h3-production-t2v-i2v.json",
+  "bindings": {
+    "imageNodeId": "6",
+    "imageInputKey": "first_frame",
+    "imageInputType": "image",
+    "mainImageRequired": false,
+    "endFrameNodeId": "6",
+    "endFrameInputKey": "last_frame",
+    "endFrameInputType": "image",
+    "positivePromptNodeId": "6",
+    "positivePromptInputKey": "prompt",
+    "motionNodeId": "6",
+    "motionInputKey": "prompt",
+    "seedNodeId": "8",
+    "seedInputKey": "noise_seed",
+    "widthNodeId": "6",
+    "widthInputKey": "width",
+    "heightNodeId": "6",
+    "heightInputKey": "height",
+    "frameLengthNodeId": "6",
+    "frameLengthInputKey": "length"
+  },
+  "imageSlots": [
+    { "nodeId": "6", "inputKey": "first_frame", "role": "main", "required": false },
+    { "nodeId": "6", "inputKey": "last_frame", "role": "end_frame", "required": false }
+  ],
+  "outputBindings": [
+    { "nodeId": "15", "role": "video_result", "kind": "video" }
+  ]
+}

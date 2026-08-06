@@ -29,6 +29,8 @@ import { useAPIConfigStore } from "@/stores/api-config-store";
 import { useMediaStore } from "@/stores/media-store";
 import { generateStoryboardImage, generateSceneVideos } from "@/lib/storyboard";
 import { getFeatureConfig } from "@/lib/ai/feature-router";
+import { isComfyUIImageBackend } from "@/lib/ai/image-generator";
+import { getWorkerBridge } from "@/lib/ai/worker-bridge";
 import { toast } from "sonner";
 
 export function DirectorView() {
@@ -87,9 +89,14 @@ export function DirectorView() {
   const isGenerating = useIsGenerating();
   const [storyboardProgress, setStoryboardProgress] = useState(0);
 
+  const handleCancelGeneration = useCallback(() => {
+    getWorkerBridge().cancel(activeProjectId || undefined);
+    cancelAll();
+  }, [activeProjectId, cancelAll]);
+
   // Check if required APIs are configured (check image generation feature)
   const imageGenConfig = getFeatureConfig('character_generation');
-  const hasRequiredApis = !!imageGenConfig?.apiKey;
+  const hasRequiredApis = isComfyUIImageBackend() || !!imageGenConfig?.apiKey;
 
   // Step definitions for navigation
   const STEPS = [
@@ -167,14 +174,15 @@ export function DirectorView() {
 
     try {
       // 从服务映射获取图片生成配置
+      const comfyui = isComfyUIImageBackend();
       const featureConfig = getFeatureConfig('character_generation');
-      if (!featureConfig) {
+      if (!comfyui && !featureConfig) {
         throw new Error('请先在设置中配置图片生成 API');
       }
-      const apiKey = featureConfig.apiKey;
-      const provider = featureConfig.platform as string;
-      const model = featureConfig.models[0]; // 获取第一个模型
-      const baseUrl = featureConfig.baseUrl;
+      const apiKey = featureConfig?.apiKey || '';
+      const provider = featureConfig?.platform as string || 'comfyui';
+      const model = featureConfig?.models?.[0] || '';
+      const baseUrl = featureConfig?.baseUrl;
       
       console.log('[DirectorView] Using image generation config:', { provider, model, baseUrl });
 
@@ -187,6 +195,7 @@ export function DirectorView() {
           styleTokens: config.styleTokens,
           characterDescriptions: config.characterDescriptions,
           characterReferenceImages: config.characterReferenceImages,
+          projectId: activeProjectId || undefined,
           apiKey,
           provider,
           model,
@@ -423,7 +432,7 @@ export function DirectorView() {
             {/* Cancel button */}
             <Button
               variant="destructive"
-              onClick={cancelAll}
+              onClick={handleCancelGeneration}
               className="w-full"
             >
               <Square className="h-4 w-4 mr-2" />
@@ -522,7 +531,7 @@ export function DirectorView() {
             {/* Cancel button */}
             <Button
               variant="destructive"
-              onClick={cancelAll}
+              onClick={handleCancelGeneration}
               className="w-full"
             >
               <Square className="h-4 w-4 mr-2" />

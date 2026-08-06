@@ -12,6 +12,7 @@ import { useState, useCallback } from "react";
 import { useScriptStore } from "@/stores/script-store";
 import { useCharacterLibraryStore, type Character, type CharacterVariation } from "@/stores/character-library-store";
 import { getFeatureConfig, getFeatureNotConfiguredMessage } from "@/lib/ai/feature-router";
+import { isComfyUIImageBackend } from "@/lib/ai/image-generator";
 import { generateShotImage, generateShotVideo, batchGenerateShotImages } from "@/lib/script/shot-generator";
 import type { Shot } from "@/types/script";
 import { Button } from "@/components/ui/button";
@@ -95,15 +96,16 @@ export function ShotList({ projectId, shots, styleId }: ShotListProps) {
 
   // Handle single shot image generation
   const handleGenerateImage = useCallback(async (shot: Shot) => {
+    const comfyui = isComfyUIImageBackend();
     const imageConfig = getFeatureConfig('character_generation');
-    if (!imageConfig) {
+    if (!comfyui && !imageConfig) {
       toast.error(getFeatureNotConfiguredMessage('character_generation'));
       return;
     }
-    const apiKey = imageConfig.apiKey;
-    const baseUrl = imageConfig.baseUrl?.replace(/\/+$/, '');
-    const model = imageConfig.models?.[0];
-    if (!apiKey || !baseUrl || !model) {
+    const apiKey = imageConfig?.apiKey || '';
+    const baseUrl = imageConfig?.baseUrl?.replace(/\/+$/, '') || '';
+    const model = imageConfig?.models?.[0] || '';
+    if (!comfyui && (!apiKey || !baseUrl || !model)) {
       toast.error(getFeatureNotConfiguredMessage('character_generation'));
       return;
     }
@@ -116,6 +118,7 @@ export function ShotList({ projectId, shots, styleId }: ShotListProps) {
       const imageUrl = await generateShotImage(
         shot,
         {
+          projectId,
           apiKey,
           baseUrl,
           model,
@@ -212,15 +215,16 @@ export function ShotList({ projectId, shots, styleId }: ShotListProps) {
       return;
     }
 
+    const comfyui = isComfyUIImageBackend();
     const imageConfig = getFeatureConfig('character_generation');
-    if (!imageConfig) {
+    if (!comfyui && !imageConfig) {
       toast.error(getFeatureNotConfiguredMessage('character_generation'));
       return;
     }
-    const apiKey = imageConfig.apiKey;
-    const baseUrl = imageConfig.baseUrl?.replace(/\/+$/, '');
-    const model = imageConfig.models?.[0];
-    if (!apiKey || !baseUrl || !model) {
+    const apiKey = imageConfig?.apiKey || '';
+    const baseUrl = imageConfig?.baseUrl?.replace(/\/+$/, '') || '';
+    const model = imageConfig?.models?.[0] || '';
+    if (!comfyui && (!apiKey || !baseUrl || !model)) {
       toast.error(getFeatureNotConfiguredMessage('character_generation'));
       return;
     }
@@ -236,6 +240,7 @@ export function ShotList({ projectId, shots, styleId }: ShotListProps) {
     await batchGenerateShotImages(
       pendingShots,
       {
+        projectId,
         apiKey,
         baseUrl,
         model,

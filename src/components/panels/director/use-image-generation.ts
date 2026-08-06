@@ -3,7 +3,7 @@
 // Commercial licensing available. See COMMERCIAL_LICENSE.md.
 import { useCharacterLibraryStore } from "@/stores/character-library-store";
 import { getFeatureConfig } from "@/lib/ai/feature-router";
-import { imageUrlToBase64, submitGridImageRequest } from "@/lib/ai/image-generator";
+import { imageUrlToBase64, isComfyUIImageBackend, submitGridImageRequest } from "@/lib/ai/image-generator";
 import { readImageAsBase64 } from "@/lib/image-storage";
 import type { SplitScene, ShotSizeType } from "@/stores/director-store";
 
@@ -95,25 +95,26 @@ export async function callImageGenerationApi(
   onProgress?: (progress: number) => void,
   signal?: AbortSignal,
 ): Promise<{ imageUrl: string; httpUrl: string }> {
+  const comfyui = isComfyUIImageBackend();
   const featureConfig = getImageApiConfig();
-  if (!featureConfig) {
+  if (!comfyui && !featureConfig) {
     throw new Error('请先在设置中配置图片生成服务映射');
   }
-  const platform = featureConfig.platform;
-  const model = featureConfig.models?.[0];
-  if (!model) {
+  const platform = featureConfig?.platform || 'comfyui';
+  const model = featureConfig?.models?.[0] || '';
+  if (!comfyui && !model) {
     throw new Error('请先在设置中配置图片生成模型');
   }
-  const apiKeyToUse = apiKey || featureConfig.keyManager?.getCurrentKey?.() || '';
-  if (!apiKeyToUse) {
+  const apiKeyToUse = apiKey || featureConfig?.keyManager?.getCurrentKey?.() || '';
+  if (!comfyui && !apiKeyToUse) {
     throw new Error('请先在设置中配置图片生成服务映射');
   }
-  const imageBaseUrl = featureConfig.baseUrl?.replace(/\/+$/, '');
-  if (!imageBaseUrl) {
+  const imageBaseUrl = featureConfig?.baseUrl?.replace(/\/+$/, '') || '';
+  if (!comfyui && !imageBaseUrl) {
     throw new Error('请先在设置中配置图片生成服务映射');
   }
   // Call image generation API with smart routing (auto-selects chat/completions or images/generations)
-  const imageKeyManager = featureConfig.keyManager;
+  const imageKeyManager = featureConfig?.keyManager;
   const apiResult = await submitGridImageRequest({
     model,
     prompt,

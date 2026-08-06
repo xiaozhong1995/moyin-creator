@@ -19,8 +19,19 @@ import { XgcClient, XgcClientError } from './xgc-client';
 import type { XgcAction, XgcDeployInput } from './xgc-client';
 import { getStorageBasePath, isSubdirectory } from './main';
 
-const ALLOWED_OUTPUT_EXTENSIONS = new Set(['mp4', 'webm', 'mov', 'gif', 'png', 'jpg', 'jpeg']);
-const ALLOWED_WORKFLOW_FILES = new Set(['ltx23-aniflow-shot-api.json', 'ltx23-aniflow-shot-binding.json']);
+const ALLOWED_OUTPUT_EXTENSIONS = new Set(['mp4', 'webm', 'mov', 'gif', 'png', 'jpg', 'jpeg', 'webp']);
+const ALLOWED_WORKFLOW_FILES = new Set([
+  'minimax-h3-production-t2v-i2v.json',
+  'minimax-h3-production-t2v-i2v-binding.json',
+  'minimax-h3-production-reference-t2v-upscale-canvas.json',
+  'minimax-h3-production-reference-t2v-upscale-dynamic-binding.json',
+  'ltx23-two-step.json',
+  'ltx23-two-step-binding.json',
+  'comfy-image-text-to-image.json',
+  'comfy-image-text-to-image-binding.json',
+  'comfy-image-reference.json',
+  'comfy-image-reference-binding.json',
+]);
 
 // ─────────────────────────────────────────────
 // Error serialization

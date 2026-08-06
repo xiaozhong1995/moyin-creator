@@ -122,6 +122,7 @@ export function CharacterGenerator({ character }: CharacterGeneratorProps) {
 
       // Generate character sheet using unified image-generator module
       const result = await generateCharacterImageAPI({
+        projectId: character.projectId || undefined,
         prompt: sheetPrompt,
         negativePrompt,
         aspectRatio: '1:1',

@@ -1458,7 +1458,7 @@
       },
       "title": "LTX 原生 Union Control LoRA（需安装 LTXVideo 节点）",
       "widgets_values": [
-        "ltxv/ltx2/ltx-2.3-22b-ic-lora-union-control-ref0.5.safetensors",
+        "ltx-2.3-22b-ic-lora-union-control-ref0.5.safetensors",
         1
       ]
     },

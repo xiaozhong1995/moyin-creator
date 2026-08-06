@@ -63,6 +63,18 @@ export async function reconcileJobs(projectId: string): Promise<ReconciliationRe
         results.push(result);
         continue;
       }
+
+      // An unknown job without a remote prompt ID never reached ComfyUI. It
+      // cannot be reconciled remotely and must not remain active forever.
+      if (job.status === 'unknown' && !job.remoteTaskId) {
+        const message = '任务在提交到 ComfyUI 前失败，请重新提交';
+        store.markFailed(job.id, 'COMFY_SUBMIT_FAILED', message, false);
+        result = { jobId: job.id, previousStatus: previous, newStatus: 'failed', message };
+        updated++;
+        results.push(result);
+        continue;
+      }
+
       const adapter = getAdapter(job.backend);
       const statusResult = await adapter.getStatus(job);
 

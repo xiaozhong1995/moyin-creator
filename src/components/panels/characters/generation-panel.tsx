@@ -413,6 +413,7 @@ export function GenerationPanel({ selectedCharacter, onCharacterCreated }: Gener
       }
 
       const result = await generateCharacterImageAPI({
+        projectId: activeProjectId || undefined,
         prompt,
         negativePrompt,
         aspectRatio: '1:1',

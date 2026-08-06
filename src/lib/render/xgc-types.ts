@@ -13,6 +13,23 @@ export const XGC_GPU_MODELS = [
 export const XGC_IMAGE_TYPES = ['public', 'community', 'private'] as const;
 export type XgcImageType = typeof XGC_IMAGE_TYPES[number];
 
+export const XGC_COMFYUI_PORT = 8188;
+
+/** XGPU web URLs encode the exposed container port in the hostname suffix. */
+export function normalizeXgcComfyUrl(value: string): string {
+  const input = value.trim();
+  if (!input) return input;
+
+  try {
+    const url = new URL(input);
+    if (!/\.container\.x-gpu\.com$/i.test(url.hostname)) return input;
+    url.hostname = url.hostname.replace(/-80(?=\.container\.x-gpu\.com$)/i, `-${XGC_COMFYUI_PORT}`);
+    return url.toString().replace(/\/$/, '') || input;
+  } catch {
+    return input;
+  }
+}
+
 export interface XgcAccount {
   identity: string;
   balance: number | null;

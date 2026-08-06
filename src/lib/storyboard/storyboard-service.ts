@@ -12,9 +12,10 @@ import { buildStoryboardPrompt, getDefaultNegativePrompt, type StoryboardPromptC
 import { calculateGrid, type AspectRatio, type Resolution, RESOLUTION_PRESETS } from './grid-calculator';
 import { retryOperation } from "@/lib/utils/retry";
 import { delay, RATE_LIMITS } from "@/lib/utils/rate-limiter";
-import { submitGridImageRequest } from '@/lib/ai/image-generator';
+import { isComfyUIImageBackend, submitGridImageRequest } from '@/lib/ai/image-generator';
 
 export interface StoryboardGenerationConfig {
+  projectId?: string;
   storyPrompt: string;
   sceneCount: number;
   aspectRatio: AspectRatio;
@@ -374,6 +375,7 @@ export async function generateStoryboardImage(
     styleTokens = [],
     characterDescriptions = [],
     apiKey,
+    projectId,
     provider = 'memefast',
     mockMode = false,
   } = config;
@@ -426,7 +428,7 @@ export async function generateStoryboardImage(
   }
 
   // Validate API key
-  if (!apiKey) {
+  if (!isComfyUIImageBackend() && !apiKey) {
     throw new Error('璇峰厛鍦ㄨ缃腑閰嶇疆 API Key');
   }
 
@@ -435,17 +437,19 @@ export async function generateStoryboardImage(
   // Submit image generation task with smart API format routing
   let result: { taskId?: string; imageUrl?: string; estimatedTime?: number };
 
-  const baseUrl = config.baseUrl?.replace(/\/+$/, '');
-  if (!baseUrl) {
+  const baseUrl = config.baseUrl?.replace(/\/+$/, '') || '';
+  if (!isComfyUIImageBackend() && !baseUrl) {
     throw new Error('璇峰厛鍦ㄨ缃腑閰嶇疆鍥剧墖鐢熸垚鏈嶅姟鏄犲皠');
   }
-  const model = config.model;
-  if (!model) {
+  const model = config.model || '';
+  if (!isComfyUIImageBackend() && !model) {
     throw new Error('璇峰厛鍦ㄨ缃腑閰嶇疆鍥剧墖鐢熸垚妯″瀷');
   }
 
   // Use submitGridImageRequest for smart routing (auto-detects chat/completions vs images/generations)
   const apiResult = await submitGridImageRequest({
+    projectId,
+    imageType: 'image',
     model,
     prompt,
     apiKey,

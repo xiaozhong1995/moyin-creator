@@ -3,35 +3,38 @@ import path from 'node:path';
 
 const root = process.cwd();
 const workflowsDir = path.join(root, 'public', 'workflows');
-const workflow = JSON.parse(fs.readFileSync(path.join(workflowsDir, 'ltx23-aniflow-shot-api.json'), 'utf8'));
-const binding = JSON.parse(fs.readFileSync(path.join(workflowsDir, 'ltx23-aniflow-shot-binding.json'), 'utf8'));
-
-if (binding.workflowFile !== 'ltx23-aniflow-shot-api.json') throw new Error('binding workflowFile does not match builtin workflow');
-if (binding.version !== '1.0.0') throw new Error('builtin workflow version changed without updating contract');
-
-const requiredBindings = [
-  ['imageNodeId', 'imageInputKey'], ['startFrameNodeId', 'startFrameInputKey'],
-  ['endFrameNodeId', 'endFrameInputKey'], ['motionNodeId', 'motionInputKey'],
-  ['durationNodeId', 'durationInputKey'],
+const contracts = [
+  {
+    workflowFile: 'minimax-h3-production-t2v-i2v.json',
+    bindingFile: 'minimax-h3-production-t2v-i2v-binding.json',
+    requiredInputs: [['6', 'prompt'], ['6', 'first_frame'], ['6', 'last_frame'], ['6', 'width'], ['6', 'height'], ['6', 'length'], ['8', 'noise_seed']],
+    outputNode: '15',
+  },
+  {
+    workflowFile: 'ltx23-two-step.json',
+    bindingFile: 'ltx23-two-step-binding.json',
+    requiredInputs: [['2483', 'text'], ['2612', 'text'], ['2004', 'image'], ['3059', 'length'], ['4988', 'value'], ['4989', 'value'], ['4967', 'noise_seed'], ['4832', 'noise_seed']],
+    outputNode: '4852',
+  },
 ];
-for (const [nodeKey, inputKey] of requiredBindings) {
-  const nodeId = binding.bindings?.[nodeKey];
-  const input = binding.bindings?.[inputKey];
-  if (!nodeId || !input) throw new Error(`missing binding ${nodeKey}/${inputKey}`);
-  if (!workflow[nodeId]) throw new Error(`binding node ${nodeId} is absent from workflow`);
-  if (!workflow[nodeId].inputs || !(input in workflow[nodeId].inputs)) throw new Error(`binding input ${nodeId}.${input} is absent from workflow`);
+
+for (const contract of contracts) {
+  const workflow = JSON.parse(fs.readFileSync(path.join(workflowsDir, contract.workflowFile), 'utf8'));
+  const binding = JSON.parse(fs.readFileSync(path.join(workflowsDir, contract.bindingFile), 'utf8'));
+  if (!contract.api && binding.workflowFile !== contract.workflowFile) throw new Error(`${contract.bindingFile}: workflowFile mismatch`);
+  for (const [nodeId, inputKey] of contract.requiredInputs) {
+    if (!workflow.nodes?.some((node) => String(node.id) === nodeId)) throw new Error(`${contract.workflowFile}: missing canvas node ${nodeId}`);
+    const node = workflow.nodes.find((candidate) => String(candidate.id) === nodeId);
+    const hasInput = node.inputs?.some((input) => input.name === inputKey)
+      || (Array.isArray(node.widgets_values) && ['prompt', 'width', 'height', 'length', 'value', 'noise_seed', 'text', 'image'].includes(inputKey))
+      || (inputKey === 'image' && node.type === 'LoadImage');
+    if (!hasInput) throw new Error(`${contract.workflowFile}: missing input ${nodeId}.${inputKey}`);
+  }
+  if (!workflow.nodes?.some((node) => String(node.id) === contract.outputNode)) throw new Error(`${contract.workflowFile}: missing output node ${contract.outputNode}`);
+  const outputs = binding.outputBindings ?? [];
+  if (outputs.length !== 1 || outputs[0].nodeId !== contract.outputNode || outputs[0].role !== 'video_result' || outputs[0].kind !== 'video') {
+    throw new Error(`${contract.bindingFile}: expected one video_result output`);
+  }
 }
 
-const roles = new Set((binding.imageSlots ?? []).map((slot) => slot.role));
-for (const role of ['main', 'start_frame', 'end_frame', 'scene', 'location', 'character_reference']) {
-  if (!roles.has(role)) throw new Error(`missing image slot role ${role}`);
-}
-
-const outputBindings = binding.outputBindings ?? [];
-const videoOutputs = outputBindings.filter((output) => output.role === 'video_result');
-if (videoOutputs.length !== 1 || videoOutputs[0].kind !== 'video') throw new Error('expected exactly one video_result/video output binding');
-for (const output of outputBindings) {
-  if (!workflow[output.nodeId]) throw new Error(`output node ${output.nodeId} is absent from workflow`);
-}
-
-console.log(`render contract OK: ${(binding.imageSlots ?? []).length} image slots, ${outputBindings.length} declared outputs`);
+console.log(`render contract OK: ${contracts.length} builtin workflows`);

@@ -21,7 +21,7 @@ import {
 import { useMediaStore } from "@/stores/media-store";
 import { useProjectStore } from "@/stores/project-store";
 import { getFeatureConfig, getFeatureNotConfiguredMessage } from "@/lib/ai/feature-router";
-import { submitGridImageRequest } from "@/lib/ai/image-generator";
+import { isComfyUIImageBackend, submitGridImageRequest } from "@/lib/ai/image-generator";
 import { readImageAsBase64, saveImageToLocal } from "@/lib/image-storage";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -186,8 +186,9 @@ export function WardrobeModal({ character, open, onOpenChange }: WardrobeModalPr
 
   // ---- Generate Variation Image ----
   const handleGenerateVariation = async (variation: CharacterVariation) => {
+    const comfyui = isComfyUIImageBackend();
     const featureConfig = getFeatureConfig('character_generation');
-    if (!featureConfig) {
+    if (!comfyui && !featureConfig) {
       toast.error(getFeatureNotConfiguredMessage('character_generation'));
       return;
     }
@@ -663,14 +664,15 @@ const WARDROBE_SHEET_ELEMENTS = [
 async function generateVariationImage(params: {
   character: Character;
   variation: CharacterVariation;
-  featureConfig: ReturnType<typeof getFeatureConfig> & {};
+  featureConfig: ReturnType<typeof getFeatureConfig>;
 }): Promise<string> {
   const { character, variation, featureConfig } = params;
-  const apiKey = featureConfig.apiKey;
-  const model = featureConfig.models?.[0];
-  const baseUrl = featureConfig.baseUrl?.replace(/\/+$/, '');
+  const comfyui = isComfyUIImageBackend();
+  const apiKey = featureConfig?.apiKey || '';
+  const model = featureConfig?.models?.[0] || '';
+  const baseUrl = featureConfig?.baseUrl?.replace(/\/+$/, '') || '';
 
-  if (!model || !baseUrl) {
+  if (!comfyui && (!model || !baseUrl)) {
     throw new Error('图片生成服务未正确配置（缺少模型或 Base URL）');
   }
 
@@ -762,6 +764,8 @@ async function generateVariationImage(params: {
   // ---- Call API via unified image generator ----
   // Use 1:1 aspect ratio to match base character sheet format
   const result = await submitGridImageRequest({
+    projectId: character.projectId || undefined,
+    imageType: 'character',
     model,
     prompt,
     apiKey,
@@ -769,6 +773,7 @@ async function generateVariationImage(params: {
     aspectRatio: '1:1',
     resolution: '2K',
     referenceImages: referenceImages.length > 0 ? referenceImages : undefined,
+    keyManager: featureConfig?.keyManager,
   });
 
   // Direct result

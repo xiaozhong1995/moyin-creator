@@ -143,6 +143,11 @@ export interface GenerationConfig {
   imageProvider: 'memefast' | 'mock';
   videoProvider: 'memefast' | 'mock';
   chatProvider: 'memefast' | 'openai' | 'mock';
+
+  /** Explicit image backend selection; omitted legacy configs use Provider API. */
+  imageBackend?: 'provider_api' | 'comfyui';
+  /** Project identity used when an image request is delegated to the main thread. */
+  projectId?: string;
 }
 
 // ==================== API Types ====================

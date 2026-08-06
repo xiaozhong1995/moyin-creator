@@ -1,0 +1,12 @@
+{
+  "version": "1.0.0",
+  "bindings": {
+    "imageNodeId": "4", "imageInputKey": "image", "imageInputType": "filename", "mainImageRequired": true,
+    "positivePromptNodeId": "2", "positivePromptInputKey": "text",
+    "negativePromptNodeId": "3", "negativePromptInputKey": "text",
+    "widthNodeId": "5", "widthInputKey": "width",
+    "heightNodeId": "5", "heightInputKey": "height",
+    "seedNodeId": "7", "seedInputKey": "seed"
+  },
+  "outputBindings": [{ "nodeId": "9", "role": "image_result", "kind": "image" }]
+}

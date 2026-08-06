@@ -11,11 +11,13 @@ import { nanoid } from 'nanoid';
 import type { GenerationJob, AssetRecord, AssetRole } from '@/lib/render/types';
 import type { RenderBackendAdapter, RenderRequest, SubmitResult, JobStatusResult } from './provider-adapter';
 import { useWorkflowStore } from '@/stores/workflow-store';
-import { buildComfyWorkflow, preflightWorkflow } from '@/lib/render/comfy-workflow-builder';
+import { buildComfyWorkflow, normalizeComfyWorkflowCompatibility, preflightWorkflow } from '@/lib/render/comfy-workflow-builder';
 import { createAssetRecord } from '@/lib/render/asset-resolver';
 import { getAbsoluteImagePath, saveImageToLocal } from '@/lib/image-storage';
 import { createCharacterReferenceGrid } from '@/lib/render/character-reference-grid';
-import type { DirectorImageInput } from '@/lib/render/director-render-input';
+import type { DirectorImageInput, DirectorReferenceMedia } from '@/lib/render/director-render-input';
+import type { WorkflowTemplate } from '@/lib/render/workflow-template';
+import { normalizeXgcComfyUrl } from '@/lib/render/xgc-types';
 
 function getRenderAPI() {
   if (typeof window === 'undefined' || !window.renderAPI) {
@@ -27,7 +29,73 @@ function getRenderAPI() {
 function getInstanceUrl(parameters: Record<string, unknown>): string {
   const url = parameters.instanceUrl as string | undefined;
   if (!url) throw new Error('instanceUrl is required in job parameters for ComfyUI backend');
-  return url;
+  return normalizeXgcComfyUrl(url);
+}
+
+function getJobInstanceUrl(job: GenerationJob): string | undefined {
+  const url = job.parameters.instanceUrl as string | undefined;
+  if (url) return normalizeXgcComfyUrl(url);
+  // Older jobs persisted the URL itself in instanceId. Keep those jobs
+  // pollable and archivable after upgrading to instance IDs.
+  return job.instanceId?.startsWith('http://') || job.instanceId?.startsWith('https://')
+    ? normalizeXgcComfyUrl(job.instanceId)
+    : undefined;
+}
+
+function workflowDimensions(workflowId: string, parameters: Record<string, unknown>): { width: number; height: number } {
+  if (typeof parameters.width === 'number' && typeof parameters.height === 'number') {
+    return { width: parameters.width, height: parameters.height };
+  }
+  const portrait = parameters.aspectRatio === '9:16';
+  if (workflowId.startsWith('comfy-image-')) return portrait ? { width: 720, height: 1280 } : { width: 1024, height: 1024 };
+  if (workflowId.includes('minimax')) return portrait ? { width: 768, height: 1344 } : { width: 1344, height: 768 };
+  return portrait ? { width: 544, height: 960 } : { width: 960, height: 544 };
+}
+
+function supportedImageParameters(
+  template: WorkflowTemplate,
+  parameters: Record<string, unknown>,
+): {
+  mainImage?: string;
+  startFrame?: string;
+  endFrame?: string;
+  characterReferences: string[];
+  sceneReferences: string[];
+  locationReferences: string[];
+} {
+  const values = {
+    mainImage: parameters.mainImageUri ?? parameters.mainImageFilename,
+    startFrame: parameters.startFrameUri ?? parameters.startFrameFilename,
+    endFrame: parameters.endFrameUri ?? parameters.endFrameFilename,
+  };
+  const primaryImage = !template.binding.startFrame
+    ? (values.startFrame ?? values.mainImage)
+    : values.mainImage;
+  return {
+    mainImage: template.capabilities.mainImage && template.binding.mainImage ? primaryImage as string | undefined : undefined,
+    startFrame: template.capabilities.startFrame && template.binding.startFrame ? values.startFrame as string | undefined : undefined,
+    endFrame: template.capabilities.endFrame && template.binding.endFrame ? values.endFrame as string | undefined : undefined,
+    characterReferences: template.capabilities.characterReference
+      ? ((parameters.characterReferenceUris as string[] | undefined) ?? (parameters.characterReferenceFilenames as string[] | undefined) ?? []).slice(0, template.binding.characterReferences?.length ?? 0)
+      : [],
+    sceneReferences: template.capabilities.sceneReference
+      ? ((parameters.sceneReferenceUris as string[] | undefined) ?? (parameters.sceneReferenceFilenames as string[] | undefined) ?? []).slice(0, template.binding.sceneReferences?.length ?? 0)
+      : [],
+    locationReferences: template.capabilities.locationReference
+      ? ((parameters.locationReferenceUris as string[] | undefined) ?? (parameters.locationReferenceFilenames as string[] | undefined) ?? []).slice(0, template.binding.locationReferences?.length ?? 0)
+      : [],
+  };
+}
+
+function supportedRequiredImageRoles(
+  template: WorkflowTemplate,
+  parameters: Record<string, unknown>,
+): Array<'main' | 'startFrame' | 'endFrame'> {
+  return [
+    ...(template.capabilities.mainImage && template.capabilities.mainImageRequired !== false && template.binding.mainImage ? ['main' as const] : []),
+    ...(template.capabilities.startFrame && template.binding.startFrame && parameters.startFrameRequired ? ['startFrame' as const] : []),
+    ...(template.capabilities.endFrame && template.binding.endFrame && parameters.endFrameRequired ? ['endFrame' as const] : []),
+  ];
 }
 
 const ALLOWED_OUTPUT_EXTENSIONS = new Set(['mp4', 'webm', 'mov', 'gif', 'png', 'jpg', 'jpeg', 'webp', 'mp3', 'wav', 'm4a', 'aac', 'srt', 'vtt']);
@@ -72,6 +140,7 @@ async function resolveComfyImageFilename(
       unknownOutcome: err?.unknownOutcome ?? false,
     });
   }
+  console.info('[comfyui-adapter] image uploaded', { instanceUrl, localPath, filename: result.data.filename });
   return result.data.filename;
 }
 
@@ -124,18 +193,15 @@ export class ComfyUIAdapter implements RenderBackendAdapter {
     if (!template) {
       throw new Error(`Workflow template "${input.workflowId}" not found`);
     }
+    const supported = supportedImageParameters(template, input.parameters);
     const preflight = preflightWorkflow(template, {
-      mainImageFilename: (input.parameters.mainImageUri ?? input.parameters.mainImageFilename) as string | undefined,
-      startFrameFilename: (input.parameters.startFrameUri ?? input.parameters.startFrameFilename) as string | undefined,
-      endFrameFilename: (input.parameters.endFrameUri ?? input.parameters.endFrameFilename) as string | undefined,
-      sceneReferenceFilenames: input.parameters.sceneReferenceUris as string[] | undefined,
-      locationReferenceFilenames: input.parameters.locationReferenceUris as string[] | undefined,
-      characterReferenceFilenames: input.parameters.characterReferenceUris as string[] | undefined,
-      requiredImageRoles: [
-        'main',
-        ...(input.parameters.startFrameRequired ? ['startFrame' as const] : []),
-        ...(input.parameters.endFrameRequired ? ['endFrame' as const] : []),
-      ],
+      mainImageFilename: supported.mainImage,
+      startFrameFilename: supported.startFrame,
+      endFrameFilename: supported.endFrame,
+      sceneReferenceFilenames: supported.sceneReferences,
+      locationReferenceFilenames: supported.locationReferences,
+      characterReferenceFilenames: supported.characterReferences,
+      requiredImageRoles: supportedRequiredImageRoles(template, input.parameters),
     });
     if (!preflight.ok) {
       throw new Error(`Workflow validation failed: ${preflight.errors.join(', ')}`);
@@ -152,19 +218,27 @@ export class ComfyUIAdapter implements RenderBackendAdapter {
 
     // Upload any local image files to the ComfyUI instance before building the workflow —
     // LoadImage nodes reference filenames already present in Comfy's input folder.
-    const mainInput = input.parameters.mainImageUri as string | undefined ?? input.parameters.mainImageFilename as string | undefined;
-    const startInput = input.parameters.startFrameUri as string | undefined ?? input.parameters.startFrameFilename as string | undefined;
-    const endInput = input.parameters.endFrameUri as string | undefined ?? input.parameters.endFrameFilename as string | undefined;
-    const characterReferenceInputs = (input.parameters.characterReferenceInputs as DirectorImageInput[] | undefined) ?? [];
+    const supported = supportedImageParameters(template, input.parameters);
+    const referenceMedia = template.capabilities.referenceMedia
+      ? ((input.parameters.referenceMedia as DirectorReferenceMedia[] | undefined) ?? [])
+      : [];
+    const mediaFiles = referenceMedia.map((item) => item.uri);
+    const mainInput = supported.mainImage;
+    const startInput = supported.startFrame;
+    const endInput = supported.endFrame;
+    const characterReferenceInputs = template.capabilities.characterReference
+      ? ((input.parameters.characterReferenceInputs as DirectorImageInput[] | undefined) ?? []).slice(0, template.binding.characterReferences?.length ?? 0)
+      : [];
     const characterInputs = characterReferenceInputs.length > 0
       ? characterReferenceInputs.map((item) => item.uri)
-      : (input.parameters.characterReferenceUris as string[] | undefined) ?? (input.parameters.characterReferenceFilenames as string[] | undefined) ?? [];
+      : supported.characterReferences;
     if (characterInputs.length > 4) {
       throw Object.assign(new Error('ComfyUI character reference contract allows at most 4 references'), {
         code: 'COMFY_INPUT_INVALID', retryable: false, unknownOutcome: false,
       });
     }
-    const characterGrid = characterInputs.length > 1
+    const preserveH3ReferenceImages = input.workflowId.includes('minimax-h3-production-reference');
+    const characterGrid = !preserveH3ReferenceImages && characterInputs.length > 1
       ? await createCharacterReferenceGrid(
         characterReferenceInputs.length > 0
           ? characterReferenceInputs
@@ -173,9 +247,9 @@ export class ComfyUIAdapter implements RenderBackendAdapter {
       )
       : undefined;
     const effectiveCharacterInputs = characterGrid ? [characterGrid.uri] : characterInputs;
-    const sceneInputs = (input.parameters.sceneReferenceUris as string[] | undefined) ?? (input.parameters.sceneReferenceFilenames as string[] | undefined) ?? [];
-    const locationInputs = (input.parameters.locationReferenceUris as string[] | undefined) ?? (input.parameters.locationReferenceFilenames as string[] | undefined) ?? [];
-    const allInputs = [mainInput, startInput, endInput, ...effectiveCharacterInputs, ...sceneInputs, ...locationInputs];
+    const sceneInputs = supported.sceneReferences;
+    const locationInputs = supported.locationReferences;
+    const allInputs = [mainInput, startInput, endInput, ...effectiveCharacterInputs, ...sceneInputs, ...locationInputs, ...mediaFiles];
     const allFilenames = await mapWithConcurrency(allInputs, 4, (value) => resolveCachedComfyImageFilename(api, instanceUrl, value));
     let offset = 0;
     const mainImageFilename = allFilenames[offset++];
@@ -186,25 +260,40 @@ export class ComfyUIAdapter implements RenderBackendAdapter {
     const sceneReferenceFilenames = allFilenames.slice(offset, offset + sceneInputs.length).filter((value): value is string => Boolean(value));
     offset += sceneInputs.length;
     const locationReferenceFilenames = allFilenames.slice(offset, offset + locationInputs.length).filter((value): value is string => Boolean(value));
+    offset += locationInputs.length;
+    const referenceMediaFiles = allFilenames.slice(offset, offset + mediaFiles.length).filter((value): value is string => Boolean(value));
+    const effectiveReferenceMedia = mainImageFilename && mainInput && !referenceMedia.some((item) => item.uri === mainInput)
+      ? [{ kind: 'picture' as const, uri: mainInput, name: '当前分镜主图', source: 'explicit' as const }, ...referenceMedia]
+      : referenceMedia;
+    const effectiveReferenceMediaFiles = mainImageFilename && mainInput && !referenceMedia.some((item) => item.uri === mainInput)
+      ? [mainImageFilename, ...referenceMediaFiles]
+      : referenceMediaFiles;
+
+    // Imported I2V workflows may expose only one image socket. For a
+    // continuity shot, the previous shot's tail frame is the correct image
+    // for that socket; independent shots keep their main image.
+    const effectiveMainImageFilename = !template.binding.startFrame && startFrameFilename
+      ? startFrameFilename
+      : mainImageFilename;
 
     // Build the workflow with injected parameters
     const buildResult = buildComfyWorkflow(template, {
-      mainImageFilename,
+      mainImageFilename: effectiveMainImageFilename,
       startFrameFilename,
       endFrameFilename,
       characterReferenceFilenames,
       sceneReferenceFilenames,
       locationReferenceFilenames,
-      requiredImageRoles: [
-        'main',
-        ...(input.parameters.startFrameRequired ? ['startFrame' as const] : []),
-        ...(input.parameters.endFrameRequired ? ['endFrame' as const] : []),
-      ],
+      referenceMedia: effectiveReferenceMedia,
+      referenceMediaFiles: effectiveReferenceMediaFiles,
+      requiredImageRoles: supportedRequiredImageRoles(template, input.parameters),
       seed: input.parameters.seed as number | undefined,
       motionPrompt: input.prompt,
       positivePrompt: input.prompt,
       negativePrompt: input.negativePrompt,
       durationSeconds: input.parameters.durationSeconds as number | undefined,
+      ...workflowDimensions(input.workflowId, input.parameters),
+      frameRate: 24,
     });
 
     if (!buildResult.validation.valid || buildResult.report.errors.length > 0) {
@@ -213,7 +302,9 @@ export class ComfyUIAdapter implements RenderBackendAdapter {
       });
     }
 
-    const result = await api.submitComfyWorkflow({ instanceUrl, workflowJson: buildResult.workflowJson });
+    const workflowJson = normalizeComfyWorkflowCompatibility(buildResult.workflowJson);
+    console.info('[comfyui-adapter] submitting workflow', { instanceUrl, workflowId: input.workflowId, imageCount: allFilenames.filter(Boolean).length });
+    const result = await api.submitComfyWorkflow({ instanceUrl, workflowJson });
     if (!result.success || !result.data) {
       const err = result.error;
       throw Object.assign(new Error(err?.message ?? 'Submission failed'), {
@@ -230,7 +321,7 @@ export class ComfyUIAdapter implements RenderBackendAdapter {
     if (!job.remoteTaskId) return { status: 'unknown', unknownOutcome: true };
 
     const api = getRenderAPI();
-    const instanceUrl = job.instanceId ?? (job.parameters.instanceUrl as string);
+    const instanceUrl = getJobInstanceUrl(job);
     if (!instanceUrl) return { status: 'unknown', unknownOutcome: true };
 
     const result = await api.getComfyTaskStatus({ instanceUrl, promptId: job.remoteTaskId });
@@ -263,7 +354,9 @@ export class ComfyUIAdapter implements RenderBackendAdapter {
           viewUrl: output.viewUrl,
           role: (() => {
             const bindingRole = templateOutputBindings(job.workflowId).find((binding) => binding.nodeId === output.nodeId)?.role;
-            return bindingRole ?? (output.type === 'video' || /\.(mp4|webm|mov|gif)$/i.test(output.filename) ? 'video_result' : 'custom');
+            if (bindingRole) return bindingRole;
+            if (job.type === 'image' || job.type === 'character' || job.type === 'scene') return 'image_result';
+            return output.type === 'video' || /\.(mp4|webm|mov|gif)$/i.test(output.filename) ? 'video_result' : 'custom';
           })() as AssetRole,
         })),
       };
@@ -279,7 +372,7 @@ export class ComfyUIAdapter implements RenderBackendAdapter {
   async cancel(job: GenerationJob): Promise<void> {
     if (!job.remoteTaskId) return;
     const api = getRenderAPI();
-    const instanceUrl = job.instanceId ?? (job.parameters.instanceUrl as string);
+    const instanceUrl = getJobInstanceUrl(job);
     if (!instanceUrl) return;
     await api.cancelRenderJob({ instanceUrl, promptId: job.remoteTaskId });
   }
@@ -287,7 +380,7 @@ export class ComfyUIAdapter implements RenderBackendAdapter {
   async downloadOutputs(job: GenerationJob): Promise<AssetRecord[]> {
     if (!job.remoteTaskId) return [];
     const api = getRenderAPI();
-    const instanceUrl = job.instanceId ?? (job.parameters.instanceUrl as string);
+    const instanceUrl = getJobInstanceUrl(job);
     if (!instanceUrl) return [];
 
     const statusResult = await api.getComfyTaskStatus({ instanceUrl, promptId: job.remoteTaskId });
@@ -331,8 +424,19 @@ export class ComfyUIAdapter implements RenderBackendAdapter {
         });
       }
     }
+    const imageOutputs = declaredOutputs.filter((output) => {
+      const binding = outputBindings.find((candidate) => candidate.nodeId === output.nodeId);
+      return binding
+        ? binding.role === 'image_result'
+        : /\.(png|jpg|jpeg|webp)$/i.test(output.filename);
+    });
     if (job.type === 'video' && videoOutputs.length !== 1) {
       throw Object.assign(new Error(`ComfyUI video output contract violated: expected exactly one video_result, got ${videoOutputs.length}`), {
+        code: 'COMFY_OUTPUT_MISSING', retryable: false, unknownOutcome: false,
+      });
+    }
+    if (['image', 'character', 'scene'].includes(job.type) && imageOutputs.length !== 1) {
+      throw Object.assign(new Error(`ComfyUI image output contract violated: expected exactly one image_result, got ${imageOutputs.length}`), {
         code: 'COMFY_OUTPUT_MISSING', retryable: false, unknownOutcome: false,
       });
     }
@@ -368,7 +472,9 @@ export class ComfyUIAdapter implements RenderBackendAdapter {
         id: nanoid(),
         projectId: job.projectId,
         kind,
-        role: (binding?.role as AssetRole | undefined) ?? (videoOutputs.includes(output) ? 'video_result' : 'custom'),
+        role: binding?.role === 'image_result'
+          ? (job.type === 'character' ? 'character_reference' : job.type === 'scene' ? 'scene_reference' : 'main_image')
+          : (binding?.role as AssetRole | undefined) ?? (imageOutputs.includes(output) ? 'main_image' : videoOutputs.includes(output) ? 'video_result' : 'custom'),
         name: downloadResult.data.filename,
         uri: downloadResult.data.localPath,
         sourceJobId: job.id,

@@ -12,7 +12,7 @@ import { persist, createJSONStorage } from 'zustand/middleware';
 import { nanoid } from 'nanoid';
 import type { WorkflowBindingMetadata, WorkflowTemplate } from '@/lib/render/workflow-template';
 import { validateWorkflowTemplate, parseAniflowBindingJson, capabilitiesFromBinding } from '@/lib/render/workflow-template';
-import { convertComfyCanvasToApi, inferComfyApiBindingWithMetadata, isComfyApiWorkflow, isComfyCanvasWorkflow } from '@/lib/render/comfy-workflow-converter';
+import { applyBuiltinVideoEnhancements, convertComfyCanvasToApi, inferComfyApiBindingWithMetadata, isComfyApiWorkflow, isComfyCanvasWorkflow } from '@/lib/render/comfy-workflow-converter';
 
 // ─────────────────────────────────────────────
 // Builtin template manifest (loaded from /public/workflows)
@@ -30,62 +30,74 @@ export interface WorkflowManifestEntry {
   sourceFile: string;
 }
 
-/** Default render workflow: image-to-video with a first-frame image and prompt. */
-export const DEFAULT_WORKFLOW_ID = 'ltx23-aniflow-shot-canvas-only-first';
+/** Default render workflow: the two-pass LTX video workflow. */
+export const DEFAULT_WORKFLOW_ID = 'ltx23-two-step';
 
-const CANVAS_WORKFLOW_FILES = [
-  'ltx23-aniflow-shot-canvas.json',
-  'ltx23-aniflow-shot-canvas-only-main-image.json',
-  'ltx23-aniflow-shot-canvas-only-first.json',
-  'ltx23-aniflow-shot-canvas-only-last.json',
-  'ltx23-aniflow-shot-canvas-only-first-last.json',
-  'ltx23-aniflow-shot-canvas-first-main.json',
-  'ltx23-aniflow-shot-canvas-last-main.json',
-  'ltx23-aniflow-shot-canvas-first-last-main.json',
-  'ltx23-aniflow-shot-canvas-main-scene.json',
-  'ltx23-aniflow-shot-canvas-first-last-main-scene.json',
-  'ltx23-aniflow-shot-canvas-first-main-position.json',
-  'ltx23-aniflow-shot-canvas-first-last-position.json',
-  'ltx23-aniflow-shot-canvas-first-last-main-position.json',
-  'ltx23-aniflow-shot-canvas-ltx-union-control.json',
-  'ltx23-aniflow-shot-canvas-two-guide.json',
-].map((workflowFile): WorkflowManifestEntry => ({
-  id: workflowFile.replace(/\.json$/, ''),
-  name: ({
-    'ltx23-aniflow-shot-canvas.json': 'LTX-2.3 多图参考',
-    'ltx23-aniflow-shot-canvas-only-main-image.json': 'LTX-2.3 主图',
-    'ltx23-aniflow-shot-canvas-only-first.json': 'LTX-2.3 首帧',
-    'ltx23-aniflow-shot-canvas-only-last.json': 'LTX-2.3 尾帧',
-    'ltx23-aniflow-shot-canvas-only-first-last.json': 'LTX-2.3 首帧 + 尾帧',
-    'ltx23-aniflow-shot-canvas-first-main.json': 'LTX-2.3 首帧 + 主图',
-    'ltx23-aniflow-shot-canvas-last-main.json': 'LTX-2.3 尾帧 + 主图',
-    'ltx23-aniflow-shot-canvas-first-last-main.json': 'LTX-2.3 首帧 + 尾帧 + 主图',
-    'ltx23-aniflow-shot-canvas-main-scene.json': 'LTX-2.3 主图 + 场景参考',
-    'ltx23-aniflow-shot-canvas-first-last-main-scene.json': 'LTX-2.3 首帧 + 尾帧 + 主图 + 场景参考',
-    'ltx23-aniflow-shot-canvas-first-main-position.json': 'LTX-2.3 首帧 + 主图 + 位置参考',
-    'ltx23-aniflow-shot-canvas-first-last-position.json': 'LTX-2.3 首帧 + 尾帧 + 位置参考',
-    'ltx23-aniflow-shot-canvas-first-last-main-position.json': 'LTX-2.3 首帧 + 尾帧 + 主图 + 位置参考',
-    'ltx23-aniflow-shot-canvas-ltx-union-control.json': 'LTX-2.3 首帧 + 尾帧 + 主图 + 场景 + 位置',
-    'ltx23-aniflow-shot-canvas-two-guide.json': 'LTX-2.3 首帧 + 尾帧双引导',
-  } as Record<string, string>)[workflowFile] ?? 'LTX-2.3 多图画布工作流',
-  version: '1.0.0',
-  workflowFile,
-  licenseStatus: 'pending',
-  sourceFile: workflowFile,
-}));
-
-/** Builtin templates sourced from AniFlow (license pending confirmation) */
+/** Builtin workflows supplied by the application. */
 export const BUILTIN_WORKFLOW_MANIFEST: WorkflowManifestEntry[] = [
   {
-    id: 'ltx23-aniflow-shot-api',
-    name: 'LTX-2.3 API 多图参考',
+    id: 'minimax-h3-production-t2v-i2v',
+    name: 'MiniMax H3 T2V / I2V',
     version: '1.0.0',
-    workflowFile: 'ltx23-aniflow-shot-api.json',
-    bindingFile: 'ltx23-aniflow-shot-binding.json',
+    workflowFile: 'minimax-h3-production-t2v-i2v.json',
+    bindingFile: 'minimax-h3-production-t2v-i2v-binding.json',
     licenseStatus: 'pending',
-    sourceFile: 'ltx23-aniflow-shot-api.json',
+    sourceFile: 'minimax-h3-production-t2v-i2v.json',
   },
-  ...CANVAS_WORKFLOW_FILES,
+  {
+    id: 'minimax-h3-production-reference-t2v',
+    name: 'MiniMax H3 多图参考生视频',
+    version: '1.0.0',
+    workflowFile: 'minimax-h3-production-reference-t2v.json',
+    bindingFile: 'minimax-h3-production-reference-t2v-binding.json',
+    licenseStatus: 'pending',
+    sourceFile: 'minimax-h3-production-reference-t2v.json',
+  },
+  {
+    id: 'minimax-h3-production-reference-t2v-upscale',
+    name: 'MiniMax H3 多图参考生视频（两阶段放大）',
+    version: '1.0.0',
+    workflowFile: 'minimax-h3-production-reference-t2v-upscale.json',
+    bindingFile: 'minimax-h3-production-reference-t2v-upscale-binding.json',
+    licenseStatus: 'pending',
+    sourceFile: 'minimax-h3-production-reference-t2v-upscale.json',
+  },
+  {
+    id: 'minimax-h3-production-reference-t2v-upscale-canvas',
+    name: 'MiniMax H3 多模态参考生视频（动态媒体）',
+    version: '1.0.0',
+    workflowFile: 'minimax-h3-production-reference-t2v-upscale-canvas.json',
+    bindingFile: 'minimax-h3-production-reference-t2v-upscale-dynamic-binding.json',
+    licenseStatus: 'pending',
+    sourceFile: 'minimax-h3-production-reference-t2v-upscale-canvas.json',
+  },
+  {
+    id: 'ltx23-two-step',
+    name: 'LTX-2.3 两步高质量视频',
+    version: '1.0.0',
+    workflowFile: 'ltx23-two-step.json',
+    bindingFile: 'ltx23-two-step-binding.json',
+    licenseStatus: 'pending',
+    sourceFile: 'ltx23-two-step.json',
+  },
+  {
+    id: 'comfy-image-text-to-image',
+    name: 'ComfyUI 文生图',
+    version: '1.0.0',
+    workflowFile: 'comfy-image-text-to-image.json',
+    bindingFile: 'comfy-image-text-to-image-binding.json',
+    licenseStatus: 'pending',
+    sourceFile: 'comfy-image-text-to-image.json',
+  },
+  {
+    id: 'comfy-image-reference',
+    name: 'ComfyUI 参考图生图',
+    version: '1.0.0',
+    workflowFile: 'comfy-image-reference.json',
+    bindingFile: 'comfy-image-reference-binding.json',
+    licenseStatus: 'pending',
+    sourceFile: 'comfy-image-reference.json',
+  },
 ];
 
 // ─────────────────────────────────────────────
@@ -270,8 +282,10 @@ export async function loadBuiltinWorkflows(): Promise<void> {
   for (const entry of BUILTIN_WORKFLOW_MANIFEST) {
     const sourceJson = await fetchJson(entry.workflowFile);
     if (!sourceJson) continue;
-    const converted = isComfyCanvasWorkflow(sourceJson) ? convertComfyCanvasToApi(sourceJson) : null;
-    const workflowJson = converted?.workflowJson ?? sourceJson;
+    const converted = isComfyCanvasWorkflow(sourceJson)
+      ? convertComfyCanvasToApi(sourceJson, { applyBuiltinVideoEnhancements: true })
+      : null;
+    const workflowJson = converted?.workflowJson ?? applyBuiltinVideoEnhancements(sourceJson);
 
     let bindingJson: Record<string, unknown> | undefined;
     if (entry.bindingFile) {

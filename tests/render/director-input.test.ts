@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildDirectorRenderInputs } from '../../src/lib/render/director-render-input-builder.ts';
+import { buildDirectorRenderInputs, buildDirectorNegativePrompt, buildDirectorRenderPrompt } from '../../src/lib/render/director-render-input-builder.ts';
 import type { SplitScene } from '../../src/stores/director-store.ts';
 import type { Character } from '../../src/stores/character-library-store.ts';
 import type { Scene } from '../../src/stores/scene-store.ts';
@@ -90,4 +90,32 @@ test('manual start frame overrides the shared-boundary dependency', () => {
   assert.equal(result.report.errors.length, 0);
   assert.equal(result.inputs.startFrame?.uri, 'manual-start.png');
   assert.equal(result.inputs.startFrame?.source, 'manual');
+});
+
+test('renders a Chinese-only prompt when the project language is Chinese', () => {
+  const prompt = buildDirectorRenderPrompt(shot({
+    imagePrompt: 'anime style, close-up of a girl',
+    imagePromptZh: '动漫风格，女孩面部特写',
+    videoPrompt: 'camera pan right',
+    videoPromptZh: '镜头向右摇移',
+    cameraMovement: 'pan-right',
+    shotSize: 'cu',
+  }), 'zh');
+  assert.match(prompt, /动漫风格/);
+  assert.doesNotMatch(prompt, /anime style|close-up|pan right/);
+  assert.equal(buildDirectorNegativePrompt(shot(), 'zh').includes('flicker'), false);
+});
+
+test('renders an English-only prompt when the project language is English', () => {
+  const prompt = buildDirectorRenderPrompt(shot({
+    imagePrompt: 'anime style, close-up of a girl',
+    imagePromptZh: '动漫风格，女孩面部特写',
+    videoPrompt: 'camera pan right',
+    videoPromptZh: '镜头向右摇移',
+    cameraMovement: 'pan-right',
+    shotSize: 'cu',
+  }), 'en');
+  assert.match(prompt, /anime style/);
+  assert.doesNotMatch(prompt, /动漫风格|镜头向右摇移|画面设定/);
+  assert.match(buildDirectorNegativePrompt(shot(), 'en'), /flicker/);
 });

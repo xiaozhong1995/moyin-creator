@@ -21,6 +21,7 @@ import { type AIFeature, useAPIConfigStore } from '@/stores/api-config-store';
 import { useMediaStore } from '@/stores/media-store';
 import { useProjectStore } from '@/stores/project-store';
 import { toast } from 'sonner';
+import { extractImageResponseValue } from '@/lib/ai/image-response';
 
 // ==================== Types ====================
 
@@ -436,35 +437,7 @@ async function generateViaChatCompletions(
  * Extract image URL from chat completions response (multiple formats)
  */
 function extractChatCompletionsImage(data: any): string | null {
-  const choice = data.choices?.[0];
-  if (!choice) return null;
-
-  const message = choice.message;
-
-  // Format 1: content is array with image parts (OpenAI multimodal)
-  if (Array.isArray(message?.content)) {
-    for (const part of message.content) {
-      if (part.type === 'image_url' && part.image_url?.url) {
-        return part.image_url.url;
-      }
-      if (part.type === 'image' && part.image?.url) {
-        return part.image.url;
-      }
-      if (part.type === 'image' && part.data) {
-        return `data:image/png;base64,${part.data}`;
-      }
-    }
-  }
-
-  // Format 2: content is string with markdown image link or base64
-  if (typeof message?.content === 'string') {
-    const mdMatch = message.content.match(/!\[.*?\]\((https?:\/\/[^)]+)\)/);
-    if (mdMatch) return mdMatch[1];
-    const b64Match = message.content.match(/(data:image\/[^;]+;base64,[A-Za-z0-9+/=]+)/);
-    if (b64Match) return b64Match[1];
-  }
-
-  return null;
+  return extractImageResponseValue(data);
 }
 
 /**
@@ -1568,23 +1541,7 @@ async function generateVideoViaReplicate(
 // ==================== Helpers ====================
 
 function extractImageUrl(data: any): string | null {
-  // Handle multiple response formats
-  if (data.data?.[0]?.url) return data.data[0].url;
-  if (data.data?.[0]?.b64_json) return `data:image/png;base64,${data.data[0].b64_json}`;
-  if (data.url) return data.url;
-  if (data.output?.url) return data.output.url;
-  // Replicate: output as direct string URL or array of URLs
-  if (typeof data.output === 'string' && data.output.startsWith('http')) return data.output;
-  if (Array.isArray(data.output) && typeof data.output[0] === 'string') return data.output[0];
-  if (data.outputs?.[0]) return data.outputs[0];
-  // Chat completions format
-  if (data.choices?.[0]?.message?.content) {
-    const content = data.choices[0].message.content;
-    const mdMatch = content.match(/!\[.*?\]\((https?:\/\/[^)]+)\)/);
-    if (mdMatch) return mdMatch[1];
-    if (content.startsWith('http')) return content.trim();
-  }
-  return null;
+  return extractImageResponseValue(data);
 }
 
 function extractVideoUrl(data: any): string | null {

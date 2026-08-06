@@ -1,0 +1,11 @@
+{
+  "version": "1.0.0",
+  "bindings": {
+    "positivePromptNodeId": "2", "positivePromptInputKey": "text",
+    "negativePromptNodeId": "3", "negativePromptInputKey": "text",
+    "widthNodeId": "4", "widthInputKey": "width",
+    "heightNodeId": "4", "heightInputKey": "height",
+    "seedNodeId": "5", "seedInputKey": "seed"
+  },
+  "outputBindings": [{ "nodeId": "7", "role": "image_result", "kind": "image" }]
+}

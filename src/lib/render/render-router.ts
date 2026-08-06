@@ -10,10 +10,12 @@
 import type { RenderBackend } from '@/lib/render/types';
 import type { RenderBackendAdapter } from './providers/provider-adapter';
 import { ComfyUIAdapter } from './providers/comfyui-adapter';
+import { ComfyUIImageAdapter } from './providers/comfyui-image-adapter';
 import { ProviderVideoAdapter } from './providers/provider-api-adapter';
 
 const adapters: Partial<Record<RenderBackend, RenderBackendAdapter>> = {
   comfyui: new ComfyUIAdapter(),
+  comfyui_image: new ComfyUIImageAdapter(),
   provider_api: new ProviderVideoAdapter(),
 };
 

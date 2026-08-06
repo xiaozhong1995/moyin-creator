@@ -32,6 +32,15 @@ export interface DirectorImageInput {
   fallback?: boolean;
 }
 
+export interface DirectorReferenceMedia {
+  uri: string;
+  kind: 'picture' | 'video' | 'audio';
+  name?: string;
+  source?: 'explicit' | 'media_library' | 'manual';
+  hasAudio?: boolean;
+  audioMode?: 'paired' | 'standalone' | 'off';
+}
+
 export interface DirectorRenderInputs {
   main?: DirectorImageInput;
   startFrame?: DirectorImageInput;
@@ -39,6 +48,7 @@ export interface DirectorRenderInputs {
   sceneReferences: DirectorImageInput[];
   locationReferences: DirectorImageInput[];
   characterReferences: DirectorImageInput[];
+  referenceMedia?: DirectorReferenceMedia[];
 }
 
 export interface InputResolutionNote {

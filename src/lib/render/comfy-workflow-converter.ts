@@ -1,14 +1,14 @@
 // Copyright (c) 2025 hotflow2024
 // Licensed under AGPL-3.0-or-later. See LICENSE for details.
 
-import type { WorkflowBinding, NodeBinding, WorkflowOutputBinding, WorkflowBindingMetadata, WorkflowImageRole } from './workflow-template';
+import type { WorkflowBinding, NodeBinding, WorkflowOutputBinding, WorkflowBindingMetadata, WorkflowImageRole, TemporalGuideBinding } from './workflow-template';
 
 export interface ComfyCanvasNode {
   id: number;
   type: string;
   title?: string;
   properties?: Record<string, unknown>;
-  inputs?: Array<{ name: string; link?: number | null; widget?: { name?: string } }>;
+  inputs?: Array<{ name: string; type?: string; link?: number | null; widget?: { name?: string } }>;
   widgets_values?: unknown[] | Record<string, unknown>;
 }
 
@@ -24,6 +24,10 @@ export interface ConvertedComfyWorkflow {
   binding: WorkflowBinding;
   warnings: string[];
   bindingMetadata: WorkflowBindingMetadata;
+}
+
+export interface ComfyWorkflowConversionOptions {
+  applyBuiltinVideoEnhancements?: boolean;
 }
 
 const IMAGE_TYPES = new Set(['LoadImage', 'LoadImageOutput', 'LoadImageMask']);
@@ -57,8 +61,13 @@ function findNodes(canvas: ComfyCanvasWorkflow, predicate: (node: ComfyCanvasNod
 
 function promptNode(canvas: ComfyCanvasWorkflow, links: Array<[number, number, number, number, number, string]>, negative = false): ComfyCanvasNode | undefined {
   const nodes = findNodes(canvas, (node) => node.type === 'CLIPTextEncode');
-  if (!negative) return nodes.find((node) => String(widgetValue(node, 'text') ?? '').includes('{MOTION_PROMPT}')) ?? nodes[0];
-  return nodes.find((node) => node !== promptNode(canvas, links, false)) ?? nodes[1];
+  const bySemanticTitle = (node: ComfyCanvasNode) => `${node.title ?? ''} ${String(node.properties?.['Node name for S&R'] ?? '')}`;
+  if (!negative) return nodes.find((node) => /positive|正向/i.test(bySemanticTitle(node)))
+    ?? nodes.find((node) => String(widgetValue(node, 'text') ?? '').includes('{MOTION_PROMPT}'))
+    ?? nodes[0];
+  return nodes.find((node) => /negative|负向/i.test(bySemanticTitle(node)))
+    ?? nodes.find((node) => node !== promptNode(canvas, links, false))
+    ?? nodes[1];
 }
 
 function imageNodes(canvas: ComfyCanvasWorkflow): ComfyCanvasNode[] {
@@ -247,13 +256,128 @@ function convertNode(node: ComfyCanvasNode, links: Array<[number, number, number
     } else if (input.widget) {
       const value = widgetValue(node, input.name);
       if (value !== undefined && input.name !== 'upload') inputs[input.name] = value;
+    } else if (input.type?.includes('IMAGE') || input.name === 'first_frame' || input.name === 'last_frame') {
+      // Keep unconnected image sockets in API format so an importer can bind
+      // them later by inserting a LoadImage node at submission time.
+      inputs[input.name] = null;
+    }
+  }
+  if (node.type === 'EmptyLTXVLatentVideo' && Array.isArray(node.widgets_values)) {
+    const [width, height, length, batch] = node.widgets_values;
+    if (typeof width === 'number') inputs.width = width;
+    if (typeof height === 'number') inputs.height = height;
+    if (typeof length === 'number' && inputs.length === undefined) inputs.length = length;
+    if (typeof batch === 'number') inputs.batch_size = batch;
+  }
+  if (node.type === 'LoadImage' && Array.isArray(node.widgets_values) && typeof node.widgets_values[0] === 'string') {
+    inputs.image = node.widgets_values[0];
+  }
+  if (node.type === 'MiniMaxH3MediaLoader' && Array.isArray(node.widgets_values)) {
+    inputs.media_state = typeof node.widgets_values[0] === 'string' ? node.widgets_values[0] : '[]';
+  }
+  if (node.type === 'MiniMaxH3PromptBuilder' && Array.isArray(node.widgets_values)) {
+    if (inputs.prompt_text === undefined) inputs.prompt_text = node.widgets_values[0] ?? '';
+    if (inputs.builder_state === undefined) inputs.builder_state = node.widgets_values[1] ?? '{}';
+  }
+  if (node.type === 'MiniMaxH3ReferenceToVideo') {
+    // Dynamic Autogrow image sockets are represented as ref_images.ref_image_N
+    // in API prompts. Keep empty optional sockets so the application can
+    // inject LoadImage references into the graph at submit time.
+    for (let index = 0; index < 9; index += 1) {
+      const key = `ref_images.ref_image_${index}`;
+      const legacyKey = `ref_image_${index}`;
+      if (inputs[key] === undefined && inputs[legacyKey] !== undefined) {
+        inputs[key] = inputs[legacyKey];
+        delete inputs[legacyKey];
+      }
+      if (inputs[key] === undefined) inputs[key] = null;
+    }
+  }
+  if (node.type === 'RandomNoise' && Array.isArray(node.widgets_values) && typeof node.widgets_values[0] === 'number') {
+    inputs.noise_seed = node.widgets_values[0];
+  }
+  if (node.type === 'CLIPTextEncode' && Array.isArray(node.widgets_values) && typeof node.widgets_values[0] === 'string') {
+    inputs.text = node.widgets_values[0];
+  }
+  if (['PrimitiveInt', 'PrimitiveFloat', 'PrimitiveBoolean', 'PrimitiveString'].includes(node.type)) {
+    const value = Array.isArray(node.widgets_values) ? node.widgets_values[0] : undefined;
+    if (value !== undefined) inputs.value = value;
+  }
+  if (node.type === 'LTXVAddGuideMulti' && Array.isArray(node.widgets_values)) {
+    const guideCount = Math.max(0, Number(node.widgets_values[0]) || 0);
+    if (guideCount > 0) inputs.num_guides = guideCount;
+    for (let slotIndex = 0; slotIndex < guideCount; slotIndex += 1) {
+      const frame = Number(node.widgets_values[1 + slotIndex * 2]);
+      const strength = Number(node.widgets_values[2 + slotIndex * 2]);
+      if (Number.isFinite(frame)) inputs[`frame_idx_${slotIndex + 1}`] = frame;
+      if (Number.isFinite(strength)) inputs[`strength_${slotIndex + 1}`] = strength;
     }
   }
   return { class_type: node.type, inputs };
 }
 
+function promptReference(value: unknown): [string, number] | undefined {
+  return Array.isArray(value) && typeof value[0] === 'string' && typeof value[1] === 'number'
+    ? [value[0], value[1]]
+    : undefined;
+}
+
+/** Applies the standard built-in LTX post-processing chain. */
+export function applyBuiltinVideoEnhancements(workflow: Record<string, unknown>): Record<string, unknown> {
+  const enhanced = JSON.parse(JSON.stringify(workflow)) as Record<string, unknown>;
+  const usedIds = new Set(Object.keys(enhanced));
+  let nextId = Math.max(0, ...Object.keys(enhanced).map(Number).filter(Number.isFinite)) + 1;
+  const allocateId = () => {
+    while (usedIds.has(String(nextId))) nextId += 1;
+    const id = String(nextId);
+    usedIds.add(id);
+    nextId += 1;
+    return id;
+  };
+
+  for (const node of Object.values(enhanced)) {
+    if (!isRecord(node) || !isRecord(node.inputs)) continue;
+    if (node.class_type === 'CFGGuider') node.inputs.cfg = 2;
+    if (node.class_type !== 'VHS_VideoCombine') continue;
+    node.inputs.frame_rate = 48;
+    const images = promptReference(node.inputs.images);
+    if (!images) continue;
+    const source = enhanced[images[0]];
+    if (isRecord(source) && source.class_type === 'RIFE VFI') continue;
+    const rifeId = allocateId();
+    enhanced[rifeId] = {
+      class_type: 'RIFE VFI',
+      inputs: {
+        ckpt_name: 'rife49.pth',
+        clear_cache_after_n_frames: 20,
+        multiplier: 2,
+        fast_mode: true,
+        ensemble: false,
+        scale_factor: 1,
+        frames: images,
+      },
+    };
+    node.inputs.images = [rifeId, 0];
+  }
+  return enhanced;
+}
+
+function temporalGuideBinding(node: ComfyCanvasNode, promptText: string): TemporalGuideBinding | undefined {
+  if (node.type !== 'LTXVAddGuideMulti' || !Array.isArray(node.widgets_values)) return undefined;
+  const guideCount = Math.max(0, Number(node.widgets_values[0]) || 0);
+  let startFrameInputKey: string | undefined;
+  let endFrameInputKey: string | undefined;
+  for (let slotIndex = 0; slotIndex < guideCount; slotIndex += 1) {
+    const role = temporalRole(node, slotIndex, promptText);
+    if (role === 'start_frame') startFrameInputKey = `frame_idx_${slotIndex + 1}`;
+    if (role === 'end_frame') endFrameInputKey = `frame_idx_${slotIndex + 1}`;
+  }
+  if (!startFrameInputKey && !endFrameInputKey) return undefined;
+  return { nodeId: String(node.id), startFrameInputKey, endFrameInputKey };
+}
+
 /** Converts a ComfyUI canvas export into the API Prompt format used by /prompt. */
-export function convertComfyCanvasToApi(canvas: ComfyCanvasWorkflow): ConvertedComfyWorkflow {
+export function convertComfyCanvasToApi(canvas: ComfyCanvasWorkflow, options: ComfyWorkflowConversionOptions = {}): ConvertedComfyWorkflow {
   if (!canvas || !Array.isArray(canvas.nodes)) throw new Error('不是有效的 ComfyUI 画布工作流：缺少 nodes');
   const links = Array.isArray(canvas.links) ? canvas.links : [];
   const workflowJson: Record<string, unknown> = {};
@@ -261,6 +385,9 @@ export function convertComfyCanvasToApi(canvas: ComfyCanvasWorkflow): ConvertedC
     if (!Number.isFinite(node.id) || !node.type || node.type === 'Note' || node.type === 'Reroute') continue;
     workflowJson[String(node.id)] = convertNode(node, links);
   }
+  const normalizedWorkflow = options.applyBuiltinVideoEnhancements
+    ? applyBuiltinVideoEnhancements(workflowJson)
+    : workflowJson;
 
   const positive = promptNode(canvas, links);
   const negative = promptNode(canvas, links, true);
@@ -268,14 +395,59 @@ export function convertComfyCanvasToApi(canvas: ComfyCanvasWorkflow): ConvertedC
   const promptText = String(widgetValue(positive ?? { id: 0, type: '' }, 'text') ?? '');
   const imageResult = buildImageBindings(canvas, guideNodes, promptText, links);
   const binding = imageResult.bindings;
-  const seed = findNodes(canvas, (node) => node.type === 'RandomNoise')[0];
+  const multimodal = findNodes(canvas, (node) => node.type === 'MiniMaxH3ImageToVideo')[0];
+  if (multimodal) {
+    binding.mainImage = { nodeId: String(multimodal.id), inputKey: 'first_frame', valueType: 'image', required: false };
+    binding.endFrame = { nodeId: String(multimodal.id), inputKey: 'last_frame', valueType: 'image', required: false };
+    binding.positivePrompt = { nodeId: String(multimodal.id), inputKey: 'prompt' };
+    binding.motionPrompt = { nodeId: String(multimodal.id), inputKey: 'prompt' };
+    binding.width = { nodeId: String(multimodal.id), inputKey: 'width' };
+    binding.height = { nodeId: String(multimodal.id), inputKey: 'height' };
+    binding.frameLength = { nodeId: String(multimodal.id), inputKey: 'length' };
+    imageResult.metadata.imageSlots = [
+      { role: 'main', nodeId: String(multimodal.id), evidence: 'MiniMaxH3ImageToVideo.first_frame（可选 I2V 首帧）' },
+      { role: 'end_frame', nodeId: String(multimodal.id), evidence: 'MiniMaxH3ImageToVideo.last_frame（可选 I2V 尾帧）' },
+    ];
+    imageResult.metadata.confidence = 'high';
+  }
+  const imageConditioners = findNodes(canvas, (node) => node.type === 'LTXVImgToVideoConditionOnly');
+  if (imageConditioners.length) {
+    const nodeMap = new Map(canvas.nodes.map((item) => [item.id, item] as const));
+    const sourceImage = imageNodes(canvas).find((node) => imageConditioners.some((conditioner) => {
+      const imageInput = conditioner.inputs?.find((input) => input.name === 'image');
+      const source = linkSourceNode(imageInput?.link, links, nodeMap);
+      return resolveImageSources(source, links, nodeMap).some((candidate) => candidate.id === node.id);
+    }));
+    if (sourceImage) binding.mainImage = { nodeId: String(sourceImage.id), inputKey: 'image', required: false };
+    binding.imageBypassBindings = imageConditioners.map((conditioner) => ({ nodeId: String(conditioner.id), inputKey: 'bypass' }));
+  }
+  const temporalGuides = guideNodes
+    .map((node) => temporalGuideBinding(node, promptText))
+    .filter((guide): guide is TemporalGuideBinding => Boolean(guide));
+  if (temporalGuides.length) binding.temporalGuides = temporalGuides;
+  const seeds = findNodes(canvas, (node) => node.type === 'RandomNoise');
+  const seed = seeds[0];
   const duration = findNodes(canvas, (node) => node.type === 'INTConstant')[0];
+  const frameLength = findNodes(canvas, (node) => node.type === 'PrimitiveInt' && /frame|帧/i.test(`${node.title ?? ''} ${String(node.properties?.['Node name for S&R'] ?? '')}`))[0]
+    ?? findNodes(canvas, (node) => node.type === 'PrimitiveInt' && node.inputs?.some((input) => input.name === 'value') === true)[0];
+  const frameRate = findNodes(canvas, (node) => node.type === 'PrimitiveFloat' && /fps|frame.?rate/i.test(`${node.title ?? ''} ${String(node.properties?.['Node name for S&R'] ?? '')}`))[0];
   const output = findNodes(canvas, (node) => node.type === 'VHS_VideoCombine' || /VideoCombine|SaveVideo/i.test(node.type))[0];
   if (positive) binding.positivePrompt = { nodeId: String(positive.id), inputKey: 'text' };
   if (positive) binding.motionPrompt = { nodeId: String(positive.id), inputKey: 'text' };
   if (negative) binding.negativePrompt = { nodeId: String(negative.id), inputKey: 'text' };
   if (seed) binding.seed = { nodeId: String(seed.id), inputKey: 'noise_seed' };
+  if (seeds.length > 1) binding.seedBindings = seeds.map((node) => ({ nodeId: String(node.id), inputKey: 'noise_seed' }));
   if (duration) binding.duration = { nodeId: String(duration.id), inputKey: 'value' };
+  if (frameLength) binding.frameLength = { nodeId: String(frameLength.id), inputKey: 'value' };
+  if (frameRate) binding.frameRate = { nodeId: String(frameRate.id), inputKey: 'value' };
+  const emptyVideo = findNodes(canvas, (node) => node.type === 'EmptyLTXVLatentVideo')[0];
+  if (emptyVideo) {
+    binding.width = { nodeId: String(emptyVideo.id), inputKey: 'width' };
+    binding.height = { nodeId: String(emptyVideo.id), inputKey: 'height' };
+    if (!binding.frameLength && emptyVideo.inputs?.some((input) => input.name === 'length')) {
+      binding.frameLength = { nodeId: String(emptyVideo.id), inputKey: 'length' };
+    }
+  }
   if (output) {
     const outputBinding: WorkflowOutputBinding = { nodeId: String(output.id), role: 'video_result', kind: 'video' };
     binding.outputs = [outputBinding];
@@ -284,7 +456,7 @@ export function convertComfyCanvasToApi(canvas: ComfyCanvasWorkflow): ConvertedC
   const warnings: string[] = [...imageResult.metadata.notes];
   if (!binding.mainImage) warnings.push('未自动识别到主图输入，请导入后检查绑定。');
   if (!output) warnings.push('未自动识别到视频输出节点，请导入后检查输出绑定。');
-  return { workflowJson, binding, warnings, bindingMetadata: imageResult.metadata };
+  return { workflowJson: normalizedWorkflow, binding, warnings, bindingMetadata: imageResult.metadata };
 }
 
 export function isComfyCanvasWorkflow(value: unknown): value is ComfyCanvasWorkflow {
@@ -323,6 +495,14 @@ export function inferComfyApiBindingWithMetadata(workflow: Record<string, unknow
   const find = (types: string[]) => nodes.find((item) => types.includes(item.type));
   const images = nodes.filter((item) => IMAGE_TYPES.has(item.type));
   const binding: WorkflowBinding = {};
+  const temporalGuides: TemporalGuideBinding[] = [];
+  for (const item of nodes.filter((entry) => entry.type === 'LTXVAddGuideMulti')) {
+    const inputs = inputsOf(item);
+    const startFrameInputKey = Object.prototype.hasOwnProperty.call(inputs, 'frame_idx_1') ? 'frame_idx_1' : undefined;
+    const endFrameInputKey = Object.prototype.hasOwnProperty.call(inputs, 'frame_idx_2') ? 'frame_idx_2' : undefined;
+    if (startFrameInputKey || endFrameInputKey) temporalGuides.push({ nodeId: item.id, startFrameInputKey, endFrameInputKey });
+  }
+  if (temporalGuides.length) binding.temporalGuides = temporalGuides;
   const imageRoles = new Map<string, { role: WorkflowImageRole; evidence: string; confidence: WorkflowBindingMetadata['confidence'] }>();
   for (const consumer of nodes) {
     const inputs = inputsOf(consumer);

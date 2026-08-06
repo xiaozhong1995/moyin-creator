@@ -1,5 +1,5 @@
 import { getFeatureConfig } from '@/lib/ai/feature-router';
-import { submitGridImageRequest } from '@/lib/ai/image-generator';
+import { isComfyUIImageBackend, submitGridImageRequest } from '@/lib/ai/image-generator';
 import {
   generateAngleSwitch as generateRunninghubAngleSwitch,
 } from '@/lib/ai/runninghub-client';
@@ -12,8 +12,10 @@ import {
 import { parseApiKeys } from '@/lib/api-key-manager';
 import { readImageAsBase64 } from '@/lib/image-storage';
 import { useAPIConfigStore } from '@/stores/api-config-store';
+import { useProjectStore } from '@/stores/project-store';
 
 export interface AngleSwitchParams {
+  projectId?: string;
   referenceImage: string;
   direction: HorizontalDirection;
   elevation: ElevationAngle;
@@ -63,22 +65,25 @@ function getRunninghubFallbackConfig() {
 export async function generateAngleSwitch(params: AngleSwitchParams): Promise<string> {
   const { referenceImage, direction, elevation, shotSize, onProgress } = params;
   const featureConfig = getFeatureConfig('character_generation');
+  const comfyui = isComfyUIImageBackend();
   const model = featureConfig?.model || featureConfig?.models?.[0];
   const baseUrl = featureConfig?.baseUrl?.trim();
 
-  if (featureConfig?.apiKey && baseUrl && model) {
+  if (comfyui || (featureConfig?.apiKey && baseUrl && model)) {
     const normalizedReference = await normalizeReferenceImage(referenceImage);
     onProgress?.(0, 'SUBMITTING');
 
     const result = await submitGridImageRequest({
-      model,
+      projectId: params.projectId || useProjectStore.getState().activeProjectId || undefined,
+      imageType: 'image',
+      model: model || '',
       prompt: buildGenericAnglePrompt(direction, elevation, shotSize),
-      apiKey: featureConfig.apiKey,
-      baseUrl,
+      apiKey: featureConfig?.apiKey || '',
+      baseUrl: baseUrl || '',
       aspectRatio: '1:1',
       resolution: '2K',
       referenceImages: [normalizedReference],
-      keyManager: featureConfig.keyManager,
+      keyManager: featureConfig?.keyManager,
     });
 
     if (!result.imageUrl) {

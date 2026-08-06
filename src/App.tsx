@@ -74,6 +74,24 @@ function App() {
     return () => window.clearInterval(timer);
   }, []);
 
+  // Keep the XGC instance pool fresh so queued renders start as soon as a
+  // booting instance exposes its ComfyUI endpoint.
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.renderAPI) return;
+    const timer = window.setInterval(() => {
+      const state = useWorkstationStore.getState();
+      if (!state.account || state.busy) return;
+      const hasPendingInstance = state.instances.some((instance) =>
+        /boot|start|deploy|creating|provision|running|ready|online|active/i.test(instance.status),
+      );
+      if (!hasPendingInstance) return;
+      void state.refresh().catch((error) => {
+        console.warn('[App] XGC instance refresh failed:', error);
+      });
+    }, 5_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
   // 启动时自动同步所有已配置 API Key 的供应商模型元数据
   useEffect(() => {
     if (isMigrating) return;

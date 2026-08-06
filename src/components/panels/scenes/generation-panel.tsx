@@ -21,7 +21,7 @@ import type { PromptLanguage } from "@/types/script";
 import { useProjectStore } from "@/stores/project-store";
 import { useMediaStore } from "@/stores/media-store";
 import { getFeatureConfig, getFeatureNotConfiguredMessage } from "@/lib/ai/feature-router";
-import { generateSceneImage as generateSceneImageAPI, submitGridImageRequest } from "@/lib/ai/image-generator";
+import { generateSceneImage as generateSceneImageAPI, isComfyUIImageBackend, submitGridImageRequest } from "@/lib/ai/image-generator";
 import { generateContactSheetPrompt, generateMultiPageContactSheetData, type SceneViewpoint } from "@/lib/script/scene-viewpoint-generator";
 import type { PendingViewpointData, ContactSheetPromptSet } from "@/stores/media-panel-store";
 import { splitStoryboardImage } from "@/lib/storyboard/image-splitter";
@@ -623,8 +623,9 @@ ${gridItemsZh}
       return;
     }
 
+    const comfyui = isComfyUIImageBackend();
     const featureConfig = getFeatureConfig('character_generation');
-    if (!featureConfig) {
+    if (!comfyui && !featureConfig) {
       toast.error(getFeatureNotConfiguredMessage('character_generation'));
       return;
     }
@@ -670,6 +671,7 @@ ${gridItemsZh}
         : 'blurry, low quality, watermark, text, people, characters';
 
       const result = await generateSceneImageAPI({
+        projectId: selectedScene.projectId || resourceProjectId || scriptProjectId || undefined,
         prompt,
         negativePrompt,
         aspectRatio: '16:9',
@@ -849,18 +851,19 @@ ${gridItemsZh}
       return;
     }
 
+    const comfyui = isComfyUIImageBackend();
     const featureConfig = getFeatureConfig('character_generation');
-    if (!featureConfig) {
+    if (!comfyui && !featureConfig) {
       toast.error(getFeatureNotConfiguredMessage('character_generation'));
       return;
     }
 
-    const apiKey = featureConfig.apiKey;
-    const baseUrl = featureConfig.baseUrl?.replace(/\/+$/, '') || '';
-    const model = featureConfig.models?.[0] || '';
-    const keyManager = featureConfig.keyManager;
+    const apiKey = featureConfig?.apiKey || '';
+    const baseUrl = featureConfig?.baseUrl?.replace(/\/+$/, '') || '';
+    const model = featureConfig?.models?.[0] || '';
+    const keyManager = featureConfig?.keyManager;
 
-    if (!apiKey || !baseUrl || !model) {
+    if (!comfyui && (!apiKey || !baseUrl || !model)) {
       toast.error('图片生成 API 未配置');
       return;
     }
@@ -911,6 +914,8 @@ ${gridItemsZh}
       setContactSheetProgress(20);
 
       const result = await submitGridImageRequest({
+        imageType: 'scene',
+        projectId: resourceProjectId || scriptProjectId || undefined,
         model,
         prompt: finalPrompt,
         apiKey,
@@ -1457,8 +1462,9 @@ ${gridItemsZh}
       return;
     }
 
+    const comfyui = isComfyUIImageBackend();
     const featureConfig = getFeatureConfig('character_generation');
-    if (!featureConfig) {
+    if (!comfyui && !featureConfig) {
       toast.error(getFeatureNotConfiguredMessage('character_generation'));
       return;
     }
@@ -1530,16 +1536,17 @@ ${gridItemsZh}
       try {
         // ==================== 阶段 1: 生成联合图 ====================
         // 获取 API 配置 — 与导演面板一致使用 submitGridImageRequest
+        const autoComfyui = isComfyUIImageBackend();
         const autoFeatureConfig = getFeatureConfig('character_generation');
-        if (!autoFeatureConfig) {
+        if (!autoComfyui && !autoFeatureConfig) {
           throw new Error(getFeatureNotConfiguredMessage('character_generation'));
         }
-        const apiKey = autoFeatureConfig.apiKey;
-        const baseUrl = autoFeatureConfig.baseUrl?.replace(/\/+$/, '') || '';
-        const model = autoFeatureConfig.models?.[0] || '';
-        const keyManager = autoFeatureConfig.keyManager;
+        const apiKey = autoFeatureConfig?.apiKey || '';
+        const baseUrl = autoFeatureConfig?.baseUrl?.replace(/\/+$/, '') || '';
+        const model = autoFeatureConfig?.models?.[0] || '';
+        const keyManager = autoFeatureConfig?.keyManager;
 
-        if (!apiKey || !baseUrl || !model) {
+        if (!autoComfyui && (!apiKey || !baseUrl || !model)) {
           throw new Error('图片生成 API 未配置');
         }
 
@@ -1593,6 +1600,8 @@ ${gridItemsZh}
 
         // 使用 submitGridImageRequest — 与导演面板保持一致
         const result = await submitGridImageRequest({
+          imageType: 'scene',
+          projectId: snapshotProjectId || scriptProjectId || undefined,
           model,
           prompt: finalPrompt,
           apiKey,
@@ -1912,8 +1921,9 @@ ${gridItemsZh}
       return;
     }
 
+    const comfyui = isComfyUIImageBackend();
     const featureConfig = getFeatureConfig('character_generation');
-    if (!featureConfig) {
+    if (!comfyui && !featureConfig) {
       toast.error(getFeatureNotConfiguredMessage('character_generation'));
       return;
     }
@@ -2002,6 +2012,7 @@ No characters, empty environment.`;
 
         // 生成图片
         const result = await generateSceneImageAPI({
+          projectId: childScene.projectId || resourceProjectId || scriptProjectId || undefined,
           prompt: promptEn,
           negativePrompt,
           aspectRatio: orthographicAspectRatio,
@@ -2190,8 +2201,9 @@ ${anchor} 的背面直视镜头。展示后部结构。背景是物体面向的�
       return;
     }
 
+    const comfyui = isComfyUIImageBackend();
     const featureConfig = getFeatureConfig('character_generation');
-    if (!featureConfig) {
+    if (!comfyui && !featureConfig) {
       toast.error(getFeatureNotConfiguredMessage('character_generation'));
       return;
     }
@@ -2260,6 +2272,7 @@ ${anchor} 的背面直视镜头。展示后部结构。背景是物体面向的�
       }
 
       const result = await generateSceneImageAPI({
+        projectId: selectedScene?.projectId || resourceProjectId || scriptProjectId || undefined,
         prompt: orthographicPrompt,
         negativePrompt,
         aspectRatio: orthographicAspectRatio,
