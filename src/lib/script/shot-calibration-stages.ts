@@ -20,9 +20,11 @@ import { buildCinematographyGuidance } from '@/lib/constants/cinematography-prof
 import { getMediaTypeGuidance } from '@/lib/generation/media-type-tokens';
 import { useScriptStore } from '@/stores/script-store';
 import { buildSeriesContextSummary } from './series-meta-sync';
+import { sanitizeReferenceIntentSuggestion } from '@/lib/render/director-render-input';
 
 export interface ShotInputData {
   shotId: string;
+  characterIds?: string[];
   sourceText: string;
   actionSummary: string;
   dialogue?: string;
@@ -196,6 +198,8 @@ ${contextLine}${narrativeAnchorBlock}${episodeSynopsis ? `\n\n【本集大纲】
 - cameraMovement: none/static/tracking/orbit/zoom-in/zoom-out/pan-left/pan-right/tilt-up/tilt-down/dolly-in/dolly-out/truck-left/truck-right/crane-up/crane-down/drone-aerial/360-roll
 - specialTechnique: none/hitchcock-zoom/timelapse/crash-zoom-in/crash-zoom-out/whip-pan/bullet-time/fpv-shuttle/macro-closeup/first-person/slow-motion/probe-lens/spinning-tilt
 - duration: 秒数(整数)，纯动作3-5秒/简短对白4-6秒/长对白6-10秒/复杂动作5-8秒
+- continuityGroupId: 连续动作组 ID；同一场景中同一地点、同一时间、同一行为/对话的相邻镜头使用相同 ID
+- cutReason: 需要与上一个镜头切开的具体原因；可以连续时为空字符串
 - narrativeFunction: 铺垫/升级/高潮/转折/过渡/尾声
 - conflictStage: 此镜头在本集核心冲突中的阶段（引入/激化/对抗/转折/解决/余波，无关填"辅助"）
 - shotPurpose: 一句话说明此镜头如何服务于故事核心（中文）
@@ -204,14 +208,17 @@ ${contextLine}${narrativeAnchorBlock}${episodeSynopsis ? `\n\n【本集大纲】
 - cameraPosition: 机位描述（中文）
 - characterBlocking: 人物布局（中文）
 - rhythm: 节奏感（中文）
+- referenceIntent: 只输出参考约束建议，不得输出 URI、文件名、ComfyUI 节点或 <Picture N>。characterPriorities.characterId 只能使用输入中列出的角色 ID；按 required/preferred/optional/avoid 给出角色参考优先级，并说明原因。useMainImage/useSceneReference/useLocationReference/useStartFrame/useEndFrame 表示语义需求，confidence 为 0..1，reviewStatus 必须为 pending。
 
-格式：{"shots":{"shot_id":{...}}}`;
+连续性规则：同一场景的连续通话/对话不要按台词逐句切开；优先通过 continuityGroupId 归为一个 6-15 秒生成片段。只有机位变化、空间变化、动作完成、明显情绪转折或叙事重点变化才切镜。不得跨场景合并。
+
+格式：{"shots":{"shot_id":{"referenceIntent":{"version":1,"useMainImage":true,"useSceneReference":false,"useLocationReference":false,"useStartFrame":false,"useEndFrame":false,"characterPriorities":[],"continuityPriority":"identity","rationale":"","confidence":0.0,"reviewStatus":"pending"},...}}}`;
 
   try {
     await runStage('Stage 1/5: 叙事骨架', (batch) => {
       const userShots = batch.map(s => {
         const chars = s.characterNames?.join('、') || '无';
-        return `ID: ${s.shotId}\n场景: ${s.sceneLocation} | 时间: ${s.sceneTime}${s.sceneWeather ? ` | 天气: ${s.sceneWeather}` : ''}\n原文: ${s.sourceText || s.actionSummary}${s.dialogue ? `\n对白: 「${s.dialogue}」` : ''}\n角色: ${chars} | 氛围: ${s.sceneAtmosphere}\n当前: 景别=${s.currentShotSize || '?'} 运动=${s.currentCameraMovement || '?'}`;
+        return `ID: ${s.shotId}\n场景: ${s.sceneLocation} | 时间: ${s.sceneTime}${s.sceneWeather ? ` | 天气: ${s.sceneWeather}` : ''}\n原文: ${s.sourceText || s.actionSummary}${s.dialogue ? `\n对白: 「${s.dialogue}」` : ''}\n角色: ${chars}\n可用角色 ID（只能从这里选择）: ${(s.characterIds || []).join(', ') || '无'} | 氛围: ${s.sceneAtmosphere}\n当前: 景别=${s.currentShotSize || '?'} 运动=${s.currentCameraMovement || '?'}`;
       }).join('\n\n---\n\n');
       return { system: s1System, user: `分析以下分镜：\n\n${userShots}` };
     }, 200, 4096);
@@ -304,10 +311,10 @@ ${s2VisualPromptRule}
 
   // Stage 4: 根据 promptLanguage 动态调整输出字段
   const s4Fields = promptLanguage === 'zh'
-    ? 'imagePromptZh (纯中文, 60-100字)'
+    ? 'imagePromptZh (纯中文, 120-220字)'
     : promptLanguage === 'en'
-    ? 'imagePrompt (纯英文, 60-80词)'
-    : 'imagePrompt (纯英文, 60-80词) 和 imagePromptZh (纯中文, 60-100字)';
+    ? 'imagePrompt (纯英文, 120-180词)'
+    : 'imagePrompt (纯英文, 120-180词) 和 imagePromptZh (纯中文, 120-220字)';
   const s4JsonFormat = promptLanguage === 'zh'
     ? '{"shots":{"shot_id":{"imagePromptZh":"","needsEndFrame":true}}}'
     : promptLanguage === 'en'
@@ -332,6 +339,7 @@ c) 人物描述（年龄+服装+表情+姿势，每个角色都写）
 d) 构图与景别（景别+人物位置关系+焦点）
 e) 重要道具（关键道具+状态）
 f) 画面风格（电影感/色调）
+g) 禁止只写一句场景摘要、人物动作短语或“同上”；必须把当前镜头的完整首帧画面独立写出
 ${s4LangWarning}
 
 needsEndFrame 判断：
@@ -359,20 +367,20 @@ needsEndFrame 判断：
 
   // Stage 5: 根据 promptLanguage 动态调整输出字段
   const s5VideoFields = promptLanguage === 'zh'
-    ? 'videoPromptZh (纯中文)'
+    ? 'videoPromptZh (纯中文, 详细版按时段分段) / videoPromptSimpleZh (纯中文, 简化版一句话)'
     : promptLanguage === 'en'
-    ? 'videoPrompt (纯英文)'
-    : 'videoPrompt (纯英文) / videoPromptZh (纯中文)';
+    ? 'videoPrompt (纯英文, 详细版按时段分段) / videoPromptSimple (纯英文, 简化版一句话)'
+    : 'videoPrompt (纯英文) / videoPromptZh (纯中文, 详细版按时段分段) / videoPromptSimple (纯英文) / videoPromptSimpleZh (纯中文, 简化版一句话)';
   const s5EndFields = promptLanguage === 'zh'
-    ? 'endFramePromptZh (纯中文, 60-100字)'
+    ? 'endFramePromptZh (纯中文, 120-220字)'
     : promptLanguage === 'en'
-    ? 'endFramePrompt (纯英文, 60-80词)'
-    : 'endFramePrompt (纯英文, 60-80词) / endFramePromptZh (纯中文, 60-100字)';
+    ? 'endFramePrompt (纯英文, 120-180词)'
+    : 'endFramePrompt (纯英文, 120-180词) / endFramePromptZh (纯中文, 120-220字)';
   const s5JsonFormat = promptLanguage === 'zh'
-    ? '{"shots":{"shot_id":{"videoPromptZh":"","endFramePromptZh":""}}}'
+    ? '{"shots":{"shot_id":{"videoPromptZh":"","videoPromptSimpleZh":"","endFramePromptZh":""}}}'
     : promptLanguage === 'en'
-    ? '{"shots":{"shot_id":{"videoPrompt":"","endFramePrompt":""}}}'
-    : '{"shots":{"shot_id":{"videoPrompt":"","videoPromptZh":"","endFramePrompt":"","endFramePromptZh":""}}}';
+    ? '{"shots":{"shot_id":{"videoPrompt":"","videoPromptSimple":"","endFramePrompt":""}}}'
+    : '{"shots":{"shot_id":{"videoPrompt":"","videoPromptZh":"","videoPromptSimple":"","videoPromptSimpleZh":"","endFramePrompt":"","endFramePromptZh":""}}}';
   const s5LangWarning = promptLanguage === 'zh'
     ? '\n⚠️ 中文字段必须纯中文'
     : promptLanguage === 'en'
@@ -382,9 +390,11 @@ needsEndFrame 判断：
   const s5System = `你是AI视频生成专家。根据首帧画面，生成视频动作描述和尾帧画面。${eraContextBlock}
 
 ${s5VideoFields}：
-- 描述视频中的动态动作（人物动作、物体移动、镜头运动）
-- 强调动词，描述运动过程
+- **详细版（videoPrompt/videoPromptZh）**：描述视频中的动态动作（人物动作、物体移动、镜头运动），强调动词，描述运动过程；必须按时段分段：4-6秒=2段、7-9秒=3段、10-15秒=4段，每段格式“开始秒-结束秒：<该时间段的场景、画面与动作>”，首段始于 0 秒、末段止于镜头总时长，上一段结束状态作为下一段起点
+- **简化版（videoPromptSimple/videoPromptSimpleZh）**：一句话概括本镜头动作核心（中文 ≤60字 / 英文 ≤30词），用于快速预览，绝不能复制详细版
 - ⚠️ 所有描述必须保持时代一致性（服装/道具/环境不能偏离剧本设定的时代）
+- **镜头边界（必须遵守）**：只根据本条输入中的“动作”和“对白”生成当前分镜内容；其他分镜和后续剧情只能用于理解，不得复制、概括或续写到提示词中
+- 不得新增当前分镜未提供的人物、道具、对白、动作或剧情事件；当前分镜结束时立即停在本镜头的最终状态
 
 ${s5EndFields}：
 仅当 needsEndFrame=true 时生成，否则设为空字符串。
@@ -392,6 +402,8 @@ ${s5EndFields}：
 - 包含与首帧相同的场景环境和光线
 - 重点描述与首帧的差异（新位置/新姿势/新表情/道具新状态）
 - 保持与首帧相同的画面风格和时代设定
+- 尾帧不是只描述最后一个动作；必须重述完整环境、光线、人物最终状态、道具状态、构图和风格
+- 禁止使用“同上”“保持不变”代替具体内容，也禁止一句话摘要
 ${s5LangWarning}
 
 格式：${s5JsonFormat}`;
@@ -409,5 +421,10 @@ ${s5LangWarning}
   }
 
   console.log('[MultiStage] 全部 5 阶段完成，已校准字段:', Object.keys(merged[shots[0]?.shotId] || {}).length);
+  for (const shot of shots) {
+    const suggestion = sanitizeReferenceIntentSuggestion(merged[shot.shotId]?.referenceIntent, shot.characterIds ?? []);
+    if (suggestion) merged[shot.shotId].referenceIntent = suggestion;
+    else delete merged[shot.shotId].referenceIntent;
+  }
   return merged;
 }

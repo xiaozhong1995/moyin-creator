@@ -6,37 +6,29 @@ import type { WorkflowTemplate } from '../../src/lib/render/workflow-template.ts
 import type { GenerationJob } from '../../src/lib/render/types.ts';
 
 function template(): WorkflowTemplate {
-  const image = (value: string) => ({ inputs: { image: value } });
   return {
-    id: 'mock-comfy', name: 'mock-comfy', version: '1', source: 'imported', licenseStatus: 'mit',
+    id: 'minimax-h3-production-reference-t2v-upscale-canvas', name: 'mock-comfy', version: '1', source: 'imported', licenseStatus: 'mit',
     createdAt: 0, updatedAt: 0,
     workflowJson: {
-      '1': image('main-old'), '2': image('start-old'), '3': image('end-old'),
-      '4': image('scene-old'), '5': image('location-old'), '6': image('character-old'),
+      '1': { inputs: { text: 'old prompt' } }, '11': { inputs: { media_state: 'old media' } },
       '7': { inputs: { text: 'old prompt' } }, '8': { inputs: { value: 1 } },
       '9': { inputs: { noise_seed: 1 } }, '10': { inputs: {} },
     },
     binding: {
-      mainImage: { nodeId: '1', inputKey: 'image' },
-      startFrame: { nodeId: '2', inputKey: 'image' },
-      endFrame: { nodeId: '3', inputKey: 'image' },
-      sceneReferences: [{ nodeId: '4', inputKey: 'image' }],
-      locationReferences: [{ nodeId: '5', inputKey: 'image' }],
-      characterReferences: [{ nodeId: '6', inputKey: 'image' }],
       motionPrompt: { nodeId: '7', inputKey: 'text' },
-      duration: { nodeId: '8', inputKey: 'value' },
+      mediaLoader: { nodeId: '11', inputKey: 'media_state', mediaType: 'manifest' },
       seed: { nodeId: '9', inputKey: 'noise_seed' },
       outputs: [{ nodeId: '10', role: 'video_result', kind: 'video' }],
     },
     capabilities: {
-      mainImage: true, startFrame: true, endFrame: true,
-      characterReference: true, sceneReference: true, locationReference: true,
-      seed: true, motionPrompt: true, duration: true, subtitle: false,
+      mainImage: false, startFrame: false, endFrame: false,
+      characterReference: false, sceneReference: false, locationReference: false,
+      seed: true, motionPrompt: true, duration: false, subtitle: false, referenceMedia: true,
     },
   };
 }
 
-test('uploads six image roles, injects returned filenames, and archives declared output', async () => {
+test('uploads only selected H3 material media and archives declared output', async () => {
   const workflow = template();
   useWorkflowStore.setState({ templates: { [workflow.id]: workflow }, builtinsLoaded: true });
   const calls = { upload: [] as string[], prompts: 0, downloads: 0 };
@@ -49,15 +41,9 @@ test('uploads six image roles, injects returned filenames, and archives declared
       },
       submitComfyWorkflow: async ({ workflowJson }: { workflowJson: Record<string, any> }) => {
         calls.prompts++;
-        assert.equal(workflowJson['1'].inputs.image, 'remote-1.png');
-        assert.equal(workflowJson['2'].inputs.image, 'remote-1.png');
-        assert.equal(workflowJson['3'].inputs.image, 'remote-2.png');
-        assert.equal(workflowJson['4'].inputs.image, 'remote-4.png');
-        assert.equal(workflowJson['5'].inputs.image, 'remote-5.png');
-        assert.equal(workflowJson['6'].inputs.image, 'remote-3.png');
         assert.equal(workflowJson['7'].inputs.text, 'camera pan');
-        assert.equal(workflowJson['8'].inputs.value, 5);
-        assert.equal(workflowJson['9'].inputs.noise_seed, 42);
+        assert.equal(workflowJson['8'].inputs.value, 1);
+        assert.equal(workflowJson['9'].inputs.noise_seed, 1);
         return { success: true, data: { promptId: '123e4567-e89b-12d3-a456-426614174000' } };
       },
       getComfyTaskStatus: async () => ({
@@ -81,14 +67,12 @@ test('uploads six image roles, injects returned filenames, and archives declared
       workflowId: workflow.id, prompt: 'camera pan', inputAssetIds: [],
       parameters: {
         instanceUrl: 'http://comfy',
-        mainImageUri: '/tmp/main.png', startFrameUri: '/tmp/main.png', endFrameUri: '/tmp/end.png',
-        sceneReferenceUris: ['/tmp/scene.png'], locationReferenceUris: ['/tmp/location.png'],
-        characterReferenceUris: ['/tmp/character.png'], durationSeconds: 5, seed: 42,
+        referenceMedia: [{ uri: '/tmp/material.png', kind: 'picture', name: 'material', description: { text: 'detailed material reference', source: 'manual', status: 'ready', updatedAt: 1 } }], durationSeconds: 5, seed: 42,
       },
     };
     const result = await adapter.submit(request);
     assert.equal(result.remoteTaskId, '123e4567-e89b-12d3-a456-426614174000');
-    assert.equal(calls.upload.length, 5);
+    assert.equal(calls.upload.length, 1);
 
     const job: GenerationJob = {
       id: 'job-1', projectId: 'project-1', type: 'video', backend: 'comfyui', workflowId: workflow.id,

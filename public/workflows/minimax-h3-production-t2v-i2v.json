@@ -1,230 +1,262 @@
 {
-  "last_node_id": 14,
-  "last_link_id": 18,
-  "nodes": [
-    {
-      "id": 1,
-      "type": "UNETLoader",
-      "pos": [40, 220],
-      "size": [400, 90],
-      "flags": {},
-      "order": 0,
-      "mode": 0,
-      "inputs": [{"name": "unet_name", "type": "COMBO", "widget": {"name": "unet_name"}, "link": null}],
-      "outputs": [{"name": "MODEL", "type": "MODEL", "links": [1]}],
-      "properties": {"cnr_id": "comfy-core", "ver": "0.30.0", "Node name for S&R": "UNETLoader", "models": [{"name": "minimax_h3_fl2va_pruned_int8_convrot.safetensors", "url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors", "directory": "diffusion_models"}]},
-      "widgets_values": ["minimax_h3_fl2va_pruned_int8_convrot.safetensors", "default"]
+  "1": {
+    "inputs": {
+      "unet_name": "minimax_h3_fl2va_int8_convrot.safetensors",
+      "weight_dtype": "default"
     },
-    {
-      "id": 2,
-      "type": "MiniMaxH3SigmaShift",
-      "pos": [490, 220],
-      "size": [330, 110],
-      "flags": {},
-      "order": 1,
-      "mode": 0,
-      "inputs": [{"name": "model", "type": "MODEL", "link": 1}],
-      "outputs": [{"name": "MODEL", "type": "MODEL", "links": [2, 3]}],
-      "properties": {"cnr_id": "comfy-core", "ver": "0.30.0", "Node name for S&R": "MiniMax H3 Sigma Shift"},
-      "widgets_values": [12.0, 3.0]
-    },
-    {
-      "id": 3,
-      "type": "CLIPLoader",
-      "pos": [40, 370],
-      "size": [400, 120],
-      "flags": {},
-      "order": 2,
-      "mode": 0,
-      "inputs": [{"name": "clip_name", "type": "COMBO", "widget": {"name": "clip_name"}, "link": null}],
-      "outputs": [{"name": "CLIP", "type": "CLIP", "links": [4]}],
-      "properties": {"cnr_id": "comfy-core", "ver": "0.30.0", "Node name for S&R": "CLIPLoader", "models": [{"name": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors", "url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors", "directory": "text_encoders"}]},
-      "widgets_values": ["qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors", "minimax", "default"]
-    },
-    {
-      "id": 4,
-      "type": "VAELoader",
-      "pos": [40, 550],
-      "size": [400, 70],
-      "flags": {},
-      "order": 3,
-      "mode": 0,
-      "inputs": [{"name": "vae_name", "type": "COMBO", "widget": {"name": "vae_name"}, "link": null}],
-      "outputs": [{"name": "VAE", "type": "VAE", "links": [5, 13]}],
-      "properties": {"cnr_id": "comfy-core", "ver": "0.30.0", "Node name for S&R": "VAELoader", "models": [{"name": "minimax_h3_video_vae_fp16.safetensors", "url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_video_vae_fp16.safetensors", "directory": "vae"}]},
-      "widgets_values": ["minimax_h3_video_vae_fp16.safetensors"]
-    },
-    {
-      "id": 5,
-      "type": "VAELoader",
-      "pos": [40, 680],
-      "size": [400, 70],
-      "flags": {},
-      "order": 4,
-      "mode": 0,
-      "inputs": [{"name": "vae_name", "type": "COMBO", "widget": {"name": "vae_name"}, "link": null}],
-      "outputs": [{"name": "VAE", "type": "VAE", "links": [15]}],
-      "properties": {"cnr_id": "comfy-core", "ver": "0.30.0", "Node name for S&R": "VAELoader", "models": [{"name": "minimax_h3_audio_vae_fp32.safetensors", "url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_audio_vae_fp32.safetensors", "directory": "vae"}]},
-      "widgets_values": ["minimax_h3_audio_vae_fp32.safetensors"]
-    },
-    {
-      "id": 6,
-      "type": "MiniMaxH3ImageToVideo",
-      "pos": [490, 400],
-      "size": [430, 510],
-      "flags": {},
-      "order": 5,
-      "mode": 0,
-      "inputs": [
-        {"name": "clip", "type": "CLIP", "link": 4},
-        {"name": "vae", "type": "VAE", "link": 5},
-        {"name": "first_frame", "type": "IMAGE", "shape": 7, "link": null},
-        {"name": "last_frame", "type": "IMAGE", "shape": 7, "link": null},
-        {"name": "prompt", "type": "STRING", "widget": {"name": "prompt"}, "link": null},
-        {"name": "width", "type": "INT", "widget": {"name": "width"}, "link": null},
-        {"name": "height", "type": "INT", "widget": {"name": "height"}, "link": null},
-        {"name": "length", "type": "INT", "widget": {"name": "length"}, "link": null}
-      ],
-      "outputs": [
-        {"name": "positive", "type": "CONDITIONING", "links": [6]},
-        {"name": "LATENT", "type": "LATENT", "links": [11]}
-      ],
-      "properties": {"cnr_id": "comfy-core", "ver": "0.30.0", "Node name for S&R": "MiniMax H3 Image to Video"},
-      "widgets_values": ["A premium live-action commercial, 16:9. A single product is centered on a dark polished stone pedestal in a quiet modern gallery at blue hour. The camera makes one slow, controlled dolly-in with subtle parallax; soft directional light sweeps across the product, revealing precise material texture. The background remains elegant and uncluttered, shallow depth of field, natural cinematic contrast, realistic reflections, stable geometry, restrained motion.\n\nTimeline: [0s-2s] wide hero composition, a soft light begins to move across the surface. [2s-4s] camera continues a slow dolly-in, revealing fine detail and craftsmanship. [4s-5s] settle on a confident close hero angle and hold.\n\nAudio: quiet premium gallery ambience, a soft low musical pulse begins at 1 second, a delicate glass-like accent as the light reveals the product, then a clean subtle resolve at the end.\n\nNo text, no subtitles, no logos, no watermark, no extra objects, no people, no camera shake, no sudden cuts, no cartoon or CGI look.", 1344, 768, 124]
-    },
-    {
-      "id": 7,
-      "type": "BasicGuider",
-      "pos": [980, 240],
-      "size": [360, 60],
-      "flags": {},
-      "order": 6,
-      "mode": 0,
-      "inputs": [{"name": "model", "type": "MODEL", "link": 2}, {"name": "conditioning", "type": "CONDITIONING", "link": 6}],
-      "outputs": [{"name": "GUIDER", "type": "GUIDER", "links": [7]}],
-      "properties": {"cnr_id": "comfy-core", "ver": "0.30.0", "Node name for S&R": "BasicGuider"},
-      "widgets_values": []
-    },
-    {
-      "id": 8,
-      "type": "RandomNoise",
-      "pos": [980, 350],
-      "size": [360, 90],
-      "flags": {},
-      "order": 7,
-      "mode": 0,
-      "inputs": [{"name": "noise_seed", "type": "INT", "widget": {"name": "noise_seed"}, "link": null}],
-      "outputs": [{"name": "NOISE", "type": "NOISE", "links": [8]}],
-      "properties": {"cnr_id": "comfy-core", "ver": "0.30.0", "Node name for S&R": "RandomNoise"},
-      "widgets_values": [890351274, "randomize"]
-    },
-    {
-      "id": 9,
-      "type": "KSamplerSelect",
-      "pos": [980, 480],
-      "size": [360, 60],
-      "flags": {},
-      "order": 8,
-      "mode": 0,
-      "inputs": [],
-      "outputs": [{"name": "SAMPLER", "type": "SAMPLER", "links": [9]}],
-      "properties": {"cnr_id": "comfy-core", "ver": "0.30.0", "Node name for S&R": "KSamplerSelect"},
-      "widgets_values": ["res_multistep"]
-    },
-    {
-      "id": 10,
-      "type": "BasicScheduler",
-      "pos": [980, 590],
-      "size": [360, 130],
-      "flags": {},
-      "order": 9,
-      "mode": 0,
-      "inputs": [{"name": "model", "type": "MODEL", "link": 3}],
-      "outputs": [{"name": "SIGMAS", "type": "SIGMAS", "links": [10]}],
-      "properties": {"cnr_id": "comfy-core", "ver": "0.30.0", "Node name for S&R": "BasicScheduler"},
-      "widgets_values": ["simple", 20, 1.0]
-    },
-    {
-      "id": 11,
-      "type": "SamplerCustomAdvanced",
-      "pos": [1430, 380],
-      "size": [260, 150],
-      "flags": {},
-      "order": 10,
-      "mode": 0,
-      "inputs": [
-        {"name": "noise", "type": "NOISE", "link": 8},
-        {"name": "guider", "type": "GUIDER", "link": 7},
-        {"name": "sampler", "type": "SAMPLER", "link": 9},
-        {"name": "sigmas", "type": "SIGMAS", "link": 10},
-        {"name": "latent_image", "type": "LATENT", "link": 11}
-      ],
-      "outputs": [{"name": "output", "type": "LATENT", "links": [12, 14]}, {"name": "denoised_output", "type": "LATENT", "links": null}],
-      "properties": {"cnr_id": "comfy-core", "ver": "0.30.0", "Node name for S&R": "SamplerCustomAdvanced"},
-      "widgets_values": []
-    },
-    {
-      "id": 12,
-      "type": "VAEDecode",
-      "pos": [1760, 330],
-      "size": [230, 60],
-      "flags": {},
-      "order": 11,
-      "mode": 0,
-      "inputs": [{"name": "samples", "type": "LATENT", "link": 12}, {"name": "vae", "type": "VAE", "link": 13}],
-      "outputs": [{"name": "IMAGE", "type": "IMAGE", "links": [16]}],
-      "properties": {"cnr_id": "comfy-core", "ver": "0.30.0", "Node name for S&R": "VAEDecode"},
-      "widgets_values": []
-    },
-    {
-      "id": 13,
-      "type": "VAEDecodeAudio",
-      "pos": [1760, 470],
-      "size": [230, 60],
-      "flags": {},
-      "order": 12,
-      "mode": 0,
-      "inputs": [{"name": "samples", "type": "LATENT", "link": 14}, {"name": "vae", "type": "VAE", "link": 15}],
-      "outputs": [{"name": "AUDIO", "type": "AUDIO", "links": [17]}],
-      "properties": {"cnr_id": "comfy-core", "ver": "0.30.0", "Node name for S&R": "VAEDecodeAudio"},
-      "widgets_values": []
-    },
-    {
-      "id": 14,
-      "type": "CreateVideo",
-      "pos": [2060, 380],
-      "size": [270, 110],
-      "flags": {},
-      "order": 13,
-      "mode": 0,
-      "inputs": [{"name": "images", "type": "IMAGE", "link": 16}, {"name": "audio", "type": "AUDIO", "shape": 7, "link": 17}],
-      "outputs": [{"name": "VIDEO", "type": "VIDEO", "links": [18]}],
-      "properties": {"cnr_id": "comfy-core", "ver": "0.30.0", "Node name for S&R": "CreateVideo"},
-      "widgets_values": [24, 8]
-    },
-    {
-      "id": 15,
-      "type": "SaveVideo",
-      "pos": [2390, 390],
-      "size": [330, 110],
-      "flags": {},
-      "order": 14,
-      "mode": 0,
-      "inputs": [{"name": "video", "type": "VIDEO", "link": 18}],
-      "outputs": [{"name": "video", "type": "VIDEO", "links": null}],
-      "properties": {"cnr_id": "comfy-core", "ver": "0.30.0", "Node name for S&R": "SaveVideo"},
-      "widgets_values": ["MiniMaxH3/production", "auto", "auto"]
+    "class_type": "UNETLoader",
+    "_meta": {
+      "title": "UNet加载器"
     }
-  ],
-  "links": [
-    [1, 1, 0, 2, 0, "MODEL"], [2, 2, 0, 7, 0, "MODEL"], [3, 2, 0, 10, 0, "MODEL"], [4, 3, 0, 6, 0, "CLIP"], [5, 4, 0, 6, 1, "VAE"], [6, 6, 0, 7, 1, "CONDITIONING"], [7, 7, 0, 11, 1, "GUIDER"], [8, 8, 0, 11, 0, "NOISE"], [9, 9, 0, 11, 2, "SAMPLER"], [10, 10, 0, 11, 3, "SIGMAS"], [11, 6, 1, 11, 4, "LATENT"], [12, 11, 0, 12, 0, "LATENT"], [13, 4, 0, 12, 1, "VAE"], [14, 11, 0, 13, 0, "LATENT"], [15, 5, 0, 13, 1, "VAE"], [16, 12, 0, 14, 0, "IMAGE"], [17, 13, 0, 14, 1, "AUDIO"], [18, 14, 0, 15, 0, "VIDEO"]
-  ],
-  "groups": [
-    {"title": "1 · Models", "bounding": [10, 180, 850, 610], "color": "#3f789e", "font_size": 24, "flags": {}},
-    {"title": "2 · H3 production sampling", "bounding": [950, 190, 780, 570], "color": "#3f789e", "font_size": 24, "flags": {}},
-    {"title": "3 · Decode and deliver", "bounding": [1730, 280, 1030, 290], "color": "#3f789e", "font_size": 24, "flags": {}}
-  ],
-  "config": {},
-  "extra": {"ds": {"scale": 0.65, "offset": [-60, 40]}},
-  "version": 0.4
+  },
+  "3": {
+    "inputs": {
+      "clip_name": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+      "type": "minimax",
+      "device": "default"
+    },
+    "class_type": "CLIPLoader",
+    "_meta": {
+      "title": "加载CLIP"
+    }
+  },
+  "4": {
+    "inputs": {
+      "vae_name": "minimax_h3_video_vae_fp16.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "加载VAE"
+    }
+  },
+  "5": {
+    "inputs": {
+      "vae_name": "minimax_h3_audio_vae_fp32.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "加载VAE"
+    }
+  },
+  "6": {
+    "inputs": {
+      "prompt": "镜头 1｜0-2s 首帧（起始画面）\n远景全景，追逐开局，霸王龙从后方丛林土路冲出加速追击，三角龙朝前方河流全力奔逃，两龙间距较远，少量扬尘，河流远景清晰，镜头平稳，预留充足运动空间\n完整正向拼接：\n写实电影 CG，8K 超清，白垩纪史前丛林，泥泞土路延伸至浅滩河流，岸边丛生蕨类、高大苏铁，湿润泥地，河面水光，阴天柔和漫射光，低机位 16:9 宽银幕，电影景深，真实恐龙鳞片皮肤，尘土、水花飞溅，层次光影，Octane 渲染，35mm 胶片质感，史诗纪录片氛围，恐龙骨骼结构完整，肢体自然流畅，动态运动连贯，远景全景，追逐开局，霸王龙从后方丛林土路冲出加速追击，三角龙朝前方河流全力奔逃，两龙间距较远，少量扬尘，河流远景清晰，镜头平稳，预留充足运动空间\n镜头 2｜2-4s 主图（中段过渡画面）\n中景构图，两龙距离大幅拉近，即将抵达河边滩涂，霸王龙大步冲刺，三角龙慌张扭动身体试图躲避，地面布满踩踏泥印，泥水轻微溅起，动态张力拉满，丛林河流环境完整统一\n完整正向拼接：\n写实电影 CG，8K 超清，白垩纪史前丛林，泥泞土路延伸至浅滩河流，岸边丛生蕨类、高大苏铁，湿润泥地，河面水光，阴天柔和漫射光，低机位 16:9 宽银幕，电影景深，真实恐龙鳞片皮肤，尘土、水花飞溅，层次光影，Octane 渲染，35mm 胶片质感，史诗纪录片氛围，恐龙骨骼结构完整，肢体自然流畅，动态运动连贯，中景构图，两龙距离大幅拉近，即将抵达河边滩涂，霸王龙大步冲刺，三角龙慌张扭动身体试图躲避，地面布满踩踏泥印，泥水轻微溅起，动态张力拉满，丛林河流环境完整统一\n镜头 3｜4-6s 尾帧（高潮收尾画面）\n河边近景，捕猎高潮，霸王龙巨大脚掌将三角龙死死踩在泥泞河滩上，三角龙挣扎扭动，大量泥水向四周飞溅，霸王龙昂首威慑，动态模糊增强冲击感，画面压迫感极强\n完整正向拼接：\n写实电影 CG，8K 超清，白垩纪史前丛林，泥泞土路延伸至浅滩河流，岸边丛生蕨类、高大苏铁，湿润泥地，河面水光，阴天柔和漫射光，低机位 16:9 宽银幕，电影景深，真实恐龙鳞片皮肤，尘土、水花飞溅，层次光影，Octane 渲染，35mm 胶片质感，史诗纪录片氛围，恐龙骨骼结构完整，肢体自然流畅，动态运动连贯，河边近景，捕猎高潮，霸王龙巨大脚掌将三角龙死死踩在泥泞河滩上，三角龙挣扎扭动，大量泥水向四周飞溅，霸王龙昂首威慑，动态模糊增强冲击感，画面压迫感极强。\n淡彩低透明度轮廓稿，仅保留霸王龙、三角龙简易轮廓，严格对应三段镜头跑动轨迹，统一角色比例，简化丛林河流背景，无复杂细节，锁定物体空间位置，避免视频生成时错位穿模\n完整正向拼接：\n写实电影 CG，8K 超清，白垩纪史前丛林，泥泞土路延伸至浅滩河流，岸边丛生蕨类、高大苏铁，湿润泥地，河面水光，阴天柔和漫射光，低机位 16:9 宽银幕，电影景深，真实恐龙鳞片皮肤，尘土、水花飞溅，层次光影，Octane 渲染，35mm 胶片质感，史诗纪录片氛围，恐龙骨骼结构完整，肢体自然流畅，动态运动连贯，淡彩低透明度轮廓稿，仅保留霸王龙、三角龙简易轮廓，严格对应三段镜头跑动轨迹，统一角色比例，简化丛林河流背景，无复杂细节，锁定物体空间位置，避免视频生成时错位穿模\n\n",
+      "width": 864,
+      "height": 480,
+      "length": 243,
+      "clip": [
+        "3",
+        0
+      ],
+      "vae": [
+        "4",
+        0
+      ],
+      "first_frame": [
+        "17",
+        0
+      ],
+      "last_frame": [
+        "18",
+        0
+      ]
+    },
+    "class_type": "MiniMaxH3ImageToVideo",
+    "_meta": {
+      "title": "MiniMax H3 Image to Video"
+    }
+  },
+  "7": {
+    "inputs": {
+      "model": [
+        "24",
+        0
+      ],
+      "conditioning": [
+        "6",
+        0
+      ]
+    },
+    "class_type": "BasicGuider",
+    "_meta": {
+      "title": "基本引导器"
+    }
+  },
+  "8": {
+    "inputs": {
+      "noise_seed": 111918037596288
+    },
+    "class_type": "RandomNoise",
+    "_meta": {
+      "title": "随机噪波"
+    }
+  },
+  "9": {
+    "inputs": {
+      "sampler_name": "res_multistep"
+    },
+    "class_type": "KSamplerSelect",
+    "_meta": {
+      "title": "K采样器选择"
+    }
+  },
+  "10": {
+    "inputs": {
+      "scheduler": "simple",
+      "steps": 12,
+      "denoise": 1,
+      "model": [
+        "24",
+        0
+      ]
+    },
+    "class_type": "BasicScheduler",
+    "_meta": {
+      "title": "基本调度器"
+    }
+  },
+  "11": {
+    "inputs": {
+      "noise": [
+        "8",
+        0
+      ],
+      "guider": [
+        "7",
+        0
+      ],
+      "sampler": [
+        "9",
+        0
+      ],
+      "sigmas": [
+        "10",
+        0
+      ],
+      "latent_image": [
+        "6",
+        1
+      ]
+    },
+    "class_type": "SamplerCustomAdvanced",
+    "_meta": {
+      "title": "自定义采样器（高级）"
+    }
+  },
+  "12": {
+    "inputs": {
+      "samples": [
+        "11",
+        0
+      ],
+      "vae": [
+        "4",
+        0
+      ]
+    },
+    "class_type": "VAEDecode",
+    "_meta": {
+      "title": "VAE解码"
+    }
+  },
+  "13": {
+    "inputs": {
+      "samples": [
+        "11",
+        0
+      ],
+      "vae": [
+        "5",
+        0
+      ]
+    },
+    "class_type": "VAEDecodeAudio",
+    "_meta": {
+      "title": "VAE解码（音频）"
+    }
+  },
+  "14": {
+    "inputs": {
+      "fps": 24,
+      "bit_depth": 8,
+      "images": [
+        "12",
+        0
+      ],
+      "audio": [
+        "13",
+        0
+      ]
+    },
+    "class_type": "CreateVideo",
+    "_meta": {
+      "title": "创建视频"
+    }
+  },
+  "15": {
+    "inputs": {
+      "filename_prefix": "MiniMaxH3/production_4090_48GB",
+      "format": "mp4",
+      "codec": "auto",
+      "video-preview": "",
+      "video": [
+        "14",
+        0
+      ]
+    },
+    "class_type": "SaveVideo",
+    "_meta": {
+      "title": "保存视频"
+    }
+  },
+  "17": {
+    "inputs": {
+      "image": "霸王龙捕猎三角龙图生视频工作流验证图生成 (8).png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "首帧图｜Frame 0（当前组合需要时填写）"
+    }
+  },
+  "18": {
+    "inputs": {
+      "image": "霸王龙捕猎三角龙图生视频工作流验证图生成 (1) (3).png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "尾帧图｜Frame 0（当前组合需要时填写）"
+    }
+  },
+  "23": {
+    "inputs": {
+      "sage_attention": "sageattn_qk_int8_pv_fp8_cuda++",
+      "allow_compile": false,
+      "model": [
+        "1",
+        0
+      ]
+    },
+    "class_type": "PathchSageAttentionKJ",
+    "_meta": {
+      "title": "SAGE注意力补丁KJ"
+    }
+  },
+  "24": {
+    "inputs": {
+      "processing_control_value": 0.12,
+      "processing_percent_1": 0.1,
+      "processing_percent_2": 0.9,
+      "mcs": 2,
+      "device": "auto",
+      "cache_depth": 0.75,
+      "model": [
+        "23",
+        0
+      ]
+    },
+    "class_type": "TESpeedMiniMaxH3",
+    "_meta": {
+      "title": "TE-Speed-MiniMaxH3 (OSS)"
+    }
+  }
 }

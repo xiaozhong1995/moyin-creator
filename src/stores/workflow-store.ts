@@ -30,41 +30,14 @@ export interface WorkflowManifestEntry {
   sourceFile: string;
 }
 
-/** Default render workflow: the two-pass LTX video workflow. */
-export const DEFAULT_WORKFLOW_ID = 'ltx23-two-step';
+/** Default render workflow: the MiniMax H3 multimodal reference workflow. */
+export const DEFAULT_WORKFLOW_ID = 'minimax-h3-production-reference-t2v-upscale-canvas';
 
 /** Builtin workflows supplied by the application. */
 export const BUILTIN_WORKFLOW_MANIFEST: WorkflowManifestEntry[] = [
   {
-    id: 'minimax-h3-production-t2v-i2v',
-    name: 'MiniMax H3 T2V / I2V',
-    version: '1.0.0',
-    workflowFile: 'minimax-h3-production-t2v-i2v.json',
-    bindingFile: 'minimax-h3-production-t2v-i2v-binding.json',
-    licenseStatus: 'pending',
-    sourceFile: 'minimax-h3-production-t2v-i2v.json',
-  },
-  {
-    id: 'minimax-h3-production-reference-t2v',
-    name: 'MiniMax H3 多图参考生视频',
-    version: '1.0.0',
-    workflowFile: 'minimax-h3-production-reference-t2v.json',
-    bindingFile: 'minimax-h3-production-reference-t2v-binding.json',
-    licenseStatus: 'pending',
-    sourceFile: 'minimax-h3-production-reference-t2v.json',
-  },
-  {
-    id: 'minimax-h3-production-reference-t2v-upscale',
-    name: 'MiniMax H3 多图参考生视频（两阶段放大）',
-    version: '1.0.0',
-    workflowFile: 'minimax-h3-production-reference-t2v-upscale.json',
-    bindingFile: 'minimax-h3-production-reference-t2v-upscale-binding.json',
-    licenseStatus: 'pending',
-    sourceFile: 'minimax-h3-production-reference-t2v-upscale.json',
-  },
-  {
     id: 'minimax-h3-production-reference-t2v-upscale-canvas',
-    name: 'MiniMax H3 多模态参考生视频（动态媒体）',
+    name: 'MiniMax H3 多模态参考生视频',
     version: '1.0.0',
     workflowFile: 'minimax-h3-production-reference-t2v-upscale-canvas.json',
     bindingFile: 'minimax-h3-production-reference-t2v-upscale-dynamic-binding.json',
@@ -72,31 +45,13 @@ export const BUILTIN_WORKFLOW_MANIFEST: WorkflowManifestEntry[] = [
     sourceFile: 'minimax-h3-production-reference-t2v-upscale-canvas.json',
   },
   {
-    id: 'ltx23-two-step',
-    name: 'LTX-2.3 两步高质量视频',
+    id: 'minimax-h3-production-t2v-i2v',
+    name: 'MiniMax H3 首尾帧图生视频',
     version: '1.0.0',
-    workflowFile: 'ltx23-two-step.json',
-    bindingFile: 'ltx23-two-step-binding.json',
+    workflowFile: 'minimax-h3-production-t2v-i2v.json',
+    bindingFile: 'minimax-h3-production-t2v-i2v-binding.json',
     licenseStatus: 'pending',
-    sourceFile: 'ltx23-two-step.json',
-  },
-  {
-    id: 'comfy-image-text-to-image',
-    name: 'ComfyUI 文生图',
-    version: '1.0.0',
-    workflowFile: 'comfy-image-text-to-image.json',
-    bindingFile: 'comfy-image-text-to-image-binding.json',
-    licenseStatus: 'pending',
-    sourceFile: 'comfy-image-text-to-image.json',
-  },
-  {
-    id: 'comfy-image-reference',
-    name: 'ComfyUI 参考图生图',
-    version: '1.0.0',
-    workflowFile: 'comfy-image-reference.json',
-    bindingFile: 'comfy-image-reference-binding.json',
-    licenseStatus: 'pending',
-    sourceFile: 'comfy-image-reference.json',
+    sourceFile: 'minimax-h3-production-t2v-i2v.json',
   },
 ];
 
@@ -225,8 +180,9 @@ export const useWorkflowStore = create<WorkflowStoreState>()(
         }
         set((s) => ({
           builtinsLoaded: true,
-          // Builtin templates take precedence over stale persisted copies
-          templates: { ...s.templates, ...map },
+          // The application intentionally exposes only the bundled H3 workflows.
+          // Drop stale builtin and imported templates left by older versions.
+          templates: map,
         }));
       },
     }),

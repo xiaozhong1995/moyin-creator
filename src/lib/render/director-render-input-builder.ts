@@ -1,10 +1,6 @@
 // Copyright (c) 2025 hotflow2024
 // Licensed under AGPL-3.0-or-later. See LICENSE for details.
 
-import { useCharacterLibraryStore, type Character } from '@/stores/character-library-store';
-import { useSceneStore, type Scene } from '@/stores/scene-store';
-import { useRenderJobStore } from '@/stores/render-job-store';
-import { isActiveStatus } from './types';
 import type { SplitScene } from '@/stores/director-store';
 import { useScriptStore } from '@/stores/script-store';
 import type { PromptLanguage } from '@/types/script';
@@ -31,14 +27,15 @@ import {
   type DirectorReferenceMedia,
   type DirectorRenderInputs,
   type InputResolutionNote,
+  type IgnoredRenderInput,
 } from './director-render-input';
+import { effectiveReferenceMode, normalizeRenderReferences, RENDER_MEDIA_SLOT_LIMITS } from './minimax-h3-reference';
+import type { RenderMediaKind, ReferenceDescription, RenderReferenceMode } from './director-render-input';
+import { stripGlobalNarrativeContext } from '@/lib/generation/prompt-scope';
+
+const DIRECTOR_PROMPT_CONTRACT_VERSION = 2;
 
 export interface DirectorRenderInputBuildOptions {
-  previousScenes?: SplitScene[];
-  characters?: Character[];
-  scenes?: Scene[];
-  continuityMode?: 'independent' | 'shared_boundary';
-  manualStartFrameUri?: string;
   prompt?: string;
   workflowId?: string;
   instanceUrl?: string;
@@ -47,17 +44,75 @@ export interface DirectorRenderInputBuildOptions {
   seed?: number;
 }
 
+function slotDescription(slot: { description?: ReferenceDescription; upstreamDescription?: string }): ReferenceDescription | undefined {
+  if (slot.description?.text?.trim()) return slot.description;
+  if (slot.upstreamDescription?.trim()) return {
+    text: slot.upstreamDescription.trim(), source: 'upstream', status: 'ready', updatedAt: Date.now(),
+  };
+  return undefined;
+}
+
+function mediaFromSlot(slot: { uri?: string; kind: RenderMediaKind; slotIndex: number; name?: string; description?: ReferenceDescription; upstreamDescription?: string; descriptionSource?: ReferenceDescription['source']; mimeType?: string; size?: number }) {
+  if (!slot.uri?.trim()) return undefined;
+  return {
+    uri: slot.uri.trim(), kind: slot.kind, slotIndex: slot.slotIndex, name: slot.name,
+    source: slot.descriptionSource === 'upstream' ? 'upstream' as const : 'explicit' as const,
+    description: slotDescription(slot), upstreamDescription: slot.upstreamDescription,
+    descriptionSource: slot.descriptionSource ?? slot.description?.source,
+    mimeType: slot.mimeType, size: slot.size,
+  };
+}
+
+export function buildUpstreamPictureDescription(scene: SplitScene): ReferenceDescription {
+  const imageDescription = scene.imagePromptZh?.trim() || scene.imagePrompt?.trim();
+  const text = [imageDescription, scene.visualDescription, scene.actionSummary]
+    .map((value) => value?.trim())
+    .filter(Boolean)
+    .join('. ')
+    .slice(0, 1600);
+  return {
+    text: text || 'Generated storyboard image for the shot subject, environment, composition, and visual style.',
+    source: 'upstream',
+    status: 'ready',
+    updatedAt: Date.now(),
+  };
+}
+
+function compactMedia<T>(items: Array<T | undefined>): T[] {
+  return items.filter((item): item is T => Boolean(item));
+}
+
+function validateMultimodalMedia(
+  media: Array<{ kind: RenderMediaKind; slotIndex?: number; description?: ReferenceDescription; name?: string }>,
+  report: DirectorInputResolutionReport,
+): void {
+  const pictures = media.filter((item) => item.kind === 'picture').length;
+  const videos = media.filter((item) => item.kind === 'video').length;
+  const audios = media.filter((item) => item.kind === 'audio').length;
+  if (pictures + videos === 0) report.errors.push('多模态模式至少需要 1 张图片或 1 个参考视频');
+  if (pictures + videos === 0 && audios > 0) report.errors.push('音频不能作为唯一多模态参考输入');
+  if (pictures > RENDER_MEDIA_SLOT_LIMITS.picture) report.errors.push(`图片参考超过 ${RENDER_MEDIA_SLOT_LIMITS.picture} 个槽位`);
+  if (videos > RENDER_MEDIA_SLOT_LIMITS.video) report.errors.push(`参考视频超过 ${RENDER_MEDIA_SLOT_LIMITS.video} 个槽位`);
+  if (audios > RENDER_MEDIA_SLOT_LIMITS.audio) report.errors.push(`音频参考超过 ${RENDER_MEDIA_SLOT_LIMITS.audio} 个槽位`);
+  for (const item of media) {
+    const description = item.description;
+    if (!description?.text?.trim()) report.errors.push(`${item.name ?? `${item.kind} 槽位 ${Number(item.slotIndex ?? 0) + 1}`} 缺少参考说明`);
+    else if (description.text.trim().length < 12) report.errors.push(`${item.name ?? `${item.kind} 槽位 ${Number(item.slotIndex ?? 0) + 1}`} 的参考说明过短`);
+    else if (description.status === 'missing' || description.status === 'needs_review') report.errors.push(`${item.name ?? `${item.kind} 槽位 ${Number(item.slotIndex ?? 0) + 1}`} 的参考说明尚未确认`);
+  }
+}
+
+function hasH3Sections(prompt: string): boolean {
+  return ['subject_definitions:', 'summary:', 'retention_analysis:', 'detailed_description:', 'overall_soundscape:', 'non_diegetic_music:']
+    .every((section) => prompt.includes(section));
+}
+
 export interface DirectorRenderInputBuildResult {
   inputs: DirectorRenderInputs;
   report: DirectorInputResolutionReport;
   fingerprint: string;
+  ignoredInputs: IgnoredRenderInput[];
 }
-
-export const DEFAULT_DIRECTOR_NEGATIVE_PROMPT =
-  '画面闪烁，人物变形，额外肢体，错误手指，角色身份变化，服装变化，场景结构变化，构图漂移，错误透视，镜头抖动，模糊，低清晰度，过曝，欠曝，明显运动拖影，口型错位，字幕，水印，错误文字，新增角色，错误动作，非预期转场。';
-
-export const DEFAULT_DIRECTOR_NEGATIVE_PROMPT_EN =
-  'flicker, deformed characters, extra limbs, incorrect fingers, identity drift, clothing changes, scene structure changes, composition drift, wrong perspective, camera shake, blur, low resolution, overexposure, underexposure, obvious motion trails, lip-sync mismatch, subtitles, watermark, malformed text, new characters, incorrect actions, unintended transitions.';
 
 export type DirectorPromptLanguage = 'zh' | 'en';
 
@@ -96,19 +151,8 @@ function selectPromptLanguage(scene: SplitScene, requested: DirectorPromptLangua
 
 function localizedPrompt(scene: SplitScene, language: DirectorPromptLanguage): { image: string | undefined; video: string | undefined; endFrame: string | undefined } {
   return language === 'en'
-    ? { image: scene.imagePrompt?.trim(), video: scene.videoPrompt?.trim(), endFrame: scene.endFramePrompt?.trim() }
-    : { image: scene.imagePromptZh?.trim(), video: scene.videoPromptZh?.trim(), endFrame: scene.endFramePromptZh?.trim() };
-}
-
-export function buildDirectorNegativePrompt(scene: SplitScene, language?: PromptLanguage): string {
-  const selected = getDirectorPromptLanguage(language);
-  const custom = scene.negativePrompt?.trim();
-  if (custom) {
-    const tokens = custom.split(/[,，;；\n]+/).map((token) => token.trim()).filter(Boolean);
-    const filtered = tokens.filter((token) => selected === 'zh' ? hasChinese(token) : !hasChinese(token));
-    if (filtered.length > 0) return filtered.join(selected === 'zh' ? '，' : ', ');
-  }
-  return selected === 'en' ? DEFAULT_DIRECTOR_NEGATIVE_PROMPT_EN : DEFAULT_DIRECTOR_NEGATIVE_PROMPT;
+    ? { image: scene.imagePrompt?.trim(), video: stripGlobalNarrativeContext(scene.videoPrompt), endFrame: scene.endFramePrompt?.trim() }
+    : { image: scene.imagePromptZh?.trim(), video: stripGlobalNarrativeContext(scene.videoPromptZh), endFrame: scene.endFramePromptZh?.trim() };
 }
 
 /**
@@ -123,6 +167,7 @@ export function buildDirectorRenderPrompt(scene: SplitScene, language?: PromptLa
   const sections: Array<[string, string | undefined]> = [
     [label('画面设定', 'Visual setup'), prompts.image],
     [label('动作与视频', 'Motion'), prompts.video],
+    [label('尾帧设定', 'End frame'), prompts.endFrame],
     [label('画面描述', 'Visual description'), compatibleText(scene.visualDescription, selected)],
     [label('动作摘要', 'Action summary'), compatibleText(scene.actionSummary, selected)],
     [label('镜头运动', 'Camera movement'), presetLabel(CAMERA_MOVEMENT_PRESETS, scene.cameraMovement, selected)],
@@ -136,54 +181,11 @@ export function buildDirectorRenderPrompt(scene: SplitScene, language?: PromptLa
     [label('环境声', 'Ambient sound'), compatibleText(scene.ambientSound, selected)],
     [label('音效', 'Sound effects'), compatibleText(scene.soundEffectText, selected) || (scene.soundEffects?.length ? scene.soundEffects.join(selected === 'en' ? ', ' : '，') : undefined)],
     [label('对白', 'Dialogue'), compatibleText(scene.dialogue, selected)],
-    [label('尾帧状态', 'End frame'), scene.needsEndFrame ? prompts.endFrame : undefined],
-    [label('参考图说明', 'Reference images'), selected === 'en' ? 'Main image: base composition; start frame: opening state; end frame: closing state; scene reference: environment and spatial structure; location reference: camera position and layout; character reference: identity, appearance, and clothing.' : '主图=基础画面与整体构图；首帧=镜头开始状态；尾帧=镜头结束状态；场景参考图=环境外观与空间结构；位置参考图=机位、位置关系与环境布局；角色参考图=角色身份、外观与服装。'],
   ];
   return sections
     .filter(([, value]) => Boolean(value?.trim()))
     .map(([sectionLabel, value]) => `${sectionLabel}${selected === 'en' ? ': ' : '：'}${value!.trim()}`)
     .join('\n');
-}
-
-export function getDirectorRenderGovernanceErrors(
-  scene: SplitScene,
-  selectedWorkflowId?: string,
-  previousScenes: SplitScene[] = [],
-  currentFingerprint?: string,
-  requireWorkflowSelection = false,
-): string[] {
-  const errors: string[] = [];
-  const renderJobs = useRenderJobStore.getState();
-  const activeJob = scene.activeRenderJobId ? renderJobs.getJob(scene.activeRenderJobId) : undefined;
-  if (activeJob && isActiveStatus(activeJob.status)) {
-    errors.push('当前分镜已有活动渲染任务，请等待任务结束或取消后再提交');
-  }
-  if (scene.isStale) errors.push('当前分镜输入已过期，请重新确认后再提交');
-  if (scene.continuityStaleAfterActiveJob) errors.push('上游连续性已变化，当前任务完成后需要重新确认首帧');
-  const continuity = scene.continuitySuggestion;
-  if (continuity && continuity.confidence < 0.8 && !['manually_confirmed', 'manually_overridden'].includes(scene.continuityReviewStatus ?? '')) {
-    errors.push('连续性建议置信度不足，请先人工确认或修改');
-  }
-  const characterSelection = scene.characterReferenceSelection;
-  if (characterSelection && characterSelection.confidence < 0.8 && !['manually_confirmed', 'manually_overridden'].includes(characterSelection.reviewStatus)) {
-    errors.push('角色参考选择置信度不足，请先人工确认或修改');
-  }
-  if (scene.workflowSelection?.status === 'stale') {
-    errors.push('当前 workflow 选择已失效，请根据最新输入重新确认');
-  }
-  if (requireWorkflowSelection && selectedWorkflowId && !scene.workflowSelection) {
-    errors.push('当前分镜尚未确认 workflow 选择');
-  }
-  if (requireWorkflowSelection && selectedWorkflowId && scene.workflowSelection && scene.workflowSelection.selectedWorkflowId !== selectedWorkflowId) {
-    errors.push('当前分镜尚未确认所选 workflow');
-  }
-  if (currentFingerprint && scene.workflowSelection?.inputFingerprint && scene.workflowSelection.inputFingerprint !== currentFingerprint) {
-    errors.push('输入或参数已变化，当前 workflow 选择已过期，请重新确认');
-  }
-  if (selectedWorkflowId && scene.workflowSelection?.manuallyOverridden && scene.workflowSelection.selectedWorkflowId !== selectedWorkflowId) {
-    errors.push('当前手动选择的 workflow 与分镜审核结果不一致');
-  }
-  return errors;
 }
 
 function imageUri(...values: Array<string | null | undefined>): string | undefined {
@@ -217,182 +219,77 @@ function makeInput(
   return { role, uri, source, ...options };
 }
 
-function characterUri(character: Character, variationId?: string): string | undefined {
-  const variation = variationId ? character.variations?.find((item) => item.id === variationId) : undefined;
-  return imageUri(
-    variation?.referenceImage,
-    character.thumbnailUrl,
-    character.referenceImages?.[0],
-    character.views?.[0]?.imageBase64,
-    character.views?.[0]?.imageUrl,
-  );
-}
-
-function selectedScene(scene: SplitScene, scenes: Scene[]): Scene | undefined {
-  return scenes.find((item) => item.id === scene.sceneLibraryId);
-}
-
-function buildSceneReferences(
-  scene: SplitScene,
-  scenes: Scene[],
-  report: DirectorInputResolutionReport,
-): { sceneReferences: DirectorImageInput[]; locationReferences: DirectorImageInput[] } {
-  const selected = selectedScene(scene, scenes);
-  const sceneReferences: DirectorImageInput[] = [];
-  const locationReferences: DirectorImageInput[] = [];
-  if (!selected) {
-    if (scene.sceneReferenceImage && !scene.viewpointId && !scene.subViewId) {
-      const uri = imageUri(scene.sceneReferenceImage);
-      if (uri) {
-        sceneReferences.push({ role: 'scene', uri, source: 'explicit', sourceId: scene.sceneLibraryId });
-        note(report, 'scene', 'explicit', '使用当前分镜关联的父场景参考图', scene.sceneLibraryId);
-      }
-    }
-    return { sceneReferences, locationReferences };
-  }
-
-  if (selected.isViewpointVariant || selected.parentSceneId || scene.viewpointId || scene.subViewId) {
-    const parent = selected.parentSceneId ? scenes.find((item) => item.id === selected.parentSceneId) : undefined;
-    const parentUri = imageUri(parent?.referenceImage);
-    const locationUri = imageUri(scene.sceneReferenceImage, selected.referenceImage, selected.referenceImageBase64);
-    if (parentUri) {
-      sceneReferences.push({ role: 'scene', uri: parentUri, source: 'explicit', sourceId: parent?.id });
-      note(report, 'scene', 'explicit', '使用视角变体的父场景参考图', parent?.id);
-    }
-    if (locationUri) {
-      locationReferences.push({ role: 'location', uri: locationUri, source: 'explicit', sourceId: selected.id });
-      note(report, 'location', 'explicit', '使用已明确匹配的视角/位置参考图', selected.id);
-    } else {
-      note(report, 'location', 'missing', '位置参考缺失，不注入位置槽位', selected.id);
-    }
-    return { sceneReferences, locationReferences };
-  }
-
-  const uri = imageUri(scene.sceneReferenceImage, selected.referenceImage, selected.referenceImageBase64);
-  if (uri) {
-    sceneReferences.push({ role: 'scene', uri, source: 'explicit', sourceId: selected.id });
-    note(report, 'scene', 'explicit', '使用父场景普通参考图', selected.id);
-  }
-  return { sceneReferences, locationReferences };
-}
-
 export function buildDirectorRenderInputs(
   scene: SplitScene,
   options: DirectorRenderInputBuildOptions = {},
 ): DirectorRenderInputBuildResult {
   const report: DirectorInputResolutionReport = { notes: [], warnings: [], errors: [] };
-  const previousScenes = (options.previousScenes ?? []).filter((item) => item.id < scene.id).sort((a, b) => b.id - a.id);
-  const characters = options.characters ?? useCharacterLibraryStore.getState().characters;
-  const scenes = options.scenes ?? useSceneStore.getState().scenes;
-  const continuityMode = options.continuityMode ?? scene.continuityMode ?? 'independent';
-  const hasReferenceMedia = Boolean((scene as SplitScene & { referenceMedia?: DirectorReferenceMedia[] }).referenceMedia?.length);
-  const mediaOnlyH3 = options.workflowId === 'minimax-h3-production-reference-t2v-upscale-canvas' && hasReferenceMedia;
+  const mode: RenderReferenceMode = effectiveReferenceMode(scene);
+  const renderReferences = normalizeRenderReferences(scene);
+  const continuityStartUri = imageUri(
+    renderReferences.continuity.startFrame?.uri,
+    scene.imageDataUrl,
+    scene.imageHttpUrl,
+  );
+  const continuityEndUri = imageUri(renderReferences.continuity.endFrame?.uri);
+  const continuityStart = makeInput('main', continuityStartUri, renderReferences.continuity.startFrame ? 'explicit' : 'fallback', {
+    sourceId: String(scene.id),
+    fallback: !renderReferences.continuity.startFrame,
+  });
+  const continuityEnd = makeInput('end_frame', continuityEndUri, 'explicit', { sourceId: String(scene.id) });
+  const multimodalSlots = compactMedia([
+    ...renderReferences.multimodal.pictures.map((slot, slotIndex) => slot ? mediaFromSlot({ ...slot, kind: 'picture', slotIndex }) : undefined),
+    ...renderReferences.multimodal.videos.map((slot, slotIndex) => slot ? mediaFromSlot({ ...slot, kind: 'video', slotIndex }) : undefined),
+    ...renderReferences.multimodal.audios.map((slot, slotIndex) => slot ? mediaFromSlot({ ...slot, kind: 'audio', slotIndex }) : undefined),
+  ]);
 
-  const mainUri = imageUri(scene.imageDataUrl, scene.imageHttpUrl);
-  const main = makeInput('main', mainUri, 'explicit', { required: !mediaOnlyH3, sourceId: String(scene.id) });
-  if (main) note(report, 'main', 'explicit', '使用当前分镜主图', String(scene.id));
-  else if (!mediaOnlyH3) {
-    note(report, 'main', 'missing', '主图缺失');
-    report.errors.push('主图缺失，无法提交渲染');
-  } else {
-    note(report, 'main', 'missing', '动态 H3 参考媒体模式允许不提供主图');
+  const legacyMedia = ((scene as SplitScene & { referenceMedia?: DirectorReferenceMedia[] }).referenceMedia ?? [])
+    .filter((item) => item && typeof item.uri === 'string' && item.uri.trim())
+    .map((item, index) => ({ ...item, uri: item.uri.trim(), slotIndex: item.slotIndex ?? index }));
+  const multimodalMedia = (multimodalSlots.length ? multimodalSlots : (scene.renderReferences ? [] : legacyMedia)).filter((item): item is NonNullable<typeof item> => Boolean(item));
+  if (mode === 'multimodal') validateMultimodalMedia(multimodalMedia, report);
+  if (mode === 'continuity' && !continuityStart) report.errors.push('连续性模式需要首帧图片');
+  if (mode === 'multimodal' && scene.renderPrompt?.adjustedPromptStatus === 'ready' && scene.renderPrompt.adjustedPrompt?.trim() && !hasH3Sections(scene.renderPrompt.adjustedPrompt)) {
+    report.errors.push('AI 调整提示词缺少 MiniMax H3 六段式结构，请重新调整或编辑完整');
   }
-
-  let startFrame: DirectorImageInput | undefined;
-  if (continuityMode === 'shared_boundary') {
-    const previousShot = previousScenes[0];
-    const previous = previousScenes.find((item) => {
-      const uri = imageUri(item.endFrameImageUrl, item.endFrameHttpUrl);
-      const hasArchivedVideo = Boolean(item.videoMediaId);
-      const hasCompletedFrame = item.endFrameStatus === 'completed';
-      return Boolean(uri && !/^data:/i.test(uri)) && (hasArchivedVideo || hasCompletedFrame);
-    });
-    const previousUri = previous && imageUri(previous.endFrameImageUrl, previous.endFrameHttpUrl);
-    const manualUri = imageUri(options.manualStartFrameUri, scene.startFrameOverrideUri);
-    if (manualUri) {
-      startFrame = makeInput('start_frame', manualUri, 'manual', { sourceId: String(scene.id), sourceVersion: scene.startFrameSourceVersion });
-      note(report, 'start_frame', 'manual', '使用人工替代首帧并解除上游尾帧依赖', String(scene.id), scene.startFrameSourceVersion);
-    } else if (previous && previousUri) {
-      startFrame = makeInput('start_frame', previousUri, 'previous_shot', {
-        sourceId: String(previous.id),
-        sourceVersion: previous.videoMediaId ?? previous.endFrameHttpUrl ?? previous.endFrameImageUrl ?? undefined,
-      });
-      note(report, 'start_frame', 'previous_shot', '使用上一镜最近一次可用尾帧', String(previous.id), startFrame?.sourceVersion);
-    } else if (previousShot?.activeRenderJobId) {
-      const upstreamJob = useRenderJobStore.getState().getJob(previousShot.activeRenderJobId);
-      if (upstreamJob && isActiveStatus(upstreamJob.status)) {
-        note(report, 'start_frame', 'previous_shot', '等待上一镜归档尾帧后再注入首帧', String(previousShot.id));
-      } else {
-        note(report, 'start_frame', 'missing', '连续镜头没有可用上游尾帧或人工首帧');
-        report.errors.push('连续镜头缺少首帧，等待上游尾帧或提供人工替代首帧');
-      }
-    } else {
-      note(report, 'start_frame', 'missing', '连续镜头没有可用上游尾帧或人工首帧');
-      report.errors.push('连续镜头缺少首帧，等待上游尾帧或提供人工替代首帧');
-    }
-  } else if (main) {
-    startFrame = makeInput('start_frame', main.uri, 'fallback', { sourceId: String(scene.id), fallback: true });
-    note(report, 'start_frame', 'fallback', '独立镜头首帧回退到当前主图', String(scene.id));
-  }
-
-  let endFrame: DirectorImageInput | undefined;
-  if (scene.needsEndFrame) {
-    const uri = imageUri(scene.endFrameImageUrl, scene.endFrameHttpUrl);
-    endFrame = makeInput('end_frame', uri, 'explicit', { required: true, sourceId: String(scene.id) });
-    if (endFrame) note(report, 'end_frame', 'explicit', '使用当前分镜尾帧', String(scene.id));
-    else {
-      note(report, 'end_frame', 'missing', '分镜要求尾帧但尾帧缺失', String(scene.id));
-      report.errors.push('当前分镜要求尾帧，但尾帧图片缺失');
-    }
-  }
-
-  const references = buildSceneReferences(scene, scenes, report);
-  const excluded = new Set(scene.excludedCharacterReferenceIds ?? []);
-  const characterReferences: DirectorImageInput[] = [];
-  for (const characterId of (scene.characterReferenceSelection?.selectedCharacterIds ?? scene.characterIds ?? [])) {
-    if (excluded.has(characterId)) continue;
-    const character = characters.find((item) => item.id === characterId);
-    const uri = character && characterUri(character, scene.characterVariationMap?.[characterId]);
-    if (!uri) {
-      report.warnings.push(`角色 ${characterId} 缺少可用参考图`);
-      continue;
-    }
-    characterReferences.push({
-      role: 'character_reference',
-      uri,
-      source: 'explicit',
-      sourceId: characterId,
-      label: character?.name,
-    });
-  }
-  if (characterReferences.length > 4) {
-    report.errors.push('角色参考超过 4 个，必须先完成 AI/人工角色筛选后再提交');
-  }
-
-  const inputs: DirectorRenderInputs = {
-    main,
-    startFrame,
-    endFrame,
-    sceneReferences: references.sceneReferences.slice(0, 1),
-    locationReferences: references.locationReferences.slice(0, 1),
-    characterReferences: characterReferences.slice(0, 4),
-    referenceMedia: ((scene as SplitScene & { referenceMedia?: DirectorReferenceMedia[] }).referenceMedia ?? [])
-      .filter((item) => item && typeof item.uri === 'string' && item.uri.trim())
-      .map((item) => ({ ...item, uri: item.uri.trim() })),
+  const originalPrompt = options.prompt?.trim() || buildDirectorRenderPrompt(scene, 'zh');
+  const rawInputs: DirectorRenderInputs = {
+    mode,
+    main: mode === 'continuity' ? continuityStart : undefined,
+    startFrame: mode === 'continuity' ? continuityStart : undefined,
+    endFrame: mode === 'continuity' ? continuityEnd : undefined,
+    sceneReferences: [],
+    locationReferences: [],
+    characterReferences: [],
+    referenceMedia: mode === 'multimodal' ? multimodalMedia : [],
+    multimodal: mode === 'multimodal' ? {
+      pictures: multimodalMedia.filter((item) => item.kind === 'picture').map((item) => ({ ...item, slotIndex: item.slotIndex ?? 0 })),
+      videos: multimodalMedia.filter((item) => item.kind === 'video').map((item) => ({ ...item, slotIndex: item.slotIndex ?? 0 })),
+      audios: multimodalMedia.filter((item) => item.kind === 'audio').map((item) => ({ ...item, slotIndex: item.slotIndex ?? 0 })),
+    } : undefined,
+    originalPrompt,
+    adjustedPrompt: scene.renderPrompt?.adjustedPrompt,
+    adjustedPromptStatus: scene.renderPrompt?.adjustedPromptStatus,
   };
+  const resolution = { inputs: rawInputs, ignoredInputs: [] as IgnoredRenderInput[] };
+  const inputs = resolution.inputs;
+  const ignoredInputs = resolution.ignoredInputs;
+  if (ignoredInputs.length) report.ignoredInputs = ignoredInputs;
   const fingerprint = stableRenderFingerprint({
+    promptContractVersion: DIRECTOR_PROMPT_CONTRACT_VERSION,
     sceneId: scene.id,
-    continuityMode,
-    prompt: options.prompt ?? buildDirectorRenderPrompt(scene),
-    negativePrompt: buildDirectorNegativePrompt(scene),
+    mode,
+    prompt: originalPrompt,
     duration: scene.duration,
     aspectRatio: options.aspectRatio ?? (scene.width && scene.height ? `${scene.width}:${scene.height}` : undefined),
     workflowId: options.workflowId,
     instanceUrl: options.instanceUrl,
     videoResolution: options.videoResolution,
     seed: options.seed,
-    inputs: allDirectorImageInputs(inputs),
     referenceMedia: inputs.referenceMedia ?? [],
+    multimodal: inputs.multimodal,
+    originalPrompt: inputs.originalPrompt,
+    continuity: mode === 'continuity' ? { start: continuityStart?.uri, end: continuityEnd?.uri } : undefined,
   });
-  return { inputs, report, fingerprint };
+  return { inputs, report, fingerprint, ignoredInputs };
 }

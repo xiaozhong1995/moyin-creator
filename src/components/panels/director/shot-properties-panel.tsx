@@ -307,7 +307,7 @@ export function ShotPropertiesPanel({
       updateShot(projectId, selectedShot.id, {
         videoUrl,
         videoStatus: "completed",
-        interval: { videoUrl, duration: 3, status: "completed" },
+        interval: { videoUrl, duration: 5, status: "completed" },
       });
 
       // Update preview

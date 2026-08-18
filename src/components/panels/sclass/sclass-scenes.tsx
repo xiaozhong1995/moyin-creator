@@ -1150,9 +1150,35 @@ export function SClassScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
           row: s.row,
           col: s.col,
           // Pass existing script data for better context
+          sceneLocation: s.sceneLocation,
           actionSummary: s.actionSummary,
           cameraMovement: s.cameraMovement,
           dialogue: s.dialogue,
+          duration: s.duration,
+          shotSize: s.shotSize,
+          visualDescription: s.visualDescription,
+          characterBlocking: s.characterBlocking,
+          cameraPosition: s.cameraPosition,
+          visualFocus: s.visualFocus,
+          rhythm: s.rhythm,
+          ambientSound: s.ambientSound,
+          soundEffectText: s.soundEffectText,
+          soundEffects: s.soundEffects,
+          emotionTags: s.emotionTags.map((tag) => String(tag)),
+          lightingStyle: s.lightingStyle,
+          lightingDirection: s.lightingDirection,
+          colorTemperature: s.colorTemperature,
+          lightingNotes: s.lightingNotes,
+          depthOfField: s.depthOfField,
+          focusTarget: s.focusTarget,
+          focusTransition: s.focusTransition,
+          cameraRig: s.cameraRig,
+          movementSpeed: s.movementSpeed,
+          backgroundMusic: s.backgroundMusic,
+          audioAmbientEnabled: s.audioAmbientEnabled,
+          audioSfxEnabled: s.audioSfxEnabled,
+          audioDialogueEnabled: s.audioDialogueEnabled,
+          audioBgmEnabled: s.audioBgmEnabled,
           // Additional fields for text-based generation
           sceneName: s.sceneName,
           sceneDescription: s.sceneLocation,
@@ -1287,7 +1313,7 @@ export function SClassScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
             aspectRatio: storyboardConfig.aspectRatio,
             mediaType: getMediaType(currentStyleId),
           });
-          const videoDuration = Math.max(4, Math.min(12, scene.duration || 5));
+          const videoDuration = Math.max(4, Math.min(15, scene.duration || 5));
           
           const submitResponse = await fetch(`${baseUrl}/api/ai/video`, {
             method: 'POST',
@@ -1523,9 +1549,9 @@ export function SClassScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
       });
       
       // 使用用户设置的时长，默认 5 秒
-      // Seedance 1.5 Pro 要求 4-12 秒，强制限制范围
+      // Seedance 支持 4-15 秒，保留用户/剧本的连续性时长
       const rawDuration = scene.duration || 5;
-      const videoDuration = Math.max(4, Math.min(12, rawDuration));
+      const videoDuration = Math.max(4, Math.min(15, rawDuration));
 
       console.log('[SplitScenes] Video generation params:', {
         sceneId,

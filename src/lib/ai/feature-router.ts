@@ -228,6 +228,10 @@ export function getFeatureNotConfiguredMessage(feature: AIFeature): string {
 import { callChatAPI } from '@/lib/script/script-parser';
 
 export interface CallFeatureAPIOptions {
+  /** 直接调用时使用的配置快照，避免异步任务期间功能路由尚未恢复。 */
+  apiKey?: string;
+  baseUrl?: string;
+  provider?: string;
   /** 自定义温度，默认 0.7 */
   temperature?: number;
   /** 自定义最大输出 token 数（默认 4096，推理模型建议设置更高） */
@@ -238,6 +242,14 @@ export interface CallFeatureAPIOptions {
   configOverride?: FeatureConfig;
   /** 关闭推理模型深度思考（智谱 GLM-4.7/4.5 等），默认 true */
   disableThinking?: boolean;
+  /** OpenAI 推理模型的推理强度；未指定时由 disableThinking 和模型类型自动决定。 */
+  reasoningEffort?: 'none' | 'low' | 'medium' | 'high' | 'xhigh';
+  /** 单次请求超时（毫秒）。 */
+  timeoutMs?: number;
+  /** 临时错误最大重试次数。 */
+  maxRetries?: number;
+  /** 请求阶段标识，仅用于诊断日志和错误信息。 */
+  requestLabel?: string;
 }
 
 /**
@@ -256,8 +268,28 @@ export async function callFeatureAPI(
   userPrompt: string,
   options?: CallFeatureAPIOptions
 ): Promise<string> {
-  // 使用指定配置或轮询获取
+  // 主流程可传入点击时的配置快照，避免持久化配置异步恢复期间在发请求前丢失。
+  const directApiKey = options?.apiKey?.trim();
+  const directBaseUrl = options?.baseUrl?.trim();
+  const directModel = options?.modelOverride?.trim();
   const config = options?.configOverride || getFeatureConfig(feature);
+
+  if (directApiKey && directBaseUrl && directModel) {
+    console.log(`[callFeatureAPI] 使用调用方配置快照: ${feature}`);
+    return await callChatAPI(systemPrompt, userPrompt, {
+      apiKey: directApiKey,
+      provider: options?.provider || 'openai',
+      baseUrl: directBaseUrl,
+      model: directModel,
+      temperature: options?.temperature,
+      maxTokens: options?.maxTokens,
+      disableThinking: options?.disableThinking ?? true,
+      reasoningEffort: options?.reasoningEffort,
+      timeoutMs: options?.timeoutMs,
+      maxRetries: options?.maxRetries,
+      requestLabel: options?.requestLabel,
+    });
+  }
   
   if (!config) {
     throw new Error(getFeatureNotConfiguredMessage(feature));
@@ -290,6 +322,10 @@ export async function callFeatureAPI(
     maxTokens: options?.maxTokens,
     keyManager: config.keyManager,
     disableThinking,
+    reasoningEffort: options?.reasoningEffort,
+    timeoutMs: options?.timeoutMs,
+    maxRetries: options?.maxRetries,
+    requestLabel: options?.requestLabel,
   });
 }
 

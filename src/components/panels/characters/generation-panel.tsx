@@ -82,11 +82,13 @@ interface GenerationPanelProps {
 }
 
 export function GenerationPanel({ selectedCharacter, onCharacterCreated }: GenerationPanelProps) {
-  const { 
-    addCharacter, 
+  const {
+    addCharacter,
     updateCharacter,
     addCharacterView,
+    setCharacterPendingPreview,
     selectCharacter,
+    characters,
     generationStatus,
     generatingCharacterId,
     setGenerationStatus,
@@ -136,6 +138,21 @@ export function GenerationPanel({ selectedCharacter, onCharacterCreated }: Gener
   // Preview state
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [previewCharacterId, setPreviewCharacterId] = useState<string | null>(null);
+
+  // The preview belongs to the character, not to this panel instance. This also
+  // restores it when the Characters tab is mounted again.
+  const pendingCharacter = selectedCharacter?.pendingPreview
+    ? selectedCharacter
+    : characters
+        .filter((character) => character.pendingPreview && (!activeProjectId || character.projectId === activeProjectId))
+        .sort((a, b) => (b.pendingPreview?.generatedAt || 0) - (a.pendingPreview?.generatedAt || 0))[0];
+  const pendingPreview = pendingCharacter?.pendingPreview;
+
+  useEffect(() => {
+    if (!pendingPreview || !pendingCharacter) return;
+    setPreviewUrl(pendingPreview.imageUrl);
+    setPreviewCharacterId(pendingCharacter.id);
+  }, [pendingCharacter?.id, pendingPreview]);
   
   // AI 校准信息折叠区状态：有数据时默认展开
   const [calibrationExpanded, setCalibrationExpanded] = useState(true);
@@ -421,7 +438,20 @@ export function GenerationPanel({ selectedCharacter, onCharacterCreated }: Gener
         styleId,
       });
       
-      setPreviewUrl(result.imageUrl);
+      // Persist the generated file immediately, while keeping it out of the
+      // formal character views until the user confirms it.
+      const previewImageUrl = result.imageUrl.startsWith('local-image://')
+        ? result.imageUrl
+        : await saveImageToLocal(
+            result.imageUrl,
+            'characters',
+            `pending_${targetId}_${Date.now()}.png`
+          );
+      setCharacterPendingPreview(targetId, {
+        imageUrl: previewImageUrl,
+        generatedAt: Date.now(),
+      });
+      setPreviewUrl(previewImageUrl);
       setPreviewCharacterId(targetId);
       setGenerationStatus('completed');
       toast.success("图片生成完成，请预览确认");
@@ -440,12 +470,16 @@ export function GenerationPanel({ selectedCharacter, onCharacterCreated }: Gener
     toast.loading("正在保存图片到本地...", { id: 'saving-preview' });
     
     try {
+      const targetCharacter = characters.find((character) => character.id === previewCharacterId);
+      const targetName = targetCharacter?.name || name || '未命名角色';
       // Save image to local storage
-      const localPath = await saveImageToLocal(
-        previewUrl, 
-        'characters', 
-        `${name.replace(/[^a-zA-Z0-9\u4e00-\u9fa5]/g, '_')}.png`
-      );
+      const localPath = previewUrl.startsWith('local-image://')
+        ? previewUrl
+        : await saveImageToLocal(
+            previewUrl,
+            'characters',
+            `${targetName.replace(/[^a-zA-Z0-9\u4e00-\u9fa5]/g, '_')}.png`
+          );
 
       // Save view with local path
       addCharacterView(previewCharacterId, {
@@ -453,14 +487,15 @@ export function GenerationPanel({ selectedCharacter, onCharacterCreated }: Gener
         imageUrl: localPath,
       });
 
-      const visualTraits = `${name} character, ${description.substring(0, 200)}`;
+      const visualTraits = `${targetName} character, ${(targetCharacter?.description || description).substring(0, 200)}`;
       updateCharacter(previewCharacterId, { visualTraits });
+      setCharacterPendingPreview(previewCharacterId, null);
 
       // 同步归档到素材库 AI图片 文件夹
       const aiFolderId = getOrCreateCategoryFolder('ai-image');
       addMediaFromUrl({
         url: localPath,
-        name: `角色-${name || '未命名'}`,
+        name: `角色-${targetName}`,
         type: 'image',
         source: 'ai-image',
         folderId: aiFolderId,
@@ -477,6 +512,9 @@ export function GenerationPanel({ selectedCharacter, onCharacterCreated }: Gener
   };
 
   const handleDiscardPreview = () => {
+    if (previewCharacterId) {
+      setCharacterPendingPreview(previewCharacterId, null);
+    }
     setPreviewUrl(null);
     setPreviewCharacterId(null);
   };

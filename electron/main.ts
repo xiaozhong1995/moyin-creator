@@ -1702,7 +1702,8 @@ app.whenReady().then(() => {
   registerAudioIpc()
 
   scheduleAutoClean()
-  // Handle local-image:// protocol
+  // Handle local-image:// protocol. Video elements require byte-range support
+  // to probe duration and seek reliably (especially for MP4 files).
   protocol.handle('local-image', async (request) => {
     try {
       // URL format: local-image://category/filename
@@ -1710,10 +1711,14 @@ app.whenReady().then(() => {
       const category = url.hostname
       const filename = decodeURIComponent(url.pathname.slice(1)) // Remove leading / and decode
       const filePath = path.join(getMediaRoot(), category, filename)
-      
-      // Read file directly
-      const data = fs.readFileSync(filePath)
-      
+
+      if (!category || !filename || category.includes('..') || filename.includes('..')) {
+        return new Response('Invalid local media path', { status: 400 })
+      }
+      if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+        return new Response('Local media not found', { status: 404 })
+      }
+
       // Determine MIME type based on extension
       const ext = path.extname(filename).toLowerCase()
       const mimeTypes: Record<string, string> = {
@@ -1732,13 +1737,57 @@ app.whenReady().then(() => {
         '.mkv': 'video/x-matroska',
       }
       const mimeType = mimeTypes[ext] || 'application/octet-stream'
-      
-      return new Response(data, {
-        headers: { 'Content-Type': mimeType }
+
+      const size = fs.statSync(filePath).size
+      const baseHeaders = {
+        'Accept-Ranges': 'bytes',
+        'Content-Type': mimeType,
+        'Cache-Control': 'private, max-age=3600',
+      }
+
+      if (request.method === 'HEAD') {
+        return new Response(null, {
+          status: 200,
+          headers: { ...baseHeaders, 'Content-Length': String(size) },
+        })
+      }
+
+      const range = request.headers.get('range')
+      if (range) {
+        const match = /^bytes=(\d*)-(\d*)$/i.exec(range.trim())
+        if (!match) return new Response('Invalid range', { status: 416, headers: baseHeaders })
+
+        const hasStart = Boolean(match[1])
+        const hasEnd = Boolean(match[2])
+        const requestedStart = hasStart ? Number(match[1]) : 0
+        const requestedEnd = hasEnd ? Number(match[2]) : size - 1
+        const start = hasStart ? requestedStart : Math.max(0, size - requestedEnd)
+        const end = hasStart && hasEnd ? Math.min(requestedEnd, size - 1) : size - 1
+        if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start > end || start >= size) {
+          return new Response('Range not satisfiable', {
+            status: 416,
+            headers: { ...baseHeaders, 'Content-Range': `bytes */${size}` },
+          })
+        }
+
+        const data = fs.readFileSync(filePath).subarray(start, end + 1)
+        return new Response(data, {
+          status: 206,
+          headers: {
+            ...baseHeaders,
+            'Content-Length': String(data.byteLength),
+            'Content-Range': `bytes ${start}-${end}/${size}`,
+          },
+        })
+      }
+
+      return new Response(fs.readFileSync(filePath), {
+        status: 200,
+        headers: { ...baseHeaders, 'Content-Length': String(size) },
       })
     } catch (error) {
-      console.error('Failed to load local image:', error)
-      return new Response('Image not found', { status: 404 })
+      console.error('Failed to load local media:', error)
+      return new Response('Local media not found', { status: 404 })
     }
   })
   

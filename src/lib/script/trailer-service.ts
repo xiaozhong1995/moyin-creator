@@ -284,6 +284,8 @@ export function convertShotsToSplitScenes(
     imagePromptZh: shot.imagePromptZh || shot.visualDescription || '',
     videoPrompt: shot.videoPrompt || '',
     videoPromptZh: shot.videoPromptZh || '',
+    videoPromptSimple: shot.videoPromptSimple || '',
+    videoPromptSimpleZh: shot.videoPromptSimpleZh || '',
     endFramePrompt: shot.endFramePrompt || '',
     endFramePromptZh: shot.endFramePromptZh || '',
     needsEndFrame: shot.needsEndFrame || false,
@@ -296,8 +298,8 @@ export function convertShotsToSplitScenes(
     characterIds: [],
     emotionTags: (shot.emotionTags || []) as any,
     shotSize: shot.shotSize as any || null,
-    // Seedance 1.5 Pro 要求 4-12 秒，强制限制范围
-    duration: Math.max(4, Math.min(12, shot.duration || 5)),
+    // Seedance 支持 4-15 秒，强制限制范围
+    duration: Math.max(4, Math.min(15, shot.duration || 5)),
     ambientSound: shot.ambientSound || '',
     soundEffects: [],
     soundEffectText: shot.soundEffect || '',

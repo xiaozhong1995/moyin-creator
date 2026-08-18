@@ -110,6 +110,8 @@ function applyCalibrationToScene(
     imagePromptZh: calibration.imagePromptZh || scene.imagePromptZh,
     videoPrompt: calibration.videoPrompt || scene.videoPrompt,
     videoPromptZh: calibration.videoPromptZh || scene.videoPromptZh,
+    videoPromptSimple: calibration.videoPromptSimple || scene.videoPromptSimple,
+    videoPromptSimpleZh: calibration.videoPromptSimpleZh || scene.videoPromptSimpleZh,
     endFramePrompt: calibration.endFramePrompt || scene.endFramePrompt,
     endFramePromptZh: calibration.endFramePromptZh || scene.endFramePromptZh,
     needsEndFrame: calibration.needsEndFrame ?? scene.needsEndFrame,

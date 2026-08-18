@@ -80,6 +80,7 @@ import { SceneLibrarySelector } from "../director/scene-library-selector";
 import { MediaLibrarySelector } from "../director/media-library-selector";
 import { EditableTextField } from "../director/editable-text-field";
 import { useResolvedImageUrl } from "@/hooks/use-resolved-image-url";
+import { normalizeMediaUrl } from "@/lib/media-url";
 
 export interface SplitSceneCardProps {
   scene: SplitScene;
@@ -177,6 +178,7 @@ export function SClassSceneCard({
   // Resolve local-image:// paths to displayable URLs
   const resolvedImageUrl = useResolvedImageUrl(effectiveImageUrl);
   const resolvedEndFrameUrl = useResolvedImageUrl(effectiveEndFrameUrl);
+  const resolvedVideoUrl = normalizeMediaUrl(scene.videoUrl);
 
   // 开始编辑某个提示词
   const startEditing = (type: 'image' | 'video' | 'endFrame') => {
@@ -284,25 +286,25 @@ export function SClassSceneCard({
 
   // Status helpers
   const isImageGenerating = scene.imageStatus === 'generating' || scene.imageStatus === 'uploading';
-  const isVideoReady = scene.videoStatus === 'completed' && scene.videoUrl;
+  const isVideoReady = scene.videoStatus === 'completed' && resolvedVideoUrl;
   const isVideoGenerating = scene.videoStatus === 'generating' || scene.videoStatus === 'uploading';
   const isVideoFailed = scene.videoStatus === 'failed';
   const isVideoModerationSkipped = isVideoFailed && scene.videoError?.startsWith('MODERATION_SKIPPED:');
   const hasImage = !!effectiveImageUrl;
   const hasEndFrame = !!effectiveEndFrameUrl;
-  const canDragVideo = isVideoReady && scene.videoUrl;
+  const canDragVideo = Boolean(isVideoReady && resolvedVideoUrl);
 
   // Handle drag start for video
   const handleVideoDragStart = (e: React.DragEvent) => {
-    if (!canDragVideo || !scene.videoUrl) return;
+    if (!canDragVideo || !resolvedVideoUrl) return;
     
     const dragData = {
       id: scene.videoMediaId || `scene-${scene.id}-video`,
       type: 'video',
       name: `分镜 ${scene.id + 1} - AI视频`,
-      url: scene.videoUrl,
+      url: resolvedVideoUrl,
       thumbnailUrl: scene.imageDataUrl,
-      duration: 5,
+      duration: scene.duration || 5,
     };
     
     e.dataTransfer.setData('application/x-media-item', JSON.stringify(dragData));
@@ -816,15 +818,15 @@ export function SClassSceneCard({
             </div>
           )}
           
-          {isVideoReady && scene.videoUrl && (
+          {isVideoReady && resolvedVideoUrl && (
             <div className="flex items-center gap-1">
               <div 
                 className="flex-1 aspect-video max-w-[120px] bg-muted rounded overflow-hidden cursor-pointer relative"
-                onClick={() => setPreviewItem({ type: 'video', url: scene.videoUrl!, name: `分镜 ${scene.id + 1} 视频` })}
+                onClick={() => setPreviewItem({ type: 'video', url: resolvedVideoUrl, name: `分镜 ${scene.id + 1} 视频` })}
                 draggable={!!canDragVideo}
                 onDragStart={handleVideoDragStart}
               >
-                <video src={scene.videoUrl} className="w-full h-full object-cover" muted preload="none" poster={resolvedImageUrl || undefined} />
+                <video src={resolvedVideoUrl} className="w-full h-full object-cover" muted preload="metadata" poster={resolvedImageUrl || undefined} />
                 <div className="absolute inset-0 flex items-center justify-center bg-black/30">
                   <Play className="h-4 w-4 text-white" />
                 </div>

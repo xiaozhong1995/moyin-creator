@@ -33,6 +33,9 @@ import { useCharacterLibraryStore } from "@/stores/character-library-store";
 import { useAPIConfigStore } from "@/stores/api-config-store";
 import { retryOperation } from "@/lib/utils/retry";
 import { ApiKeyManager } from "@/lib/api-key-manager";
+import { getModelLimits } from "@/lib/ai/model-registry";
+import { isAIOutputTruncatedError } from "./storyboard-contracts";
+import { getStoryboardBatchSize } from "./storyboard-prompts";
 import { getStyleDescription, getMediaType } from "@/lib/constants/visual-styles";
 import { buildCinematographyGuidance } from "@/lib/constants/cinematography-profiles";
 import { getMediaTypeGuidance } from "@/lib/generation/media-type-tokens";
@@ -41,6 +44,10 @@ import { analyzeSceneViewpoints, type ViewpointAnalysisOptions } from "./viewpoi
 import { runStaggered } from "@/lib/utils/concurrency";
 import { calibrateShotsMultiStage } from "./shot-calibration-stages";
 import { buildSeriesContextSummary } from "./series-meta-sync";
+import type { ReferenceIntentSuggestion } from '@/lib/render/director-render-input';
+import { buildShotValidationFeedback, validateAIGeneratedShots, type ShotBeat } from './shot-generation-validator';
+import { cleanJsonString, safeParseJson } from '@/lib/utils/json-cleaner';
+import { selectMostCompleteEpisodeRawScript, selectMostCompleteScriptEpisode } from './episode-normalizer';
 
 export interface ImportResult {
   success: boolean;
@@ -55,6 +62,7 @@ export interface GenerateShotsOptions {
   apiKey: string;
   provider: string;
   baseUrl?: string;
+  model?: string;
   styleId: string;
   targetDuration: string;
   promptLanguage?: import('@/types/script').PromptLanguage;
@@ -63,9 +71,17 @@ export interface GenerateShotsOptions {
 export interface GenerateEpisodeShotsResult {
   shots: Shot[];
   viewpointAnalyzed: boolean;
+  /** 视角分析已转入后台，不能阻塞分镜落库和主流程。 */
+  viewpointAnalysisPending?: boolean;
   viewpointSkippedReason?: string;
 }
 
+// 防止用户快速重复生成时，上一轮后台视角分析覆盖新一轮结果。
+const activeViewpointTasks = new Map<string, string>();
+
+function viewpointTaskKey(projectId: string, episodeIndex: number): string {
+  return `${projectId}:${episodeIndex}`;
+}
 /**
  * 导入完整剧本
  * @param fullText 完整剧本文本
@@ -191,7 +207,7 @@ export async function importSingleEpisodeContent(
       return { success: false, sceneCount: 0, error: '项目或剧本数据不存在' };
     }
 
-    const scriptData = project.scriptData;
+    const scriptData = project.scriptData!;
     const episode = scriptData.episodes.find(e => e.index === episodeIndex);
     if (!episode) {
       return { success: false, sceneCount: 0, error: `找不到第 ${episodeIndex} 集` };
@@ -327,6 +343,8 @@ ${background?.era ? `时代：${background.era}` : ''}
     const result = await callFeatureAPI('script_analysis', system, user, {
       temperature: 0.3,
       maxTokens: 512,
+      timeoutMs: 60_000,
+      maxRetries: 1,
     });
     if (!result) return;
 
@@ -379,6 +397,9 @@ export async function generateEpisodeShots(
   options: GenerateShotsOptions,
   onProgress?: (message: string) => void
 ): Promise<GenerateEpisodeShotsResult> {
+  return generateEpisodeShotsStaged(episodeIndex, projectId, options, onProgress);
+
+  /*
   const store = useScriptStore.getState();
   const project = store.projects[projectId];
   
@@ -386,9 +407,7 @@ export async function generateEpisodeShots(
     throw new Error("项目不存在");
   }
   
-  const episodeScript = project.episodeRawScripts.find(
-    (ep) => ep.episodeIndex === episodeIndex
-  );
+  const episodeScript = selectMostCompleteEpisodeRawScript(project.episodeRawScripts, episodeIndex) as EpisodeRawScript;
   
   if (!episodeScript) {
     throw new Error(`找不到第 ${episodeIndex} 集的剧本`);
@@ -403,12 +422,12 @@ export async function generateEpisodeShots(
     onProgress?.(`正在为第 ${episodeIndex} 集生成分镜...`);
     
     // 获取该集对应的场景
-    const scriptData = project.scriptData;
+    const scriptData = project.scriptData as ScriptData;
     if (!scriptData) {
       throw new Error("剧本数据不存在");
     }
     
-    const episode = scriptData.episodes.find((ep) => ep.index === episodeIndex);
+    const episode = selectMostCompleteScriptEpisode(scriptData.episodes, episodeIndex) as ScriptData['episodes'][number];
     if (!episode) {
       throw new Error(`找不到第 ${episodeIndex} 集的结构数据`);
     }
@@ -444,35 +463,46 @@ export async function generateEpisodeShots(
       (shot) => shot.episodeId !== episode.id
     );
     const allShots = [...existingShots, ...newShots];
-    
+
     store.setShots(projectId, allShots);
-    
-    // === AI 视角分析（分镜生成后自动执行）===
+    console.log(`[generateEpisodeShots] ✅ 分镜已落库: ${newShots.length} 个，主生成阶段结束`);
+    store.updateEpisodeRawScript(projectId, episodeIndex, {
+      shotGenerationStatus: 'completed',
+      lastGeneratedAt: Date.now(),
+    });
+    onProgress?.(`第 ${episodeIndex} 集分镜已生成并保存，共 ${newShots.length} 个分镜`);
+
+    // === AI 视角分析（后台执行，不阻塞分镜生成）===
     let viewpointAnalyzed = false;
     let viewpointSkippedReason: string | undefined;
     let analysisExecuted = false;
     let viewpointCount = 0;
-    
-    console.log('\n============================================');
-    console.log('[generateEpisodeShots] === 开始 AI 视角分析 ===');
-    console.log('[generateEpisodeShots] apiKey:', options.apiKey ? `已配置(长度${options.apiKey.length})` : '未配置');
-    console.log('[generateEpisodeShots] provider:', options.provider);
-    console.log('[generateEpisodeShots] baseUrl:', options.baseUrl || '默认');
-    console.log('[generateEpisodeShots] episodeScenes.length:', episodeScenes.length);
-    console.log('[generateEpisodeShots] newShots.length:', newShots.length);
-    console.log('============================================\n');
-    
-    if (!options.apiKey) {
-      viewpointSkippedReason = 'apiKey 未配置';
-      console.error('[generateEpisodeShots] ❌ 跳过 AI 视角分析: apiKey 未配置');
-    } else if (episodeScenes.length === 0) {
-      viewpointSkippedReason = '无场景';
-      console.warn('[generateEpisodeShots] ⚠️ 跳过 AI 视角分析: 无场景');
-    }
-    
-    if (options.apiKey && episodeScenes.length > 0) {
-      onProgress?.(`正在 AI 分析场景视角（共 ${episodeScenes.length} 个场景）...`);
-      
+    let fallbackSceneCount = 0;
+    const viewpointTaskKeyValue = viewpointTaskKey(projectId, episodeIndex);
+    const viewpointTaskId = `${viewpointTaskKeyValue}:${Date.now()}`;
+
+    void (async () => {
+      const analysisStartedAt = Date.now();
+      console.log(`[generateEpisodeShots] === 后台 AI 视角分析开始（${episodeScenes.length} 个场景）===`);
+      console.log('[generateEpisodeShots] apiKey:', options.apiKey ? `已配置(长度${options.apiKey.length})` : '未配置');
+      console.log('[generateEpisodeShots] provider:', options.provider);
+      console.log('[generateEpisodeShots] baseUrl:', options.baseUrl || '默认');
+      console.log('[generateEpisodeShots] newShots.length:', newShots.length);
+
+      if (!options.apiKey) {
+        viewpointSkippedReason = 'apiKey 未配置';
+        console.error('[generateEpisodeShots] ❌ 跳过 AI 视角分析: apiKey 未配置');
+        return;
+      }
+      if (episodeScenes.length === 0 || newShots.length === 0) {
+        viewpointSkippedReason = '无场景或无分镜';
+        console.warn('[generateEpisodeShots] ⚠️ 跳过 AI 视角分析: 无场景或无分镜');
+        return;
+      }
+
+      activeViewpointTasks.set(viewpointTaskKeyValue, viewpointTaskId);
+      useScriptStore.getState().setCalibrationState(projectId, { viewpointAnalysisStatus: 'analyzing' });
+
       try {
         // 获取本集大纲和关键事件
         const episodeSynopsis = episodeScript.synopsis || '';
@@ -496,7 +526,7 @@ export async function generateEpisodeShots(
         // 获取并发数配置（使用顶部静态导入的 store）
         // 智谱 API 并发限制较严，视角分析最多使用 10 个并发
         const userConcurrency = useAPIConfigStore.getState().concurrency || 1;
-        const concurrency = Math.min(userConcurrency, 10);
+        const concurrency = Math.min(Math.max(userConcurrency, 1), 10);
         console.log(`[generateEpisodeShots] 使用并发数: ${concurrency} (用户设置: ${userConcurrency}, 上限: 10)`);
         
         // 为每个场景分析视角（支持并发）
@@ -522,6 +552,10 @@ export async function generateEpisodeShots(
           
           console.log(`[generateEpisodeShots] 🔄 调用 analyzeSceneViewpoints for "${scene.location}"...`);
           const result = await analyzeSceneViewpoints(scene, sceneShots, viewpointOptions);
+          if (result.usedFallback) {
+            fallbackSceneCount += 1;
+            console.warn(`[generateEpisodeShots] ⚠️ 场景 "${scene.location}" 视角分析失败，已使用兜底视角: ${result.errorMessage || '未知错误'}`);
+          }
           console.log(`[generateEpisodeShots] ✅ AI 分析完成，返回 ${result.viewpoints.length} 个视角:`, 
             result.viewpoints.map(v => v.name).join(', '));
           console.log(`[generateEpisodeShots] 📝 analysisNote: ${result.analysisNote}`);
@@ -529,15 +563,20 @@ export async function generateEpisodeShots(
           return { scene, sceneShots, result };
         };
         
-        // 错开启动的并发控制：每5秒启动一个新任务，同时最多 concurrency 个
+        // 视角分析不是主生成链路，不再人为每个场景等待 5 秒；仅保留并发上限。
         const settledResults = await runStaggered(
           sceneAnalysisTasks.map((_, taskIndex) => async () => {
             console.log(`[generateEpisodeShots] 🚀 启动场景 ${taskIndex + 1}/${sceneAnalysisTasks.length}`);
             return await processScene(taskIndex);
           }),
           concurrency,
-          5000
+          0
         );
+
+        if (activeViewpointTasks.get(viewpointTaskKeyValue) !== viewpointTaskId) {
+          console.log('[generateEpisodeShots] ⏭️ 忽略过期视角分析结果，避免覆盖新一轮分镜');
+          return;
+        }
         
         // 处理所有结果
         for (const settledResult of settledResults) {
@@ -638,10 +677,19 @@ export async function generateEpisodeShots(
           }
         });
         
-        store.setScriptData(projectId, {
-          ...scriptData,
-          scenes: updatedScenes,
-        });
+        const latestProject = useScriptStore.getState().projects[projectId];
+        const latestScriptData = latestProject?.scriptData;
+        if (latestScriptData) {
+          const analyzedSceneIds = new Set(episodeScenes.map(scene => scene.id));
+          useScriptStore.getState().setScriptData(projectId, {
+            ...latestScriptData,
+            scenes: latestScriptData.scenes.map(scene => {
+              if (!analyzedSceneIds.has(scene.id)) return scene;
+              const analyzedScene = updatedScenes.find(item => item.id === scene.id);
+              return analyzedScene || scene;
+            }),
+          });
+        }
         
         console.log('[generateEpisodeShots] ✅ AI 视角已保存到 store');
         console.log('[generateEpisodeShots] 总计 AI 分析视角数:', viewpointCount);
@@ -653,6 +701,11 @@ export async function generateEpisodeShots(
         }
         
         onProgress?.(`AI 视角分析完成（${viewpointCount} 个视角）`);
+        if (activeViewpointTasks.get(viewpointTaskKeyValue) === viewpointTaskId) {
+          useScriptStore.getState().setCalibrationState(projectId, {
+            viewpointAnalysisStatus: fallbackSceneCount > 0 ? 'error' : 'completed',
+          });
+        }
       } catch (e) {
         const err = e as Error;
         console.error('\n============================================');
@@ -662,24 +715,34 @@ export async function generateEpisodeShots(
         console.error('[generateEpisodeShots] Error stack:', err.stack);
         console.error('============================================\n');
         viewpointSkippedReason = `AI 分析失败: ${err.message}`;
-        // 不影响主流程，但记录详细错误
+        // 不影响已保存的分镜；视角分析单独失败。
+        if (activeViewpointTasks.get(viewpointTaskKeyValue) === viewpointTaskId) {
+          useScriptStore.getState().setCalibrationState(projectId, { viewpointAnalysisStatus: 'error' });
+        }
+      } finally {
+        console.log(`[generateEpisodeShots] === 后台 AI 视角分析结束，耗时 ${Date.now() - analysisStartedAt}ms ===`);
+        if (activeViewpointTasks.get(viewpointTaskKeyValue) === viewpointTaskId) {
+          activeViewpointTasks.delete(viewpointTaskKeyValue);
+        }
       }
-    }
-    
-    store.updateEpisodeRawScript(projectId, episodeIndex, {
-      shotGenerationStatus: 'completed',
-      lastGeneratedAt: Date.now(),
-    });
-    
-    onProgress?.(`第 ${episodeIndex} 集分镜生成完成！共 ${newShots.length} 个分镜`);
-    
-    return { shots: newShots, viewpointAnalyzed, viewpointSkippedReason };
+    })();
+
+    // 主流程只等待分镜 API、解析、校验和落库；视角分析在后台继续。
+    return {
+      shots: newShots,
+      viewpointAnalyzed: Boolean(options.apiKey && episodeScenes.length > 0 && newShots.length > 0),
+      viewpointAnalysisPending: Boolean(options.apiKey && episodeScenes.length > 0 && newShots.length > 0),
+      viewpointSkippedReason,
+    };
   } catch (error) {
     store.updateEpisodeRawScript(projectId, episodeIndex, {
       shotGenerationStatus: 'error',
     });
     throw error;
   }
+}
+  }
+  */
 }
 
 /**
@@ -702,170 +765,881 @@ async function generateShotsForEpisode(
   options: GenerateShotsOptions,
   onProgress?: (message: string) => void
 ): Promise<Shot[]> {
-  const shots: Shot[] = [];
-  let shotIndex = 1;
-  
-  for (let i = 0; i < scenes.length; i++) {
-    const scene = scenes[i];
-    onProgress?.(`处理场景 ${i + 1}/${scenes.length}: ${scene.name || scene.location}`);
-    
-    // 基于场景内容生成分镜
-    const sceneShots = generateShotsFromSceneContent(
-      scene,
-      episodeId,
-      shotIndex,
-      characters
+  const generationStartedAt = Date.now();
+  onProgress?.(`AI 正在理解第 ${episodeIndex} 集整体节奏并组织最终镜头...`);
+  const beatsByScene: Record<string, ShotBeat[]> = {};
+  const minShotsByScene: Record<string, number> = {};
+  const sceneBeatContext = scenes.map((scene, index) => {
+    const beats = buildShotBeats(scene, index);
+    const complexityWeight = beats.reduce((total, beat) => {
+      if (beat.type === 'dialogue') return total + 1 + Math.ceil(beat.text.length / 42);
+      return total + 1;
+    }, 0);
+    minShotsByScene[scene.id] = Math.max(1, Math.ceil(complexityWeight / 4));
+    beatsByScene[scene.id] = beats;
+    return [
+      `场景 ${index + 1}`,
+      `sceneId: ${scene.id}`,
+      `地点: ${scene.location}`,
+      `时间: ${scene.time}`,
+      `氛围: ${scene.atmosphere}`,
+      `剧情节拍（每个都必须被至少一个镜头覆盖，保持原文顺序）:\n${beats.map((beat) => `${beat.id} [${beat.type}] ${beat.text}`).join('\n')}`,
+      `该场景复杂度参考: ${minShotsByScene[scene.id]} 个以上镜头（仅供理解内容密度，不是硬性数量要求；只要完整覆盖全部剧情节拍，就按自然节奏决定镜头数）`,
+      `原始剧本:\n${scene.rawContent}`,
+    ].join('\n');
+  }).join('\n\n==========\n\n');
+  const characterContext = characters.map((character) => `${character.id}: ${character.name}`).join('\n');
+  const systemPrompt = `你是短剧总导演、分镜师和 AI 视频提示词设计师。你必须先理解整集的戏剧节奏，再直接输出最终可生成视频的镜头列表。
+
+硬性约束：
+1. 每个最终镜头 duration 必须是 4-15 秒的整数。4 秒只是服务商下限，不是默认时长；15 秒是单个视频片段上限。
+2. 镜头数量、镜头边界、连续动作组织和时长全部由你决定，系统不会替你合并或拆分。
+3. 不要按原文每一条动作机械拆镜，但不能把多个独立信息揭示、冲突升级或情绪转折压缩成一个摘要镜头。15 秒内无法自然呈现的内容必须由你切成多个镜头。
+4. 只有机位变化、空间变化、动作完成、信息揭示、明显情绪转折或叙事重点变化时才切镜；切镜必须填写 cutReason。
+5. 不得截断对白、动作或情绪反应；连续对白可组织在 6-15 秒内，但一镜不得塞入无法真实表演的长对白。
+6. 每个镜头必须属于输入中的一个 sceneId，并返回 beatIds 数组覆盖该镜头实际呈现的原剧情节拍；不得跨场景合并，不得新增原文没有的剧情。
+7. 每个输入 beatId 必须被至少一个镜头覆盖，beatIds 按原文出现顺序填写；不允许遗漏节拍后用一句总结代替。
+8. videoPromptZh/videoPrompt 必须完整描述该镜头内部的连续运动和情绪变化，不能依赖系统后处理拼接多个动作。
+
+输出纯 JSON 数组，不要 Markdown，不要解释。每项至少包含：
+sceneId, beatIds, duration, shotSize, cameraMovement, actionSummary, visualDescription, dialogue, characters, continuityGroupId, cutReason, ambientSound, soundEffect, visualPrompt, videoPrompt, videoPromptZh, imagePrompt, imagePromptZh, endFramePrompt, endFramePromptZh, needsEndFrame。
+characters 只能使用输入中的角色名称。`;
+  const baseUserPrompt = `第${episodeIndex}集最终分镜生成任务。
+请先在内部判断本集节奏：开场钩子、铺垫、冲突升级、信息揭示、情绪转折和集尾悬念，再输出最终镜头。
+
+【可用角色】
+${characterContext || '原文角色'}
+
+【本集场景与原始剧本】
+${sceneBeatContext}`;
+
+  let generatedShots: any[] = [];
+  let errors: string[] = [];
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const requestStartedAt = Date.now();
+    console.log(`[generateShotsForEpisode] 第${episodeIndex}集主分镜 API 开始（第${attempt + 1}次）`);
+    const response = await callFeatureAPI(
+      'script_analysis',
+      systemPrompt,
+      attempt === 0 ? baseUserPrompt : `${baseUserPrompt}\n\n${buildShotValidationFeedback(errors)}`,
+      // 整集输出保留足够空间，但不再允许 30k token 请求把模型拖入长时间推理。
+      {
+        apiKey: options.apiKey,
+        provider: options.provider,
+        baseUrl: options.baseUrl,
+        modelOverride: options.model,
+        temperature: attempt === 0 ? 0.45 : 0.25,
+        maxTokens: 16000,
+        // 整集分镜需要生成较长的结构化 JSON，先给上游 3 分钟完成返回。
+        timeoutMs: 180_000,
+        maxRetries: 1,
+      },
     );
-    
-    shots.push(...sceneShots);
-    shotIndex += sceneShots.length;
+    console.log(`[generateShotsForEpisode] API 返回，耗时 ${Date.now() - requestStartedAt}ms，响应长度 ${response.length}`);
+    const parseStartedAt = Date.now();
+    const parsed = safeParseJson<any>(cleanJsonString(response), []);
+    const candidate = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.shots) ? parsed.shots : [];
+    console.log(`[generateShotsForEpisode] JSON 解析结束，耗时 ${Date.now() - parseStartedAt}ms，candidate=${candidate.length}`);
+    const validationStartedAt = Date.now();
+    const validation = validateAIGeneratedShots(candidate, {
+      requireVisualDescription: true,
+      // 镜头数量由 AI 根据剧情节奏决定，这里只校验剧情节拍覆盖。
+      coverage: { beatsByScene },
+    });
+    const knownSceneIds = new Set(scenes.map((scene) => scene.id));
+    const sceneErrors = candidate
+      .filter((shot: any) => !knownSceneIds.has(String(shot?.sceneId)))
+      .map((shot: any) => `sceneId 无效：${String(shot?.sceneId || '空')}`);
+    errors = [...validation.errors, ...sceneErrors];
+    console.log(`[generateShotsForEpisode] 校验结束，耗时 ${Date.now() - validationStartedAt}ms，errors=${errors.length}`);
+    if (errors.length === 0) {
+      generatedShots = candidate;
+      break;
+    }
+    console.warn(`[generateShotsForEpisode] 第${episodeIndex}集 AI 输出未通过校验 (${attempt + 1}/3):`, errors);
   }
-  
+  if (generatedShots.length === 0) {
+    throw new Error(`第${episodeIndex}集 AI 分镜未通过 4-15 秒校验：${errors.join('；')}`);
+  }
+
+  const objectStartedAt = Date.now();
+  const shots: Shot[] = [];
+  generatedShots.forEach((generated, index) => {
+    const scene = scenes.find((item) => item.id === String(generated.sceneId)) || scenes[0];
+    const characterNames = Array.isArray(generated.characters)
+      ? generated.characters.map(String)
+      : Array.isArray(generated.characterNames) ? generated.characterNames.map(String) : [];
+    const characterIds = characterNames
+      .map((name) => characters.find((character) => character.name === name || character.id === name)?.id)
+      .filter((id): id is string => Boolean(id));
+    const sourceShotId = `shot_${episodeIndex}_${index + 1}`;
+    const baseShot = createShot({
+      index: index + 1,
+      episodeId,
+      sceneRefId: scene.id,
+      actionSummary: String(generated.actionSummary),
+      visualDescription: String(generated.visualDescription),
+      dialogue: generated.dialogue ? String(generated.dialogue) : undefined,
+      characterNames,
+      characterIds,
+      shotSize: String(generated.shotSize || 'MS'),
+      duration: Number(generated.duration),
+      continuityGroupId: typeof generated.continuityGroupId === 'string' ? generated.continuityGroupId : undefined,
+      ambientSound: generated.ambientSound ? String(generated.ambientSound) : undefined,
+      cameraMovement: generated.cameraMovement ? String(generated.cameraMovement) : undefined,
+    });
+    shots.push({
+      ...baseShot,
+      id: sourceShotId,
+      visualPrompt: generated.visualPrompt ? String(generated.visualPrompt) : undefined,
+      imagePrompt: generated.imagePrompt ? String(generated.imagePrompt) : undefined,
+      imagePromptZh: generated.imagePromptZh ? String(generated.imagePromptZh) : undefined,
+      videoPrompt: generated.videoPrompt ? String(generated.videoPrompt) : undefined,
+      videoPromptZh: generated.videoPromptZh ? String(generated.videoPromptZh) : undefined,
+      videoPromptSimple: generated.videoPromptSimple ? String(generated.videoPromptSimple) : undefined,
+      videoPromptSimpleZh: generated.videoPromptSimpleZh ? String(generated.videoPromptSimpleZh) : undefined,
+      endFramePrompt: generated.endFramePrompt ? String(generated.endFramePrompt) : undefined,
+      endFramePromptZh: generated.endFramePromptZh ? String(generated.endFramePromptZh) : undefined,
+      needsEndFrame: Boolean(generated.needsEndFrame),
+      soundEffect: generated.soundEffect ? String(generated.soundEffect) : undefined,
+      cutReason: typeof generated.cutReason === 'string' ? generated.cutReason : undefined,
+      sourceShotIds: [sourceShotId],
+      sourceBeatIds: Array.isArray(generated.beatIds) ? generated.beatIds.map(String) : [],
+    });
+  });
+  console.log(`[generateShotsForEpisode] Shot 对象构建完成，耗时 ${Date.now() - objectStartedAt}ms，数量=${shots.length}，总耗时=${Date.now() - generationStartedAt}ms`);
   return shots;
 }
 
-/**
- * 基于场景原始内容生成分镜（规则化生成，不依赖AI）
- * 每个对白或动作生成一个分镜
- */
-function generateShotsFromSceneContent(
+function buildShotBeats(
   scene: {
-    id: string;
-    name?: string;
-    location: string;
-    time: string;
-    atmosphere: string;
     rawContent: string;
     dialogues: Array<{ character: string; parenthetical?: string; line: string }>;
     actions: string[];
   },
-  episodeId: string,
-  startIndex: number,
-  characters: Array<{ id: string; name: string }>
-): Shot[] {
-  const shots: Shot[] = [];
-  let index = startIndex;
-  
-  // 解析场景内容，按顺序生成分镜
-  const lines = scene.rawContent.split('\n').filter(line => line.trim());
-  
-  for (const line of lines) {
-    const trimmedLine = line.trim();
-    
-    // 跳过人物行和空行（包括 markdown 格式如 **人物：xxx**）
-    if (!trimmedLine) continue;
-    if (trimmedLine.startsWith('人物') || trimmedLine.startsWith('**人物')) continue;
-    // 跳过纯 markdown 格式行（如 **xxx**）
-    if (trimmedLine.match(/^\*\*[^人物\*]+\*\*$/)) continue;
-    
-    // 对白行
-    const dialogueMatch = trimmedLine.match(/^([^：:（\([【\n△\*]{1,10})[：:]\s*(?:[（\(]([^）\)]+)[）\)])?\s*(.+)$/);
+  sceneIndex: number,
+): ShotBeat[] {
+  const dialogueLines = new Set(
+    scene.dialogues.map((dialogue) => `${dialogue.character}${dialogue.parenthetical ? `（${dialogue.parenthetical}）` : ''}：${dialogue.line}`.trim()),
+  );
+  const beats: ShotBeat[] = [];
+  let beatIndex = 1;
+  for (const rawLine of scene.rawContent.split(/\r?\n/)) {
+    const line = rawLine.replace(/^\s*\*+|\*+\s*$/g, '').trim();
+    if (!line || /^人物[：:]/u.test(line)) continue;
+    if (line.startsWith('△')) {
+      beats.push({ id: `s${sceneIndex + 1}b${beatIndex++}`, type: 'action', text: line.slice(1).trim() });
+      continue;
+    }
+    const dialogueMatch = line.match(/^([^：:（(【\n△*]{1,20})[：:]\s*(?:[（(]([^）)]+)[）)])?\s*(.+)$/u);
     if (dialogueMatch) {
-      const charName = dialogueMatch[1].trim();
-      const parenthetical = dialogueMatch[2]?.trim() || '';
+      const character = dialogueMatch[1].trim();
+      const parenthetical = dialogueMatch[2]?.trim();
       const dialogueText = dialogueMatch[3].trim();
-      
-      // 跳过非对白
-      if (charName.match(/^[字幕旁白场景人物]/)) continue;
-      
-      const charId = characters.find(c => c.name === charName)?.id || '';
-      
-      shots.push(createShot({
-        index: index++,
-        episodeId,
-        sceneRefId: scene.id,
-        actionSummary: `${charName}说话`,
-        visualDescription: `${scene.location}，${charName}${parenthetical ? `（${parenthetical}）` : ''}说："${dialogueText.slice(0, 50)}${dialogueText.length > 50 ? '...' : ''}"`,
-        dialogue: `${charName}${parenthetical ? `（${parenthetical}）` : ''}：${dialogueText}`,
-        characterNames: [charName],
-        characterIds: charId ? [charId] : [],
-        shotSize: dialogueText.length > 30 ? 'MS' : 'CU',
-        duration: Math.max(3, Math.ceil(dialogueText.length / 10)),
-      }));
-      continue;
-    }
-    
-    // 动作行 (△开头)
-    if (trimmedLine.startsWith('△')) {
-      const actionText = trimmedLine.slice(1).trim();
-      
-      // 从动作描述中提取可能的角色
-      const mentionedChars = characters.filter(c => 
-        actionText.includes(c.name)
-      );
-      
-      shots.push(createShot({
-        index: index++,
-        episodeId,
-        sceneRefId: scene.id,
-        // 保留完整的原始动作文本，不要截断，便于AI校准时使用
-        actionSummary: actionText,
-        visualDescription: `${scene.location}，${actionText}`,
-        characterNames: mentionedChars.map(c => c.name),
-        characterIds: mentionedChars.map(c => c.id),
-        shotSize: actionText.includes('全景') || actionText.includes('远') ? 'WS' : 'MS',
-        duration: Math.max(2, Math.ceil(actionText.length / 15)),
-        ambientSound: detectAmbientSound(actionText, scene.atmosphere),
-      }));
-      continue;
-    }
-    
-    // 字幕【】
-    if (trimmedLine.startsWith('【') && trimmedLine.endsWith('】')) {
-      const subtitleText = trimmedLine.slice(1, -1);
-      
-      // 如果是闪回标记，生成过渡镜头
-      if (subtitleText.includes('闪回')) {
-        shots.push(createShot({
-          index: index++,
-          episodeId,
-          sceneRefId: scene.id,
-          actionSummary: subtitleText,
-          visualDescription: `【${subtitleText}】画面渐变过渡`,
-          characterNames: [],
-          characterIds: [],
-          shotSize: 'WS',
-          duration: 2,
-        }));
+      const normalized = `${character}${parenthetical ? `（${parenthetical}）` : ''}：${dialogueText}`;
+      if (dialogueLines.has(normalized) || scene.dialogues.some((dialogue) => dialogue.character === character && dialogue.line === dialogueText)) {
+        beats.push({ id: `s${sceneIndex + 1}b${beatIndex++}`, type: 'dialogue', text: normalized });
         continue;
       }
-      
-      // 字幕显示
-      if (subtitleText.startsWith('字幕')) {
-        shots.push(createShot({
-          index: index++,
-          episodeId,
-          sceneRefId: scene.id,
-          actionSummary: '字幕显示',
-          visualDescription: `画面叠加字幕：${subtitleText.replace('字幕：', '').replace('字幕:', '')}`,
-          characterNames: [],
-          characterIds: [],
-          shotSize: 'WS',
-          duration: 3,
-        }));
+    }
+    if (line.startsWith('【')) {
+      beats.push({ id: `s${sceneIndex + 1}b${beatIndex++}`, type: 'subtitle', text: line });
+    }
+  }
+  if (beats.length > 0) return beats;
+  return [{ id: `s${sceneIndex + 1}b1`, type: 'action', text: scene.rawContent.trim() || '场景建立镜头' }];
+}
+
+/**
+ * 模型有时会把数组包在 shots/shotList/data 中，或在 JSON 外加一小段说明。
+ * 分镜生成不应因为这种包装被静默降级为空数组。
+ */
+function parseShotArrayResponse(raw: string): { shots: any[]; error?: string } {
+  const candidates: unknown[] = [];
+  const cleaned = cleanJsonString(raw || '');
+  if (cleaned) candidates.push(cleaned);
+
+  // 从带解释文字或未规范代码围栏的响应中提取平衡的 JSON 值。
+  for (let start = 0; start < (raw || '').length; start += 1) {
+    if (raw[start] !== '[' && raw[start] !== '{') continue;
+    let depth = 0;
+    let quoted = false;
+    let escaped = false;
+    for (let end = start; end < raw.length; end += 1) {
+      const char = raw[end];
+      if (quoted) {
+        if (escaped) escaped = false;
+        else if (char === '\\') escaped = true;
+        else if (char === '"') quoted = false;
+        continue;
+      }
+      if (char === '"') {
+        quoted = true;
+        continue;
+      }
+      if (char === '[' || char === '{') depth += 1;
+      if (char === ']' || char === '}') depth -= 1;
+      if (depth === 0) {
+        candidates.push(raw.slice(start, end + 1));
+        break;
       }
     }
   }
-  
-  // 如果场景没有生成任何分镜，创建一个默认的建立镜头
-  if (shots.length === 0) {
-    shots.push(createShot({
-      index: index,
-      episodeId,
-      sceneRefId: scene.id,
-      actionSummary: `${scene.name || scene.location} 建立镜头`,
-      visualDescription: `${scene.location}，${scene.atmosphere}的氛围`,
-      characterNames: [],
-      characterIds: [],
-      shotSize: 'WS',
-      duration: 3,
-      ambientSound: detectAmbientSound('', scene.atmosphere),
-    }));
+
+  const visited = new Set<unknown>();
+  const unwrap = (value: unknown): any[] => {
+    if (visited.has(value)) return [];
+    visited.add(value);
+    if (Array.isArray(value)) return value;
+    if (!value || typeof value !== 'object') return [];
+    const object = value as Record<string, unknown>;
+    for (const key of ['shots', 'shotList', 'shot_list', 'storyboard', 'storyboards', 'items', 'data', 'result']) {
+      if (!(key in object)) continue;
+      const nested = unwrap(object[key]);
+      if (nested.length > 0) return nested;
+    }
+    // 兼容 {"shot_1": {...}, "shot_2": {...}} 形式的镜头字典。
+    const values = Object.values(object);
+    if (values.length > 0 && values.every(item => item && typeof item === 'object' && !Array.isArray(item))) {
+      return values;
+    }
+    return [];
+  };
+
+  for (const candidate of candidates) {
+    let parsed: unknown = candidate;
+    if (typeof candidate === 'string') {
+      try {
+        parsed = JSON.parse(candidate);
+      } catch {
+        continue;
+      }
+    }
+    const shots = unwrap(parsed);
+    if (shots.length > 0) return { shots };
   }
-  
-  return shots;
+
+  const preview = String(raw || '').replace(/\s+/g, ' ').slice(0, 300);
+  return { shots: [], error: `AI 返回不是可解析的分镜数组，原始响应片段：${preview || '空'}` };
 }
 
+type StagedScene = {
+  id: string;
+  name?: string;
+  location: string;
+  time: string;
+  atmosphere: string;
+  rawContent: string;
+  dialogues: Array<{ character: string; parenthetical?: string; line: string }>;
+  actions: string[];
+};
+
+// 上游会在请求结束后才回传非流式 JSON；分镜详情可能需要超过两分钟。
+const STAGED_GENERATION_TIMEOUT_MS = 600_000;
+
+/**
+ * 两阶段生成：第一步只让模型决定镜头边界和时长，避免一次返回整集长提示词。
+ *
+ * 骨架输出若因 max_tokens 截断（空正文）失败，把场景拆成两段分别生成再合并，
+ * 避免整集骨架请求无谓失败（design §6.3 的恢复思想；骨架字段短，只拆不压缩）。
+ */
+async function generateShotSkeleton(
+  scenes: StagedScene[],
+  episodeIndex: number,
+  characters: Array<{ id: string; name: string }>,
+  options: GenerateShotsOptions,
+): Promise<any[]> {
+  try {
+    return await generateShotSkeletonAttempt(scenes, episodeIndex, characters, options);
+  } catch (error) {
+    if (isAIOutputTruncatedError(error) && scenes.length > 1) {
+      const mid = Math.ceil(scenes.length / 2);
+      console.warn(`[staged] 第${episodeIndex}集骨架输出被截断，拆为两段（${mid}/${scenes.length - mid} 个场景）重试`);
+      const left = await generateShotSkeleton(scenes.slice(0, mid), episodeIndex, characters, options);
+      const right = await generateShotSkeleton(scenes.slice(mid), episodeIndex, characters, options);
+      return [...left, ...right];
+    }
+    throw error;
+  }
+}
+
+async function generateShotSkeletonAttempt(
+  scenes: StagedScene[],
+  episodeIndex: number,
+  characters: Array<{ id: string; name: string }>,
+  options: GenerateShotsOptions,
+): Promise<any[]> {
+  const beatsByScene: Record<string, ShotBeat[]> = {};
+  const minShotsByScene: Record<string, number> = {};
+  const sceneContext = scenes.map((scene, index) => {
+    const beats = buildShotBeats(scene, index);
+    const complexityWeight = beats.reduce((total, beat) => (
+      total + (beat.type === 'dialogue' ? 1 + Math.ceil(beat.text.length / 42) : 1)
+    ), 0);
+    beatsByScene[scene.id] = beats;
+    minShotsByScene[scene.id] = Math.max(1, Math.ceil(complexityWeight / 4));
+    return [
+      `场景 ${index + 1}: ${scene.id}`,
+      `地点: ${scene.location} | 时间: ${scene.time} | 氛围: ${scene.atmosphere}`,
+      `剧情节拍（必须全部覆盖，按顺序）:\n${beats.map(beat => `${beat.id} [${beat.type}] ${beat.text}`).join('\n')}`,
+      `该场景复杂度参考: ${minShotsByScene[scene.id]} 个以上镜头（仅供理解内容密度，不是硬性数量要求；只要完整覆盖全部剧情节拍，就按自然节奏决定镜头数）`,
+      `原始剧本（仅用于理解，不要遗漏其中的动作、对白和信息）：\n${scene.rawContent}`,
+    ].join('\n');
+  }).join('\n\n==========\n\n');
+  const systemPrompt = `你是短剧总导演和分镜师，负责先规划一集的最终镜头边界。
+
+只输出纯 JSON 数组，不要 Markdown 或解释。每项只允许包含：sceneId, beatIds, duration, shotSize, actionSummary, dialogue, characters, continuityGroupId, cutReason。
+
+硬性规则：
+1. duration 必须是 4-15 秒整数，由你根据整集节奏决定，4 秒不是默认值。
+2. 先理解开场钩子、铺垫、冲突升级、信息揭示、情绪转折和集尾悬念，再决定镜头数量。
+3. 不要按每条台词机械切镜；同一连续动作或连续对白应组织在一个自然镜头中。
+4. 15 秒内无法自然完成的独立动作、信息揭示或情绪转折必须切开。
+5. 不得跨场景合并；每个 beatId 必须被至少一个镜头覆盖，不得用摘要替代原剧情。
+6. characters 只能使用输入中的角色名称。`;
+  const userPrompt = `第${episodeIndex}集分镜骨架规划。请输出完整镜头列表，保留所有剧情节拍。
+
+【可用角色】
+${characters.map(character => `${character.id}: ${character.name}`).join('\n') || '原文角色'}
+
+【场景与节拍】
+${sceneContext}`;
+
+  let lastErrors: string[] = [];
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const response = await callFeatureAPI('script_analysis', systemPrompt, attempt === 0
+      ? userPrompt
+      : `${userPrompt}\n\n上一次输出未通过骨架解析/校验：\n- ${lastErrors.join('\n- ')}\n\n请重新输出完整分镜骨架。只输出合法 JSON 数组，不要 Markdown、代码围栏、解释文字或其他顶层包装。`, {
+      apiKey: options.apiKey,
+      provider: options.provider,
+      baseUrl: options.baseUrl,
+      modelOverride: options.model,
+      temperature: attempt === 0 ? 0.35 : 0.2,
+      maxTokens: 8000,
+      disableThinking: true,
+      timeoutMs: STAGED_GENERATION_TIMEOUT_MS,
+      maxRetries: 1,
+      requestLabel: `shot-skeleton episode-${episodeIndex} attempt-${attempt + 1}`,
+    });
+    const parsed = parseShotArrayResponse(response);
+    const candidate = parsed.shots;
+    const validation = validateAIGeneratedShots(candidate, {
+      requireVisualDescription: false,
+      // 镜头数量由 AI 根据剧情节奏决定，这里只校验剧情节拍覆盖。
+      coverage: { beatsByScene },
+    });
+    const knownSceneIds = new Set(scenes.map(scene => scene.id));
+    const sceneErrors = candidate
+      .filter((shot: any) => !knownSceneIds.has(String(shot?.sceneId)))
+      .map((shot: any) => `sceneId 无效：${String(shot?.sceneId || '空')}`);
+    lastErrors = [parsed.error, ...validation.errors, ...sceneErrors].filter(Boolean) as string[];
+    if (lastErrors.length === 0) {
+      console.log(`[staged] 第${episodeIndex}集骨架完成：${candidate.length} 个镜头`);
+      return candidate;
+    }
+    console.warn(`[staged] 第${episodeIndex}集骨架未通过校验（${attempt + 1}/3）：`, lastErrors);
+  }
+  throw new Error(`第${episodeIndex}集分镜骨架未通过校验：${lastErrors.join('；')}`);
+}
+
+/** 逐场景补齐详细画面和生成提示词。单次请求只处理一个「输出预算有界」的镜头子批，
+ *  由模型输出上限推导批次大小（design §6.2），避免整场景所有镜头塞进一个请求导致
+ *  max_tokens 截断；遇到空正文截断时先拆批、再单镜头紧凑重试（design §6.3）。 */
+async function generateSceneShotDetails(
+  scene: StagedScene,
+  sceneIndex: number,
+  skeletonShots: any[],
+  characters: Array<{ id: string; name: string }>,
+  options: GenerateShotsOptions,
+): Promise<any[]> {
+  const modelLimits = getModelLimits(options.model || '');
+  const batchSize = getStoryboardBatchSize(modelLimits.maxOutput);
+  const details: any[] = [];
+  for (let offset = 0; offset < skeletonShots.length; offset += batchSize) {
+    const batch = skeletonShots.slice(offset, offset + batchSize);
+    try {
+      const batchDetails = await generateSceneShotDetailBatch(scene, sceneIndex, batch, characters, options, offset);
+      details.push(...batchDetails);
+    } catch (batchError) {
+      // 批次失败（校验不通过或单镜头截断兜底仍失败）：拆成单镜头逐个重试，
+      // 仍失败的镜头只跳过，绝不拖垮整个场景/整集（保底：部分成果一定落库）。
+      console.warn(`[staged] 场景 ${scene.id} 批次失败，拆为单镜头重试:`, batchError instanceof Error ? batchError.message : batchError);
+      for (const shot of batch) {
+        try {
+          const single = await generateSceneShotDetailBatch(scene, sceneIndex, [shot], characters, options, offset);
+          details.push(...single);
+        } catch (singleError) {
+          console.warn(`[staged] 场景 ${scene.id} 镜头 ${String(shot.shotId || '')} 最终失败，跳过该镜头（保留其余成果）:`, singleError instanceof Error ? singleError.message : singleError);
+        }
+      }
+    }
+  }
+  return details;
+}
+
+/**
+ * 生成一个镜头子批的详细字段（含截断恢复：拆批 → 单镜头紧凑重试 → 最小字段兜底）。
+ * @param batchStart 该子批第一个镜头在骨架中的全局下标（仅用于诊断标签）
+ */
+async function generateSceneShotDetailBatch(
+  scene: StagedScene,
+  sceneIndex: number,
+  skeletonShots: any[],
+  characters: Array<{ id: string; name: string }>,
+  options: GenerateShotsOptions,
+  batchStart: number,
+  compact = false,
+  minimal = false,
+): Promise<any[]> {
+  const beats = buildShotBeats(scene, sceneIndex);
+  const beatsById = new Map(beats.map(beat => [beat.id, beat]));
+  const shotBeatContext = skeletonShots.map((shot, index) => {
+    const beatIds = Array.isArray(shot.beatIds) ? shot.beatIds.map(String) : [];
+    const currentBeats = beatIds
+      .map(id => beatsById.get(id))
+      .filter((beat): beat is ShotBeat => Boolean(beat));
+    return [
+      `镜头 ${index + 1} / ID: ${shot.shotId || `shot_${index + 1}`}`,
+      `固定骨架: ${JSON.stringify(shot)}`,
+      `【本镜头允许呈现的原文节拍】\n${currentBeats.map(beat => `${beat.id} [${beat.type}] ${beat.text}`).join('\n') || '无，必须严格依据 actionSummary'}`,
+      '只呈现上述节拍，不得使用场景中其他节拍、后续剧情或全局故事补充内容。',
+    ].join('\n');
+  }).join('\n\n==========\n\n');
+  // 按 promptLanguage 只输出单语言字段，避免中英文镜像让单次输出翻倍（zh → 只出中文，en → 只出英文）。
+  const lang = options.promptLanguage || 'zh+en';
+  const emitZh = lang !== 'en';
+  const emitEn = lang !== 'zh';
+  const langFields = [
+    ...(emitZh ? ['videoPromptZh', 'videoPromptSimpleZh', 'imagePromptZh', 'endFramePromptZh'] : []),
+    ...(emitEn ? ['visualPrompt', 'videoPrompt', 'videoPromptSimple', 'imagePrompt', 'endFramePrompt'] : []),
+  ].join(', ');
+  const requiredFields = `sceneId, beatIds, duration, shotSize, cameraMovement, actionSummary, visualDescription, dialogue, characters, continuityGroupId, cutReason, ambientSound, soundEffect${langFields ? `, ${langFields}` : ''}, needsEndFrame`;
+  const videoFieldSection = emitZh && emitEn
+    ? `【视频动作提示词：简化版 + 详细版】
+- videoPromptSimpleZh / videoPromptSimple：一句话概括本镜头动作核心（中文 ≤60字，英文 ≤30词），用于快速预览；绝不能复制详细版。
+- videoPromptZh / videoPrompt：详细版，必须按时段分段描述。段数规则：4-6秒=2段、7-9秒=3段、10-15秒=4段；每段格式“开始秒-结束秒：<该时间段的场景、画面与动作>”；首段始于 0 秒、末段止于镜头总时长；上一段结束状态作为下一段起点。`
+    : emitZh
+      ? `【视频动作提示词：简化版 + 详细版（纯中文）】
+- videoPromptSimpleZh：一句话概括本镜头动作核心（中文 ≤60字），用于快速预览；绝不能复制详细版。
+- videoPromptZh：详细版，必须按时段分段描述。段数规则：4-6秒=2段、7-9秒=3段、10-15秒=4段；每段格式“开始秒-结束秒：<该时间段的场景、画面与动作>”；首段始于 0 秒、末段止于镜头总时长；上一段结束状态作为下一段起点。`
+      : `【视频动作提示词：简化版 + 详细版（纯英文）】
+- videoPromptSimple：一句话概括本镜头动作核心（英文 ≤30词），用于快速预览；绝不能复制详细版。
+- videoPrompt：详细版，必须按时段分段描述。段数规则：4-6秒=2段、7-9秒=3段、10-15秒=4段；每段格式“start-end s: <该时间段的场景、画面与动作>”；首段始于 0 秒、末段止于镜头总时长；上一段结束状态作为下一段起点。`;
+  const firstFrameSection = emitZh && emitEn
+    ? `【首帧与尾帧禁止极简化】
+- imagePromptZh/imagePrompt 必须是完整静态画面，不是场景摘要或人物动作短语；中文首帧至少 120 字。
+- 首帧必须写全：地点与环境细节、时间、光源与光线质感、每个角色的年龄段/服装/发型/表情/姿态、道具及状态、景别、构图位置关系、视觉焦点、写实电影风格与色调。
+- endFramePromptZh/endFramePrompt 仅在 needsEndFrame=true 时生成；中文尾帧至少 120 字，必须保留首帧的环境和光线，并写清动作完成后的最终位置、姿态、表情、道具状态、构图和风格变化。
+- videoPromptZh/videoPrompt 至少完整写出当前镜头的动作过程，不得只写“人物做出动作”或一句场景摘要。
+- 当前镜头的原文依据只限于用户输入的“本镜头允许呈现的原文节拍”。`
+    : `【首帧与尾帧禁止极简化】
+- ${emitZh ? 'imagePromptZh（纯中文）' : 'imagePrompt（纯英文）'} 必须是完整静态画面，不是场景摘要或人物动作短语；${emitZh ? '中文首帧至少 120 字' : '英文首帧至少 60 词'}。
+- 首帧必须写全：地点与环境细节、时间、光源与光线质感、每个角色的年龄段/服装/发型/表情/姿态、道具及状态、景别、构图位置关系、视觉焦点、写实电影风格与色调。
+- ${emitZh ? 'endFramePromptZh' : 'endFramePrompt'} 仅在 needsEndFrame=true 时生成；必须保留首帧的环境和光线，并写清动作完成后的最终位置、姿态、表情、道具状态、构图和风格变化。
+- ${emitZh ? 'videoPromptZh' : 'videoPrompt'} 至少完整写出当前镜头的动作过程，不得只写“人物做出动作”或一句场景摘要。
+- 当前镜头的原文依据只限于用户输入的“本镜头允许呈现的原文节拍”。`;
+  const systemPrompt = `你是影视分镜细化师。根据已经确定的镜头骨架，为一个场景补齐可直接生成视频的详细字段。
+
+只输出纯 JSON 数组，数组顺序和输入骨架完全一致。不得新增、删除、合并或拆分镜头，不得修改 sceneId、beatIds、duration、continuityGroupId、cutReason、actionSummary、dialogue、characters。
+
+每项必须包含：${requiredFields}。
+${emitZh ? 'videoPromptZh 必须描述该镜头内部的连续动作、人物情绪变化、镜头运动和结束状态，不得把多个镜头内容塞进一镜。' : 'videoPrompt 必须描述该镜头内部的连续动作、人物情绪变化、镜头运动和结束状态，不得把多个镜头内容塞进一镜。'}
+
+${videoFieldSection}
+
+${firstFrameSection}`;
+  const userPrompt = `请细化场景 ${sceneIndex + 1}（${scene.id}，${scene.location}）。
+
+【当前场景固定信息】
+地点：${scene.location}
+时间：${scene.time}
+氛围：${scene.atmosphere}
+
+【逐镜头输入】
+${shotBeatContext}
+
+【可用角色】
+${characters.map(character => `${character.id}: ${character.name}`).join('\n') || '原文角色'}`;
+  const compactNote = compact
+    ? '\n\n【输出预算紧张】请精简输出但保留全部字段：visualDescription ≤ 135 字，actionSummary ≤ 60 字，dialogue/ambientSound/soundEffect ≤ 90 字，visualPrompt ≤ 30 词，videoPromptSimpleZh ≤ 45 字、videoPromptSimple ≤ 22 词；imagePromptZh 仍须 ≥ 120 字、videoPromptZh 分段必须保留（每段 ≤ 40 字）、endFramePromptZh ≥ 120 字（needsEndFrame=true 时）。'
+    : '';
+  const minimalNote = minimal
+    ? '\n\n【输出预算严重不足·最小模式】只输出最简必要字段：duration、shotSize、actionSummary、visualDescription（40-100字）、cameraMovement、dialogue（有则出）、characters、videoPromptSimpleZh（≤30字）、needsEndFrame=false。省略 imagePrompt/imagePromptZh/endFramePrompt/endFramePromptZh/videoPrompt/videoPromptZh/visualPrompt/ambientSound/soundEffect/continuityGroupId 等其他全部字段。'
+    : '';
+  let response = '';
+  let parsedDetails: { shots: any[]; error?: string } = { shots: [] };
+  // 细节字段很长，部分兼容网关会在首个响应接近 max_tokens 时截断 JSON。
+  // 让模型看到明确的“上次不完整”反馈再重试一次；否则原先会把解析失败误报成返回 0 个。
+  let validationErrors: string[] = [];
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const retryFeedback = attempt === 0 ? '' : `\n\n上一次输出未通过细节验收：\n- ${validationErrors.join('\n- ')}\n请修正这些字段后重新输出全部镜头。`;
+      // 首次请求保持 7000（不增加截断风险）；反馈重试预算按批次大小封顶，避免单次输出膨胀到上万 token。
+      const retryBudget = Math.min(8000, skeletonShots.length * 1600 + 1200);
+      response = await callFeatureAPI('script_analysis', systemPrompt, (attempt === 0
+        ? userPrompt
+        : `${userPrompt}\n\n请重新输出全部 ${skeletonShots.length} 个镜头，严格使用一个 JSON 数组，禁止 Markdown、解释文字和顶层对象包装；每个字段都要完整。${retryFeedback}`) + compactNote + minimalNote, {
+        apiKey: options.apiKey,
+        provider: options.provider,
+        baseUrl: options.baseUrl,
+        modelOverride: options.model,
+        temperature: attempt === 0 ? 0.3 : 0.1,
+        maxTokens: attempt === 0 ? 7000 : retryBudget,
+        disableThinking: true,
+        timeoutMs: STAGED_GENERATION_TIMEOUT_MS,
+        maxRetries: 0,
+        requestLabel: `scene-detail ${scene.id} offset-${batchStart} attempt-${attempt + 1}${compact ? ' compact' : ''}${minimal ? ' minimal' : ''}`,
+      });
+      parsedDetails = parseShotArrayResponse(response);
+      if (parsedDetails.shots.length !== skeletonShots.length) {
+        validationErrors = [parsedDetails.error || `返回 ${parsedDetails.shots.length} 个，要求 ${skeletonShots.length} 个`];
+        continue;
+      }
+      // 最小模式放宽验收：只要结构可用（visualDescription/duration/characters/actionSummary）即可。
+      const validation = validateAIGeneratedShots(parsedDetails.shots, minimal
+        ? { requireVisualDescription: true }
+        : {
+            requireVisualDescription: true,
+            requireVideoPromptVersions: true,
+            promptQuality: { requireDetailedPrompts: true, minChinesePromptLength: 120 },
+          });
+      validationErrors = validation.errors;
+      if (validationErrors.length === 0) break;
+    } catch (error) {
+      // 空正文截断：先拆批（批内多于一个镜头），单镜头先紧凑、再最小字段兜底；不再盲目重发相同请求。
+      if (isAIOutputTruncatedError(error)) {
+        if (skeletonShots.length > 1) {
+          const mid = Math.ceil(skeletonShots.length / 2);
+          console.warn(`[staged] 场景 ${scene.id} 细节输出被截断，拆批 ${mid}/${skeletonShots.length - mid} 重试`);
+          const left = await generateSceneShotDetailBatch(scene, sceneIndex, skeletonShots.slice(0, mid), characters, options, batchStart, compact, minimal);
+          const right = await generateSceneShotDetailBatch(scene, sceneIndex, skeletonShots.slice(mid), characters, options, batchStart + mid, compact, minimal);
+          return [...left, ...right];
+        }
+        if (!compact) {
+          console.warn(`[staged] 场景 ${scene.id} 单镜头细节仍被截断，紧凑重试一次`);
+          return generateSceneShotDetailBatch(scene, sceneIndex, skeletonShots, characters, options, batchStart, true, false);
+        }
+        if (!minimal) {
+          console.warn(`[staged] 场景 ${scene.id} 紧凑仍被截断，最小字段兜底重试一次`);
+          return generateSceneShotDetailBatch(scene, sceneIndex, skeletonShots, characters, options, batchStart, true, true);
+        }
+      }
+      throw error;
+    }
+  }
+  const candidate = parsedDetails.shots;
+  if (candidate.length !== skeletonShots.length) {
+    const responseHint = parsedDetails.error
+      ? `；${parsedDetails.error}`
+      : `；响应片段：${String(response || '').replace(/\s+/g, ' ').slice(0, 240)}`;
+    throw new Error(`场景 ${scene.id} 细节数量不匹配：骨架 ${skeletonShots.length} 个，返回 ${candidate.length} 个${responseHint}`);
+  }
+  if (validationErrors.length) throw new Error(`场景 ${scene.id} 细节校验失败：${validationErrors.join('；')}`);
+  return candidate.map((detail: any, index: number) => ({
+    ...detail,
+    promptDetailStatus: minimal ? 'degraded' : 'complete',
+    // 第二阶段只补充细节，镜头边界和时长以第一阶段骨架为准。
+    sceneId: skeletonShots[index].sceneId,
+    beatIds: skeletonShots[index].beatIds,
+    duration: skeletonShots[index].duration,
+    shotSize: skeletonShots[index].shotSize,
+    actionSummary: skeletonShots[index].actionSummary,
+    dialogue: skeletonShots[index].dialogue,
+    characters: skeletonShots[index].characters,
+    continuityGroupId: skeletonShots[index].continuityGroupId,
+    cutReason: skeletonShots[index].cutReason,
+  }));
+}
+
+function buildShotsFromGenerated(
+  generatedShots: any[],
+  episodeIndex: number,
+  episodeId: string,
+  characters: Array<{ id: string; name: string }>,
+  idPrefix: string,
+): Shot[] {
+  return generatedShots.map((generated, index) => {
+    const characterNames = Array.isArray(generated.characters)
+      ? generated.characters.map(String)
+      : Array.isArray(generated.characterNames) ? generated.characterNames.map(String) : [];
+    const characterIds = characterNames
+      .map((name: string) => characters.find(character => character.name === name || character.id === name)?.id)
+      .filter((id: string | undefined): id is string => Boolean(id));
+    const sourceShotId = `${idPrefix}_${index + 1}`;
+    const baseShot = createShot({
+      index: index + 1,
+      episodeId,
+      sceneRefId: String(generated.sceneId),
+      actionSummary: String(generated.actionSummary || ''),
+      visualDescription: String(generated.visualDescription || ''),
+      dialogue: generated.dialogue ? String(generated.dialogue) : undefined,
+      characterNames,
+      characterIds,
+      shotSize: String(generated.shotSize || 'MS'),
+      duration: Number(generated.duration),
+      continuityGroupId: typeof generated.continuityGroupId === 'string' ? generated.continuityGroupId : undefined,
+      ambientSound: generated.ambientSound ? String(generated.ambientSound) : undefined,
+      cameraMovement: generated.cameraMovement ? String(generated.cameraMovement) : undefined,
+    });
+    return {
+      ...baseShot,
+      id: sourceShotId,
+      visualPrompt: generated.visualPrompt ? String(generated.visualPrompt) : undefined,
+      imagePrompt: generated.imagePrompt ? String(generated.imagePrompt) : undefined,
+      imagePromptZh: generated.imagePromptZh ? String(generated.imagePromptZh) : undefined,
+      videoPrompt: generated.videoPrompt ? String(generated.videoPrompt) : undefined,
+      videoPromptZh: generated.videoPromptZh ? String(generated.videoPromptZh) : undefined,
+      videoPromptSimple: generated.videoPromptSimple ? String(generated.videoPromptSimple) : undefined,
+      videoPromptSimpleZh: generated.videoPromptSimpleZh ? String(generated.videoPromptSimpleZh) : undefined,
+      promptDetailStatus: generated.promptDetailStatus === 'degraded' ? 'degraded' : 'complete',
+      endFramePrompt: generated.endFramePrompt ? String(generated.endFramePrompt) : undefined,
+      endFramePromptZh: generated.endFramePromptZh ? String(generated.endFramePromptZh) : undefined,
+      needsEndFrame: Boolean(generated.needsEndFrame),
+      soundEffect: generated.soundEffect ? String(generated.soundEffect) : undefined,
+      cutReason: typeof generated.cutReason === 'string' ? generated.cutReason : undefined,
+      sourceShotIds: [sourceShotId],
+      sourceBeatIds: Array.isArray(generated.beatIds) ? generated.beatIds.map(String) : [],
+    };
+  });
+}
+
+function saveEpisodeShots(projectId: string, episodeId: string, shots: Shot[]): void {
+  const store = useScriptStore.getState();
+  const latestProject = store.projects[projectId];
+  if (!latestProject) return;
+  const otherShots = latestProject.shots.filter(shot => shot.episodeId !== episodeId);
+  store.setShots(projectId, [...otherShots, ...shots]);
+}
+
+function saveSceneViewpoints(
+  projectId: string,
+  sceneId: string,
+  sceneShots: Shot[],
+  result: Awaited<ReturnType<typeof analyzeSceneViewpoints>>,
+): void {
+  const store = useScriptStore.getState();
+  const project = store.projects[projectId];
+  if (!project?.scriptData) return;
+  const viewpoints = result.viewpoints.map((viewpoint, index) => ({
+    id: viewpoint.id,
+    name: viewpoint.name,
+    nameEn: viewpoint.nameEn,
+    shotIds: viewpoint.shotIndexes.map(index => sceneShots[index - 1]?.id).filter(Boolean),
+    keyProps: viewpoint.keyProps,
+    gridIndex: index,
+  }));
+  const assigned = new Set(viewpoints.flatMap(viewpoint => viewpoint.shotIds));
+  const fallback = viewpoints.findIndex(viewpoint => viewpoint.id === 'overview' || viewpoint.name.includes('全景'));
+  const fallbackIndex = fallback >= 0 ? fallback : 0;
+  for (const shot of sceneShots) {
+    if (viewpoints.length && !assigned.has(shot.id)) viewpoints[fallbackIndex].shotIds.push(shot.id);
+  }
+  store.setScriptData(projectId, {
+    ...project.scriptData,
+    scenes: project.scriptData.scenes.map(scene => scene.id === sceneId ? { ...scene, viewpoints } : scene),
+  });
+}
+
+async function analyzeAndSaveSceneViewpoints(
+  projectId: string,
+  scene: StagedScene,
+  sceneShots: Shot[],
+  episodeScript: EpisodeRawScript,
+  projectBackground: ProjectBackground | null,
+  options: GenerateShotsOptions,
+  onProgress?: (message: string) => void,
+): Promise<void> {
+  if (!options.apiKey || sceneShots.length === 0) return;
+  const result = await analyzeSceneViewpoints(scene as any, sceneShots, {
+    episodeSynopsis: episodeScript.synopsis,
+    keyEvents: episodeScript.keyEvents,
+    title: projectBackground?.title,
+    genre: projectBackground?.genre,
+    era: projectBackground?.era,
+    worldSetting: projectBackground?.worldSetting,
+    apiKey: options.apiKey,
+    provider: options.provider,
+    baseUrl: options.baseUrl,
+    model: options.model,
+    timeoutMs: 60_000,
+    maxRetries: 0,
+    requestLabel: `viewpoint ${scene.id}`,
+  });
+  saveSceneViewpoints(projectId, scene.id, sceneShots, result);
+  console.log(`[staged] 场景 ${scene.id} 视角已保存：${result.viewpoints.length} 个${result.usedFallback ? '（兜底）' : ''}`);
+  onProgress?.(`场景 ${scene.id} 视角分析已完成`);
+}
+
+async function analyzeEpisodeViewpointsInBackground(
+  projectId: string,
+  episodeIndex: number,
+  scenes: StagedScene[],
+  sceneShotsById: Map<string, Shot[]>,
+  episodeScript: EpisodeRawScript,
+  projectBackground: ProjectBackground | null,
+  options: GenerateShotsOptions,
+  taskId: string,
+  onProgress?: (message: string) => void,
+): Promise<void> {
+  if (!options.apiKey || sceneShotsById.size === 0) return;
+
+  const tasks = scenes
+    .map((scene) => ({ scene, sceneShots: sceneShotsById.get(scene.id) || [] }))
+    .filter((task) => task.sceneShots.length > 0);
+  const configuredConcurrency = useAPIConfigStore.getState().concurrency || 1;
+  const concurrency = Math.min(Math.max(configuredConcurrency, 1), 3);
+
+  console.log(`[staged] 第${episodeIndex}集后台视角分析开始：${tasks.length} 个场景，并发数 ${concurrency}`);
+  useScriptStore.getState().setCalibrationState(projectId, { viewpointAnalysisStatus: 'analyzing' });
+
+  const settled = await runStaggered(
+    tasks.map(({ scene, sceneShots }) => async () => {
+      if (activeViewpointTasks.get(viewpointTaskKey(projectId, episodeIndex)) !== taskId) return;
+      await analyzeAndSaveSceneViewpoints(
+        projectId,
+        scene,
+        sceneShots,
+        episodeScript,
+        projectBackground,
+        options,
+        onProgress,
+      );
+    }),
+    concurrency,
+    0,
+  );
+
+  const failures = settled.filter((result) => result.status === 'rejected');
+  if (failures.length > 0) {
+    console.warn(`[staged] 第${episodeIndex}集后台视角分析完成，但有 ${failures.length} 个场景失败`);
+  }
+  if (activeViewpointTasks.get(viewpointTaskKey(projectId, episodeIndex)) === taskId) {
+    useScriptStore.getState().setCalibrationState(projectId, {
+      viewpointAnalysisStatus: failures.length > 0 ? 'error' : 'completed',
+    });
+  }
+}
+
+async function generateEpisodeShotsStaged(
+  episodeIndex: number,
+  projectId: string,
+  options: GenerateShotsOptions,
+  onProgress?: (message: string) => void,
+): Promise<GenerateEpisodeShotsResult> {
+  const store = useScriptStore.getState();
+  const project = store.projects[projectId];
+  if (!project) throw new Error('项目不存在');
+  const episodeScript = selectMostCompleteEpisodeRawScript(project.episodeRawScripts, episodeIndex);
+  if (!episodeScript) throw new Error(`找不到第 ${episodeIndex} 集的剧本`);
+  const scriptData = project.scriptData;
+  if (!scriptData) throw new Error('剧本数据不存在');
+  const episode = selectMostCompleteScriptEpisode(scriptData.episodes, episodeIndex);
+  if (!episode) throw new Error(`找不到第 ${episodeIndex} 集的结构数据`);
+  const episodeScenes: StagedScene[] = scriptData.scenes.filter(scene => episode.sceneIds.includes(scene.id)).map((scene, index) => {
+    const rawScene = episodeScript.scenes[index];
+    return { ...scene, rawContent: rawScene?.content || '', dialogues: rawScene?.dialogues || [], actions: rawScene?.actions || [] };
+  });
+  store.updateEpisodeRawScript(projectId, episodeIndex, { shotGenerationStatus: 'generating' });
+  onProgress?.(`正在为第 ${episodeIndex} 集生成分镜骨架...`);
+  let skeleton: any[];
+  try {
+    skeleton = await generateShotSkeleton(episodeScenes, episodeIndex, scriptData.characters, options);
+  } catch (error) {
+    store.updateEpisodeRawScript(projectId, episodeIndex, { shotGenerationStatus: 'error' });
+    throw error;
+  }
+  const oldShots = useScriptStore.getState().projects[projectId]?.shots || [];
+  const remainingShots = oldShots.filter(shot => shot.episodeId !== episode.id);
+  store.setShots(projectId, remainingShots);
+  const viewpointTaskKeyValue = viewpointTaskKey(projectId, episodeIndex);
+  const viewpointTaskId = `${viewpointTaskKeyValue}:${Date.now()}`;
+  activeViewpointTasks.set(viewpointTaskKeyValue, viewpointTaskId);
+  let backgroundViewpointStarted = false;
+  try {
+    const configuredConcurrency = useAPIConfigStore.getState().concurrency || 1;
+    // 细节请求彼此独立，最多两路并发；尊重用户设置，避免单 Key 被限流。
+    const detailConcurrency = Math.min(Math.max(configuredConcurrency, 1), 2);
+    const detailSettled = await runStaggered(
+      episodeScenes.map((scene, sceneIndex) => async () => {
+        const sceneSkeleton = skeleton.filter(shot => String(shot.sceneId) === scene.id);
+        if (!sceneSkeleton.length) throw new Error(`场景 ${scene.id} 没有对应的分镜骨架`);
+        onProgress?.(`正在补充场景 ${sceneIndex + 1}/${episodeScenes.length}：${scene.location}...`);
+        const details = await generateSceneShotDetails(scene, sceneIndex, sceneSkeleton, scriptData.characters, options);
+        return buildShotsFromGenerated(details, episodeIndex, episode.id, scriptData.characters, `shot_${episodeIndex}_${sceneIndex + 1}`);
+      }),
+      detailConcurrency,
+      0,
+    );
+    const detailFailures = detailSettled.filter((result) => result.status === 'rejected');
+    if (detailFailures.length > 0) {
+      // 保留已完成场景的分镜再抛出聚合错误，避免一次失败丢掉整集成果（design §8）。
+      const partialShots = detailSettled
+        .flatMap((result) => (result.status === 'fulfilled' ? result.value : []))
+        .map((shot, index) => ({ ...shot, index: index + 1 }));
+      if (partialShots.length > 0) {
+        saveEpisodeShots(projectId, episode.id, partialShots);
+        console.warn(`[staged] 第${episodeIndex}集部分场景失败，已保留 ${partialShots.length} 个已完成分镜`);
+      }
+      const firstFailure = detailFailures[0];
+      throw firstFailure.status === 'rejected' ? firstFailure.reason : new Error('场景细节生成失败');
+    }
+    const sceneShotsById = new Map<string, Shot[]>();
+    const completedShots = episodeScenes.flatMap((scene, sceneIndex) => {
+      const result = detailSettled[sceneIndex];
+      const sceneShots = result.status === 'fulfilled'
+        ? result.value.map((shot, index) => ({ ...shot, index: 0 + index + 1 }))
+        : [];
+      sceneShotsById.set(scene.id, sceneShots);
+      console.log(`[staged] 场景 ${scene.id} 细节完成：${sceneShots.length} 个分镜`);
+      return sceneShots;
+    }).map((shot, index) => ({ ...shot, index: index + 1 }));
+    // 骨架有镜头但一个都没生成出来：不能静默报成功，抛出明确错误让用户重试。
+    if (completedShots.length === 0 && skeleton.length > 0) {
+      throw new Error(`第${episodeIndex}集全部镜头细节生成失败（共 ${skeleton.length} 个镜头）`);
+    }
+    saveEpisodeShots(projectId, episode.id, completedShots);
+    console.log(`[staged] 第${episodeIndex}集全部场景细节已落库：${completedShots.length} 个分镜`);
+
+    // 视角只影响场景参考图，不应阻塞分镜使用和主生成完成。
+    void analyzeEpisodeViewpointsInBackground(
+      projectId,
+      episodeIndex,
+      episodeScenes,
+      sceneShotsById,
+      episodeScript,
+      project.projectBackground,
+      options,
+      viewpointTaskId,
+      onProgress,
+    ).catch((error) => {
+      console.error(`[staged] 第${episodeIndex}集后台视角分析异常：`, error);
+      if (activeViewpointTasks.get(viewpointTaskKeyValue) === viewpointTaskId) {
+        useScriptStore.getState().setCalibrationState(projectId, { viewpointAnalysisStatus: 'error' });
+      }
+    }).finally(() => {
+      if (activeViewpointTasks.get(viewpointTaskKeyValue) === viewpointTaskId) {
+        activeViewpointTasks.delete(viewpointTaskKeyValue);
+      }
+    });
+    backgroundViewpointStarted = true;
+    store.updateEpisodeRawScript(projectId, episodeIndex, { shotGenerationStatus: 'completed', lastGeneratedAt: Date.now() });
+    onProgress?.(`第 ${episodeIndex} 集分镜已生成并保存，共 ${completedShots.length} 个分镜（视角分析后台执行）`);
+    return {
+      shots: completedShots,
+      viewpointAnalyzed: Boolean(options.apiKey && completedShots.length > 0),
+      viewpointAnalysisPending: Boolean(options.apiKey && completedShots.length > 0),
+    };
+  } catch (error) {
+    store.updateEpisodeRawScript(projectId, episodeIndex, { shotGenerationStatus: 'error' });
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(`第${episodeIndex}集分镜生成失败：${detail || '未知错误'}`);
+  } finally {
+    // 后台视角任务负责删除自己的任务标记；只有主流程提前失败时才在这里清理。
+    if (!backgroundViewpointStarted && activeViewpointTasks.get(viewpointTaskKeyValue) === viewpointTaskId) {
+      activeViewpointTasks.delete(viewpointTaskKeyValue);
+    }
+  }
+}
 /**
  * 根据集数自动匹配角色的阶段变体
  * 用于分镜生成时自动选择正确版本的角色（如第50集自动用张明中年版）
@@ -927,6 +1701,7 @@ function createShot(params: {
   characterIds: string[];
   shotSize: string;
   duration: number;
+  continuityGroupId?: string;
   ambientSound?: string;
   cameraMovement?: string;
 }): Shot {
@@ -950,6 +1725,7 @@ function createShot(params: {
     characterVariations,  // 自动填充的阶段变体映射
     shotSize: params.shotSize,
     duration: params.duration,
+    continuityGroupId: params.continuityGroupId,
     ambientSound: params.ambientSound,
     cameraMovement: params.cameraMovement || 'Static',
     imageStatus: 'idle',
@@ -1281,12 +2057,14 @@ function applyPromptLanguageToShotPrompts(
   existingShot: Shot,
   calibration: Record<string, any>,
   promptLanguage: PromptLanguage = 'zh+en',
-): Pick<Shot, 'visualPrompt' | 'imagePrompt' | 'imagePromptZh' | 'videoPrompt' | 'videoPromptZh' | 'endFramePrompt' | 'endFramePromptZh'> {
+): Pick<Shot, 'visualPrompt' | 'imagePrompt' | 'imagePromptZh' | 'videoPrompt' | 'videoPromptZh' | 'videoPromptSimple' | 'videoPromptSimpleZh' | 'endFramePrompt' | 'endFramePromptZh'> {
   const nextVisualPrompt = calibration.visualPrompt || existingShot.visualPrompt;
   const nextImagePrompt = calibration.imagePrompt || existingShot.imagePrompt;
   const nextImagePromptZh = calibration.imagePromptZh || existingShot.imagePromptZh;
   const nextVideoPrompt = calibration.videoPrompt || existingShot.videoPrompt;
   const nextVideoPromptZh = calibration.videoPromptZh || existingShot.videoPromptZh;
+  const nextVideoPromptSimple = calibration.videoPromptSimple || existingShot.videoPromptSimple;
+  const nextVideoPromptSimpleZh = calibration.videoPromptSimpleZh || existingShot.videoPromptSimpleZh;
   const nextEndFramePrompt = calibration.endFramePrompt || existingShot.endFramePrompt;
   const nextEndFramePromptZh = calibration.endFramePromptZh || existingShot.endFramePromptZh;
 
@@ -1297,6 +2075,8 @@ function applyPromptLanguageToShotPrompts(
       imagePromptZh: nextImagePromptZh,
       videoPrompt: undefined,
       videoPromptZh: nextVideoPromptZh,
+      videoPromptSimple: undefined,
+      videoPromptSimpleZh: nextVideoPromptSimpleZh,
       endFramePrompt: undefined,
       endFramePromptZh: nextEndFramePromptZh,
     };
@@ -1309,6 +2089,8 @@ function applyPromptLanguageToShotPrompts(
       imagePromptZh: undefined,
       videoPrompt: nextVideoPrompt,
       videoPromptZh: undefined,
+      videoPromptSimple: nextVideoPromptSimple,
+      videoPromptSimpleZh: undefined,
       endFramePrompt: nextEndFramePrompt,
       endFramePromptZh: undefined,
     };
@@ -1320,6 +2102,8 @@ function applyPromptLanguageToShotPrompts(
     imagePromptZh: nextImagePromptZh,
     videoPrompt: nextVideoPrompt,
     videoPromptZh: nextVideoPromptZh,
+    videoPromptSimple: nextVideoPromptSimple,
+    videoPromptSimpleZh: nextVideoPromptSimpleZh,
     endFramePrompt: nextEndFramePrompt,
     endFramePromptZh: nextEndFramePromptZh,
   };
@@ -1348,7 +2132,7 @@ export async function calibrateEpisodeShots(
     return { success: false, calibratedCount: 0, totalShots: 0, error: '剧本数据不存在' };
   }
   
-  const episode = scriptData.episodes.find(ep => ep.index === episodeIndex);
+  const episode = selectMostCompleteScriptEpisode(scriptData.episodes, episodeIndex);
   if (!episode) {
     return { success: false, calibratedCount: 0, totalShots: 0, error: `找不到第 ${episodeIndex} 集` };
   }
@@ -1368,7 +2152,7 @@ export async function calibrateEpisodeShots(
   
   // 获取全局背景信息
   const background = project.projectBackground;
-  const episodeScript = project.episodeRawScripts.find(ep => ep.episodeIndex === episodeIndex);
+  const episodeScript = selectMostCompleteEpisodeRawScript(project.episodeRawScripts, episodeIndex);
   
   // 提取该集的原始剧本内容（对白+动作）
   const episodeRawContent = episodeScript?.rawContent || '';
@@ -1435,6 +2219,7 @@ export async function calibrateEpisodeShots(
         }
         return {
           shotId: shot.id,
+          characterIds: shot.characterIds,
           sourceText,
           actionSummary: shot.actionSummary,
           dialogue: shot.dialogue,
@@ -1520,10 +2305,17 @@ export async function calibrateEpisodeShots(
                 shotSize: calibration.shotSize || updatedShots[shotIndex].shotSize,
                 cameraMovement: calibration.cameraMovement || updatedShots[shotIndex].cameraMovement,
                 duration: calibration.duration || updatedShots[shotIndex].duration,
+                continuityGroupId: typeof calibration.continuityGroupId === 'string'
+                  ? calibration.continuityGroupId
+                  : updatedShots[shotIndex].continuityGroupId,
+                cutReason: typeof calibration.cutReason === 'string'
+                  ? calibration.cutReason
+                  : updatedShots[shotIndex].cutReason,
                 emotionTags: calibration.emotionTags || updatedShots[shotIndex].emotionTags,
-                characterNames: calibration.characterNames?.length > 0 
-                  ? calibration.characterNames 
+                characterNames: calibration.characterNames?.length > 0
+                  ? calibration.characterNames
                   : updatedShots[shotIndex].characterNames,
+                referenceIntent: calibration.referenceIntent || updatedShots[shotIndex].referenceIntent,
                 ambientSound: calibration.ambientSound || updatedShots[shotIndex].ambientSound,
                 soundEffect: calibration.soundEffect || updatedShots[shotIndex].soundEffect,
                 ...applyPromptLanguageToShotPrompts(
@@ -1565,15 +2357,20 @@ export async function calibrateEpisodeShots(
       }
     }
     
-    onProgress?.(calibratedCount, totalShots, `已校准 ${calibratedCount}/${totalShots} 个分镜`);
-    
-    // 保存更新后的分镜
-    store.setShots(projectId, updatedShots);
+    const targetShotIds = new Set(episodeShots.map((shot) => shot.id));
+    const calibratedEpisodeShots = updatedShots.filter((shot) => targetShotIds.has(shot.id));
+    const remainingShots = updatedShots.filter((shot) => !targetShotIds.has(shot.id));
+    const finalShots = [...remainingShots, ...calibratedEpisodeShots].sort((a, b) => a.index - b.index);
+
+    onProgress?.(calibratedCount, totalShots, `已校准 ${calibratedCount}/${totalShots} 个分镜，镜头边界和时长由 AI 决定，系统未自动合并`);
+
+    // 保存更新后的分镜；AI 直接决定镜头边界、提示词和时长，系统不再静默合并。
+    store.setShots(projectId, finalShots);
     
     return {
       success: true,
       calibratedCount,
-      totalShots,
+      totalShots: calibratedEpisodeShots.length,
     };
   } catch (error) {
     console.error('[calibrateShots] Error:', error);
@@ -1622,7 +2419,7 @@ export async function calibrateSingleShot(
   
   // 获取全局背景信息
   const background = project.projectBackground;
-  const episodeScript = project.episodeRawScripts.find(ep => ep.episodeIndex === episodeIndex);
+  const episodeScript = selectMostCompleteEpisodeRawScript(project.episodeRawScripts, episodeIndex);
   const episodeRawContent = episodeScript?.rawContent || '';
   
   const globalContext = {
@@ -1662,6 +2459,7 @@ export async function calibrateSingleShot(
     
     const shotData = [{
       shotId: shot.id,
+      characterIds: shot.characterIds,
       sourceText,
       actionSummary: shot.actionSummary || '',
       dialogue: shot.dialogue,
@@ -1699,6 +2497,7 @@ export async function calibrateSingleShot(
         duration: calibration.duration || s.duration,
         emotionTags: calibration.emotionTags || s.emotionTags,
         characterNames: calibration.characterNames?.length > 0 ? calibration.characterNames : s.characterNames,
+        referenceIntent: calibration.referenceIntent || s.referenceIntent,
         ambientSound: calibration.ambientSound || s.ambientSound,
         soundEffect: calibration.soundEffect || s.soundEffect,
         // 三层提示词系统（按 promptLanguage 清理旧字段）
@@ -1707,6 +2506,7 @@ export async function calibrateSingleShot(
           calibration,
           options.promptLanguage || 'zh+en',
         ),
+        promptDetailStatus: 'complete' as const,
         needsEndFrame: calibration.needsEndFrame ?? s.needsEndFrame,
         // 叙事驱动字段
         narrativeFunction: calibration.narrativeFunction || s.narrativeFunction,
@@ -1812,6 +2612,7 @@ async function callAIForShotCalibration(
   duration: number;         // 时长（秒）
   emotionTags: string[];    // 情绪标签
   characterNames: string[]; // 完整角色列表
+  referenceIntent?: ReferenceIntentSuggestion;
   ambientSound: string;     // 环境音
   soundEffect: string;      // 音效
   // === 叙事驱动字段（基于《电影语言的语法》） ===
@@ -2007,11 +2808,13 @@ ${characterBios ? `
        - 电影感/写实风格/剧情照质感
        - 色调倾向（温暖/冷色/自然）
     
-    - imagePromptZh: 纯中文，60-100字，包含以上所有元素
-    - imagePrompt: 纯英文，60-80词，对应中文内容的完整翻译，适合AI图像模型
+    - imagePromptZh: 纯中文，120-220字，必须把以上所有元素完整写出，禁止一句话摘要
+    - imagePrompt: 纯英文，120-180词，对应中文内容的完整翻译，适合AI图像模型，禁止省略环境、人物和构图细节
 
 11. 视频提示词 (videoPrompt/videoPromptZh): 描述视频中的动态内容
     - **必须强调动作**（如"反复观看"、"紧张地吃饭"等动词）
+    - **镜头边界（必须遵守）**：只根据本条分镜的原始剧本文本、动作和对白生成当前镜头；全局大纲、其他分镜和后续剧情只能用于理解，不得复制、概括或续写到提示词中
+    - 不得新增当前分镜未提供的人物、道具、对白、动作或剧情事件；当前分镜结束时立即停在本镜头的最终状态
     - 画面动作（人物动作、物体移动）
     - 镜头运动描述
     - 对白提示（如有）
@@ -2041,8 +2844,8 @@ ${characterBios ? `
     
     f) **画面风格**：与首帧保持一致
     
-    - endFramePromptZh: 纯中文，60-100字，包含以上所有元素
-    - endFramePrompt: 纯英文，60-80词，对应中文内容的完整翻译
+    - endFramePromptZh: 纯中文，120-220字，必须重述完整场景、光线、人物最终状态、道具状态、构图和风格，禁止只写最后一个动作
+    - endFramePrompt: 纯英文，120-180词，对应中文内容的完整翻译
 
 19. 是否需要尾帧 (needsEndFrame):
     **必须设置为 true**：

@@ -59,6 +59,7 @@ import {
   sortByImportance as sortScenesByImportance,
 } from "@/lib/script/scene-calibrator";
 import { syncToSeriesMeta } from "@/lib/script/series-meta-sync";
+import { repairEpisodeSceneIds } from "@/lib/script/episode-normalizer";
 import { exportProjectMetadata } from "@/lib/script/full-script-service";
 import {
   selectTrailerShots,
@@ -79,6 +80,8 @@ import {
   ResizablePanelGroup,
 } from "@/components/ui/resizable";
 import type { CalibrationStrictness, FilteredCharacterRecord } from "@/types/script";
+import type { Shot } from "@/types/script";
+import type { NovelScriptDraft, NovelScriptInput } from "@/stores/script-store";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -131,6 +134,9 @@ export function ScriptView() {
     setSingleShotCalibrationStatus: setSingleShotCalibrationStatusInStore,
     setCalibrationStrictness,
     setLastFilteredCharacters,
+    addNovelScriptDraft,
+    deleteNovelScriptDraft,
+    setNovelScriptInput,
   } = useScriptStore();
 
   const { getApiKey, checkChatKeys, isFeatureConfigured } = useAPIConfigStore();
@@ -190,6 +196,7 @@ export function ScriptView() {
   
   // 场景校准状态
   const sceneCalibrationStatus = calibrationState?.sceneCalibrationStatus || 'idle';
+  const [sceneCalibrationProgress, setSceneCalibrationProgress] = useState('');
   // 视角分析状态（强制工作流）
   const viewpointAnalysisStatus = calibrationState?.viewpointAnalysisStatus || 'idle';
   
@@ -287,6 +294,101 @@ export function ScriptView() {
   const shots = scriptProject?.shots || [];
   const promptLanguage = scriptProject?.promptLanguage || 'zh';
 
+  // 将剧本分镜原样转换为 AI 导演的独立分镜条目，批量操作不再把镜头拼成一条长 prompt。
+  const buildDirectorShotEntry = useCallback((shot: Shot, scene: NonNullable<typeof scriptData>['scenes'][number], episodeIndex?: number) => {
+    const promptZh = shot.visualDescription || [scene.location, shot.actionSummary].filter(Boolean).join(' - ') || '分镜描述';
+    const characterIds = (shot.characterIds || []).map((characterId) => {
+      const character = scriptData?.characters.find((item) => item.id === characterId);
+      return character?.characterLibraryId || characterId;
+    });
+    return {
+      sourceShotId: shot.id,
+      sceneName: scene.name || scene.location || '未命名场景',
+      sceneLocation: scene.location || '',
+      promptZh,
+      promptEn: shot.visualPrompt || shot.imagePrompt || '',
+      imagePrompt: shot.imagePrompt || shot.visualPrompt || '',
+      imagePromptZh: shot.imagePromptZh || promptZh,
+      videoPrompt: shot.videoPrompt || shot.visualPrompt || '',
+      videoPromptZh: shot.videoPromptZh || shot.actionSummary || promptZh,
+      videoPromptSimple: shot.videoPromptSimple,
+      videoPromptSimpleZh: shot.videoPromptSimpleZh,
+      endFramePrompt: shot.endFramePrompt || '',
+      endFramePromptZh: shot.endFramePromptZh || '',
+      needsEndFrame: shot.needsEndFrame || false,
+      characterIds,
+      emotionTags: (shot.emotionTags || []) as any,
+      shotSize: shot.shotSize as any || null,
+      // Seedance 生成片段支持 4–15 秒；短对白会在合并器中与相邻连续动作合并。
+      duration: Math.max(4, Math.min(15, Math.round(Number(shot.duration) || 5))),
+      ambientSound: shot.ambientSound || '',
+      soundEffects: [],
+      soundEffectText: shot.soundEffect || '',
+      dialogue: shot.dialogue || '',
+      actionSummary: shot.actionSummary || '',
+      cameraMovement: shot.cameraMovement || '',
+      sceneLibraryId: scene.sceneLibraryId,
+      sceneReferenceImage: scene.contactSheetImageUrl || scene.contactSheetImage,
+      visualDescription: promptZh,
+      narrativeFunction: shot.narrativeFunction || '',
+      shotPurpose: shot.shotPurpose || '',
+      visualFocus: shot.visualFocus || '',
+      cameraPosition: shot.cameraPosition || '',
+      characterBlocking: shot.characterBlocking || '',
+      rhythm: shot.rhythm || '',
+      lightingStyle: shot.lightingStyle,
+      lightingDirection: shot.lightingDirection,
+      colorTemperature: shot.colorTemperature,
+      lightingNotes: shot.lightingNotes,
+      depthOfField: shot.depthOfField,
+      focusTarget: shot.focusTarget,
+      focusTransition: shot.focusTransition,
+      cameraRig: shot.cameraRig,
+      movementSpeed: shot.movementSpeed,
+      atmosphericEffects: shot.atmosphericEffects,
+      effectIntensity: shot.effectIntensity,
+      playbackSpeed: shot.playbackSpeed,
+      cameraAngle: shot.cameraAngle,
+      focalLength: shot.focalLength,
+      photographyTechnique: shot.photographyTechnique,
+      specialTechnique: shot.specialTechnique || '',
+      sourceEpisodeIndex: episodeIndex,
+      sourceEpisodeId: shot.episodeId,
+    };
+  }, [scriptData]);
+
+  const handleAddSceneToDirector = useCallback((sceneId: string) => {
+    const scene = scriptData?.scenes.find((item) => item.id === sceneId);
+    const sceneShots = shots.filter((shot) => shot.sceneRefId === sceneId || shot.sceneId === sceneId);
+    if (!scene || sceneShots.length === 0) {
+      toast.info('该场景暂无可加入的分镜');
+      return;
+    }
+    const match = sceneShots[0]?.episodeId?.match(/(?:ep|episode)[_-]?(\d+)/i);
+    const episodeIndex = match ? Number(match[1]) : undefined;
+    addScenesFromScript(sceneShots.map((shot) => buildDirectorShotEntry(shot, scene, episodeIndex)));
+    setActiveTab('director');
+    toast.success(`已批量加入场景「${scene.name || scene.location}」${sceneShots.length} 个分镜到 AI 导演`);
+  }, [shots, scriptData, buildDirectorShotEntry, addScenesFromScript, setActiveTab]);
+
+  const handleGoToDirectorFromEpisode = useCallback((episodeIndex: number) => {
+    const episode = scriptData?.episodes.find((item) => item.index === episodeIndex);
+    const episodeId = episode?.id || `ep_${episodeIndex}`;
+    const episodeShots = shots.filter((shot) => shot.episodeId === episodeId || shot.episodeId === `ep_${episodeIndex}` || (shot as any).episodeIndex === episodeIndex);
+    if (!episode || episodeShots.length === 0) {
+      toast.info('本集暂无可加入的分镜');
+      return;
+    }
+    const sceneById = new Map((scriptData?.scenes || []).map((scene) => [scene.id, scene]));
+    const entries = episodeShots.map((shot) => {
+      const scene = sceneById.get(shot.sceneRefId);
+      return scene ? buildDirectorShotEntry(shot, scene, episodeIndex) : null;
+    }).filter(Boolean);
+    addScenesFromScript(entries as any);
+    setActiveTab('director');
+    toast.success(`已批量加入第${episodeIndex}集 ${entries.length} 个分镜到 AI 导演`);
+  }, [shots, scriptData, buildDirectorShotEntry, addScenesFromScript, setActiveTab]);
+
   // 当前集作用域：从 activeEpisodeIndex 映射到 episodeId
   const activeEpisodeId = activeEpisodeIndex != null
     ? scriptData?.episodes.find(ep => ep.index === activeEpisodeIndex)?.id ?? undefined
@@ -306,6 +408,11 @@ export function ScriptView() {
   // 优先检查新的服务映射
   const chatConfigured = isFeatureConfigured('script_analysis') || checkChatKeys().isAllConfigured;
   const episodeRawScripts = scriptProject?.episodeRawScripts || [];
+  const novelScriptDrafts = scriptProject?.novelScriptDrafts || [];
+  const novelScriptInput = scriptProject?.novelScriptInput;
+  const handleSaveNovelInput = useCallback((input: Partial<NovelScriptInput>) => {
+    setNovelScriptInput(projectId, input);
+  }, [projectId, setNovelScriptInput]);
 
   // 集作用域下显示该集原始内容，全剧视图显示完整 rawScript
   const effectiveRawScript = activeEpisodeIndex != null
@@ -435,7 +542,10 @@ export function ScriptView() {
     console.log('[handleGenerateEpisodeShots] allApiKeys:', featureConfig?.allApiKeys?.length || 0);
     
     if (!featureConfig) {
-      toast.warning('未配置智谱 API，AI 视角分析将跳过');
+      const message = '未配置剧本分析 API，请在设置中绑定供应商、模型和 API Key';
+      console.error('[handleGenerateEpisodeShots] ❌', message);
+      toast.error(message);
+      return { shots: [], viewpointAnalyzed: false, viewpointSkippedReason: message };
     }
     
     try {
@@ -453,6 +563,7 @@ export function ScriptView() {
         apiKey,
         provider,
         baseUrl: featureConfig?.baseUrl,
+        model: featureConfig?.model || featureConfig?.models?.[0],
         styleId,
         targetDuration,
         promptLanguage,
@@ -465,7 +576,11 @@ export function ScriptView() {
         (msg) => console.log(`[ScriptView] ${msg}`)
       );
       
-      if (result.viewpointAnalyzed) {
+      if (result.viewpointAnalysisPending) {
+        // 分镜已经落库；视角分析在服务层后台执行，不阻塞分镜使用。
+        setViewpointAnalysisStatus('analyzing');
+        console.log('[ScriptView] 分镜已完成，AI 视角分析转入后台');
+      } else if (result.viewpointAnalyzed) {
         setViewpointAnalysisStatus('completed');
       } else {
         setViewpointAnalysisStatus('error');
@@ -477,9 +592,11 @@ export function ScriptView() {
     } catch (error) {
       const err = error as Error;
       console.error("[ScriptView] Episode shot generation failed:", err);
-      toast.error(`分镜生成失败: ${err.message}`);
+      const failedIds = (err as { plannedShotIds?: string[] }).plannedShotIds;
+      const affected = failedIds && failedIds.length > 0 ? `（受影响镜头: ${failedIds.join(', ')}）` : '';
+      toast.error(`分镜生成失败: ${err.message}${affected}`);
       setViewpointAnalysisStatus('error');
-      return { shots: [], viewpointAnalyzed: false, viewpointSkippedReason: err.message };
+      return { shots: [], viewpointAnalyzed: false, viewpointSkippedReason: `${err.message}${affected}` };
     }
   }, [projectId, styleId, targetDuration, promptLanguage]);
 
@@ -655,6 +772,12 @@ export function ScriptView() {
       toast.error(`导入失败: ${err.message}`);
     }
   }, [projectId, handleGenerateEpisodeShots, promptLanguage]);
+
+  const handleUseNovelDraft = useCallback(async (draft: NovelScriptDraft) => {
+    setRawScript(projectId, draft.content);
+    await handleImportFullScript(draft.content);
+    toast.success(`已选用《${draft.title}》，剧本结构已更新`);
+  }, [projectId, setRawScript, handleImportFullScript]);
 
   // 更新全部分镜
   const handleRegenerateAllShots = useCallback(async () => {
@@ -1515,6 +1638,12 @@ export function ScriptView() {
           console.log(`[ScriptView] 进度: ${completed}/${total} 场景`);
         };
 
+        // 非阻塞警告：连续性审查失败不影响已生成分镜
+        const onWarning = (stage: string, message: string, plannedShotIds: string[]) => {
+          console.warn(`[ScriptView] 分镜生成警告 (${stage}):`, message, plannedShotIds);
+          toast.warning(message);
+        };
+
         const baseUrl = featureConfig.baseUrl?.replace(/\/+$/, '');
         const model = featureConfig.models?.[0];
         if (!baseUrl || !model) {
@@ -1536,7 +1665,8 @@ export function ScriptView() {
             shotCount: shotCount ? parseInt(shotCount) : undefined,
           },
           onProgress,
-          onShotsGenerated // 流式回调
+          onShotsGenerated, // 流式回调
+          onWarning // 非阻塞警告（如连续性审查失败）
         );
 
         // Final update with all shots (in case streaming missed any)
@@ -1546,8 +1676,10 @@ export function ScriptView() {
       } catch (error) {
         const err = error as Error;
         console.error("[ScriptView] Shot generation failed:", err);
-        setShotStatus(projectId, "error", err.message);
-        toast.error(`分镜生成失败: ${err.message}`);
+        const failedIds = (err as { plannedShotIds?: string[] }).plannedShotIds;
+        const affected = failedIds && failedIds.length > 0 ? `（受影响镜头: ${failedIds.join(', ')}）` : '';
+        setShotStatus(projectId, "error", `${err.message}${affected}`);
+        toast.error(`分镜生成失败: ${err.message}${affected}`);
       }
     },
     [
@@ -1746,41 +1878,15 @@ export function ScriptView() {
 
       // 查找场景信息
       const scene = scriptData?.scenes.find((s) => s.id === shot.sceneRefId);
-
-      // 组合故事prompt: 场景 + 动作 + 对白
-      const promptParts: string[] = [];
-      if (scene) {
-        promptParts.push(`场景：${scene.location || scene.name}`);
-        if (scene.time) promptParts.push(`时间：${scene.time}`);
-        if (scene.atmosphere) promptParts.push(`氛围：${scene.atmosphere}`);
+      if (!scene) {
+        toast.warning('此镜头未关联场景，无法保留详细视频提示词；请先补充场景关联。');
+        return;
       }
-      if (shot.actionSummary) {
-        promptParts.push(`\n动作：${shot.actionSummary}`);
-      }
-      if (shot.dialogue) {
-        promptParts.push(`对白：「${shot.dialogue}」`);
-      }
-
-      const storyPrompt = promptParts.join("\n");
-
-      // 传递数据并跳转 - 单个分镜 sceneCount=1
-      goToDirectorWithData({
-        storyPrompt,
-        characterNames: shot.characterNames,
-        sceneLocation: scene?.location,
-        sceneTime: scene?.time,
-        shotId,
-        sceneCount: 1, // 单个分镜
-        styleId, // 继承剧本的风格
-        sourceType: 'shot',
-        // === 集作用域透传 ===
-        sourceEpisodeIndex: activeEpisodeIndex ?? undefined,
-        sourceEpisodeId: activeEpisodeId,
-      });
-
-      toast.success("已跳转到AI导演，分镜内容已填充");
+      addScenesFromScript([buildDirectorShotEntry(shot, scene, activeEpisodeIndex ?? undefined)]);
+      setActiveTab('director');
+      toast.success('已将包含详细视频提示词的镜头加入 AI 导演');
     },
-    [shots, scriptData, styleId, goToDirectorWithData, setActiveTab, activeEpisodeIndex, activeEpisodeId]
+    [shots, scriptData, setActiveTab, activeEpisodeIndex, addScenesFromScript, buildDirectorShotEntry]
   );
 
   // 从场景跳转到AI导演（整个场景的所有分镜）
@@ -1797,6 +1903,12 @@ export function ScriptView() {
       // 查找该场景下的所有分镜
       const sceneShots = shots.filter((s) => s.sceneRefId === sceneId);
       const shotCount = sceneShots.length || 1;
+      if (sceneShots.length > 0) {
+        addScenesFromScript(sceneShots.map((shot) => buildDirectorShotEntry(shot, scene, activeEpisodeIndex ?? undefined)));
+        setActiveTab('director');
+        toast.success(`已将场景「${scene.name || scene.location}」的 ${sceneShots.length} 个详细镜头加入 AI 导演`);
+        return;
+      }
 
       // 组合故事prompt: 场景信息 + 所有分镜内容
       const promptParts: string[] = [];
@@ -1840,7 +1952,7 @@ export function ScriptView() {
 
       toast.success(`已跳转到AI导演，场景「${scene.name || scene.location}」已填充 (${shotCount}个分镜)`);
     },
-    [shots, scriptData, styleId, goToDirectorWithData, setActiveTab, activeEpisodeIndex, activeEpisodeId]
+    [shots, scriptData, styleId, setActiveTab, activeEpisodeIndex, activeEpisodeId, addScenesFromScript, buildDirectorShotEntry]
   );
 
   // CRUD handlers - 封装projectId
@@ -2028,6 +2140,7 @@ export function ScriptView() {
     
     addSecondPass('scenes');
     setSceneCalibrationStatus('calibrating');
+    setSceneCalibrationProgress(`准备校准 ${currentScenes.length} 个场景...`);
     toast.info(`正在 AI 校准 ${currentScenes.length} 个场景...`);
     
     try {
@@ -2040,6 +2153,7 @@ export function ScriptView() {
           provider: featureConfig.platform as string,
           baseUrl: featureConfig.baseUrl,
           promptLanguage,
+          onProgress: setSceneCalibrationProgress,
         }
       );
       
@@ -2081,11 +2195,13 @@ export function ScriptView() {
       if (scriptData) {
         setScriptData(projectId, {
           ...scriptData,
+          ...repairEpisodeSceneIds(scriptData),
           scenes: newScenes,
         });
       }
       
       setSceneCalibrationStatus('completed');
+      setSceneCalibrationProgress('场景校准完成');
       removeSecondPass('scenes');
       toast.success(`场景校准完成！${result.analysisNotes}`);
       
@@ -2115,6 +2231,7 @@ export function ScriptView() {
       const err = error as Error;
       console.error('[handleCalibrateScenes] 校准失败:', err);
       setSceneCalibrationStatus('error');
+      setSceneCalibrationProgress('场景校准失败');
       removeSecondPass('scenes');
       toast.error(`场景校准失败: ${err.message}`);
     }
@@ -2138,6 +2255,7 @@ export function ScriptView() {
     
     addSecondPass('scenes');
     setSceneCalibrationStatus('calibrating');
+    setSceneCalibrationProgress(`准备校准第 ${episodeIndex} 集场景...`);
     toast.info(`正在 AI 校准第 ${episodeIndex} 集的场景...`);
     
     try {
@@ -2151,6 +2269,7 @@ export function ScriptView() {
           provider: featureConfig.platform as string,
           baseUrl: featureConfig.baseUrl,
           promptLanguage,
+          onProgress: setSceneCalibrationProgress,
         }
       );
       
@@ -2163,19 +2282,25 @@ export function ScriptView() {
       const mergedScenes = [...otherScenes, ...newCalibratedScenes];
       
       if (scriptData) {
-        setScriptData(projectId, {
+        const repairedScriptData = repairEpisodeSceneIds({
           ...scriptData,
+          scenes: mergedScenes,
+        });
+        setScriptData(projectId, {
+          ...repairedScriptData,
           scenes: mergedScenes,
         });
       }
       
       setSceneCalibrationStatus('completed');
+      setSceneCalibrationProgress('场景校准完成');
       removeSecondPass('scenes');
       toast.success(`第 ${episodeIndex} 集场景校准完成！`);
     } catch (error) {
       const err = error as Error;
       console.error('[handleCalibrateEpisodeScenes] 校准失败:', err);
       setSceneCalibrationStatus('error');
+      setSceneCalibrationProgress('场景校准失败');
       removeSecondPass('scenes');
       toast.error(`场景校准失败: ${err.message}`);
     }
@@ -2398,9 +2523,16 @@ export function ScriptView() {
             viewpointAnalysisStatus={viewpointAnalysisStatus}
             characterCalibrationStatus={characterCalibrationStatus}
             sceneCalibrationStatus={sceneCalibrationStatus}
+            sceneCalibrationProgress={sceneCalibrationProgress}
             secondPassTypes={secondPassTypes}
             promptLanguage={promptLanguage}
             onPromptLanguageChange={(v) => setPromptLanguage(projectId, v)}
+            novelScriptDrafts={novelScriptDrafts}
+            novelScriptInput={novelScriptInput}
+            onSaveNovelDraft={(draft) => addNovelScriptDraft(projectId, draft)}
+            onSaveNovelInput={handleSaveNovelInput}
+            onDeleteNovelDraft={(draftId) => deleteNovelScriptDraft(projectId, draftId)}
+            onUseNovelDraft={handleUseNovelDraft}
           />
         </ResizablePanel>
 
@@ -2442,6 +2574,7 @@ export function ScriptView() {
             onCalibrateScenes={scriptProject?.projectBackground ? handleCalibrateScenes : undefined}
             onCalibrateEpisodeScenes={scriptProject?.projectBackground ? handleCalibrateEpisodeScenes : undefined}
             sceneCalibrationStatus={sceneCalibrationStatus}
+            sceneCalibrationProgress={sceneCalibrationProgress}
             // 预告片相关
             trailerConfig={trailerConfig}
             onGenerateTrailer={handleGenerateTrailer}
@@ -2481,8 +2614,12 @@ export function ScriptView() {
             onGoToSceneLibrary={handleGoToSceneLibrary}
             onGoToDirector={handleGoToDirector}
             onGoToDirectorFromScene={handleGoToDirectorFromScene}
+            onAddSceneToDirector={handleAddSceneToDirector}
+            onGoToDirectorFromEpisode={handleGoToDirectorFromEpisode}
             onGenerateEpisodeShots={handleGenerateEpisodeShots}
             onCalibrateShots={handleCalibrateShots}
+            onRegenerateShot={handleCalibrateSingleShot}
+            regenerateShotStatus={selectedShot ? singleShotCalibrationStatus[selectedShot.id] || 'idle' : 'idle'}
             onUpdateCharacter={handleUpdateCharacter}
             onUpdateScene={handleUpdateScene}
             onUpdateShot={handleUpdateShot}

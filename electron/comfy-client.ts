@@ -11,13 +11,12 @@
  * rewritten for Node.js / Electron Main.
  */
 
-import { net } from 'electron';
 import * as fs from 'fs/promises';
 import * as fsSync from 'fs';
 import * as path from 'path';
 import * as https from 'https';
 import * as http from 'http';
-import { Readable } from 'stream';
+import * as crypto from 'crypto';
 
 // ─────────────────────────────────────────────
 // Configuration
@@ -33,6 +32,8 @@ const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024; // 10 MB
 const MAX_DOWNLOAD_BYTES = 500 * 1024 * 1024; // 500 MB for video outputs
 const PROMPT_ID_PATTERN = /^[0-9a-f-]{36}$/i;
+const PROMPT_RECOVERY_ATTEMPTS = 4;
+const PROMPT_RECOVERY_DELAY_MS = 250;
 
 // ─────────────────────────────────────────────
 // Result types
@@ -51,6 +52,7 @@ export interface ComfyUploadResult {
 
 export interface ComfySubmitResult {
   promptId: string;
+  recovered?: boolean;
 }
 
 export type ComfyTaskState = 'running' | 'succeeded' | 'failed' | 'unknown';
@@ -110,6 +112,15 @@ function httpError(status: number, body: string): ComfyClientError {
 
 function unknownError(message: string): ComfyClientError {
   return new ComfyClientError('COMFY_UNKNOWN', message, false, true);
+}
+
+function containsClientId(value: unknown, clientId: string): boolean {
+  if (value === clientId) return true;
+  if (Array.isArray(value)) return value.some((item) => containsClientId(item, clientId));
+  if (value && typeof value === 'object') {
+    return Object.values(value as Record<string, unknown>).some((item) => containsClientId(item, clientId));
+  }
+  return false;
 }
 
 // ─────────────────────────────────────────────
@@ -305,14 +316,19 @@ export class ComfyClient {
    */
   async submitWorkflow(workflowJson: Record<string, unknown>): Promise<ComfySubmitResult> {
     const url = buildUrl(this.config.baseUrl, '/prompt');
-    const body = JSON.stringify({ prompt: workflowJson });
+    const clientId = `moyin-${crypto.randomUUID()}`;
+    const body = JSON.stringify({ prompt: workflowJson, client_id: clientId });
 
     // Set a distinct unknown-outcome flag: if the request times out we
     // cannot know whether it was received.
-    let submitted = false;
-    let timeoutAfterSend = false;
+    // Once the request body is handed to the socket, ComfyUI may have
+    // accepted and started the prompt even if the response is lost.
+    let requestSent = false;
+    let settled = false;
 
-    const result = await new Promise<{ status: number; body: string; json: unknown }>((resolve, reject) => {
+    let result: { status: number; body: string; json: unknown };
+    try {
+      result = await new Promise<{ status: number; body: string; json: unknown }>((resolve, reject) => {
       const parsedUrl = new URL(url);
       const lib = parsedUrl.protocol === 'https:' ? https : http;
 
@@ -328,11 +344,13 @@ export class ComfyClient {
           },
         },
         (res) => {
-          submitted = true;
           let data = '';
           res.setEncoding('utf8');
           res.on('data', (chunk: string) => (data += chunk));
           res.on('end', () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
             let json: unknown = null;
             try { json = JSON.parse(data); } catch { /* not JSON */ }
             resolve({ status: res.statusCode ?? 0, body: data, json });
@@ -341,32 +359,85 @@ export class ComfyClient {
       );
 
       const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
         req.destroy();
-        timeoutAfterSend = submitted;
-        if (timeoutAfterSend) {
+        if (requestSent) {
           reject(unknownError('ComfyUI did not respond after submission; outcome is unknown'));
         } else {
           reject(networkError('Connection timed out before submission'));
         }
       }, this.config.timeoutMs);
 
-      req.on('error', (err) => { clearTimeout(timer); reject(networkError(err)); });
-      req.on('close', () => clearTimeout(timer));
+      req.on('error', (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(requestSent ? unknownError(`ComfyUI connection ended after submission: ${err.message}`) : networkError(err));
+      });
       req.write(body);
+      requestSent = true;
       req.end();
-    });
+      });
+    } catch (error) {
+      const recoveredPromptId = await this.recoverPromptId(clientId);
+      if (recoveredPromptId) return { promptId: recoveredPromptId, recovered: true };
+      throw error;
+    }
 
     if (result.status !== 200 && result.status !== 201) {
+      const recoveredPromptId = await this.recoverPromptId(clientId);
+      if (recoveredPromptId) return { promptId: recoveredPromptId, recovered: true };
       throw httpError(result.status, result.body);
     }
 
     const json = result.json as Record<string, unknown> | null;
     const promptId = (json?.prompt_id ?? json?.id) as string | undefined;
     if (!promptId) {
+      const recoveredPromptId = await this.recoverPromptId(clientId);
+      if (recoveredPromptId) return { promptId: recoveredPromptId, recovered: true };
       throw unknownError('ComfyUI accepted the request but did not return a prompt_id — reconcile manually');
     }
 
     return { promptId };
+  }
+
+  private async recoverPromptId(clientId: string): Promise<string | undefined> {
+    for (let attempt = 0; attempt < PROMPT_RECOVERY_ATTEMPTS; attempt++) {
+      try {
+        const [queue, history] = await Promise.all([
+          fetchJson(buildUrl(this.config.baseUrl, '/queue'), { timeoutMs: Math.min(this.config.timeoutMs, 5_000) }),
+          fetchJson(buildUrl(this.config.baseUrl, '/history'), { timeoutMs: Math.min(this.config.timeoutMs, 5_000) }),
+        ]);
+        const promptId = this.findPromptId(queue.json, clientId, 'queue')
+          ?? this.findPromptId(history.json, clientId, 'history');
+        if (promptId) return promptId;
+      } catch {
+        // Keep the original submission error when recovery is unavailable.
+      }
+      if (attempt + 1 < PROMPT_RECOVERY_ATTEMPTS) {
+        await new Promise<void>((resolve) => setTimeout(resolve, PROMPT_RECOVERY_DELAY_MS));
+      }
+    }
+    return undefined;
+  }
+
+  private findPromptId(payload: unknown, clientId: string, source: 'queue' | 'history'): string | undefined {
+    if (!payload || typeof payload !== 'object') return undefined;
+    if (source === 'queue') {
+      const queue = payload as Record<string, unknown>;
+      for (const value of [queue.queue_running, queue.queue_pending]) {
+        for (const entry of Array.isArray(value) ? value : []) {
+          if (!Array.isArray(entry) || typeof entry[1] !== 'string' || !PROMPT_ID_PATTERN.test(entry[1])) continue;
+          if (containsClientId(entry, clientId)) return entry[1];
+        }
+      }
+      return undefined;
+    }
+    for (const [promptId, entry] of Object.entries(payload as Record<string, unknown>)) {
+      if (PROMPT_ID_PATTERN.test(promptId) && containsClientId(entry, clientId)) return promptId;
+    }
+    return undefined;
   }
 
   // ─── Task status ─────────────────────────────

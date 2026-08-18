@@ -26,6 +26,7 @@ interface WorkstationActions {
   connect: (token: string) => Promise<void>;
   disconnect: () => Promise<void>;
   refresh: (preferredId?: string) => Promise<XgcInstance | null>;
+  selectInstance: (id: string) => void;
   deploy: (input: XgcDeployInput) => Promise<void>;
   action: (action: XgcAction, options?: { gpuModel?: string; gpuCount?: number }) => Promise<XgcActionResult | undefined>;
   checkComfy: () => Promise<XgcComfyHealth | null>;
@@ -43,7 +44,7 @@ function getError(result: { error?: { message?: string } }, fallback: string): E
   return new Error(result.error?.message || fallback);
 }
 
-function statusFromProvider(status?: string): WorkstationStatus {
+export function statusFromProvider(status?: string): WorkstationStatus {
   const value = (status || '').toLowerCase();
   if (/destroy|release|unprovision/.test(value)) return 'destroyed';
   if (/running|active|ready|online|started/.test(value)) return 'running';
@@ -105,6 +106,17 @@ export const useWorkstationStore = create<WorkstationState & WorkstationActions>
           ?? null;
         set({ instances: result.data, instance, health: instance?.id === get().instance?.id ? get().health : null, status: instance ? statusFromProvider(instance.status) : 'unprovisioned', lastActivityAt: Date.now() });
         return instance;
+      },
+
+      selectInstance(id) {
+        const instance = get().instances.find((item) => item.id === id);
+        if (!instance) return;
+        set({
+          instance,
+          health: instance.id === get().instance?.id ? get().health : null,
+          status: statusFromProvider(instance.status),
+          lastActivityAt: Date.now(),
+        });
       },
 
       async deploy(input) {

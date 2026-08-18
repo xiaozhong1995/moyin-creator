@@ -35,9 +35,12 @@ export const DURATION_PRESETS = [
   { id: 10, label: '10秒', value: 10 },
   { id: 11, label: '11秒', value: 11 },
   { id: 12, label: '12秒', value: 12 },
+  { id: 13, label: '13秒', value: 13 },
+  { id: 14, label: '14秒', value: 14 },
+  { id: 15, label: '15秒', value: 15 },
 ] as const;
 
-// 时长类型: 4-12 秒
+// 时长类型: 4-15 秒
 export type DurationType = number;
 
 // ==================== 音效标签预设 (Sound Effects) ====================

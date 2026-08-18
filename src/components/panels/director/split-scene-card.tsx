@@ -82,6 +82,7 @@ import { SceneLibrarySelector } from "./scene-library-selector";
 import { MediaLibrarySelector } from "./media-library-selector";
 import { EditableTextField } from "./editable-text-field";
 import { useResolvedImageUrl } from "@/hooks/use-resolved-image-url";
+import { normalizeMediaUrl } from "@/lib/media-url";
 
 export interface SplitSceneCardProps {
   scene: SplitScene;
@@ -182,6 +183,7 @@ export function SplitSceneCard({
   // Resolve local-image:// paths to displayable URLs
   const resolvedImageUrl = useResolvedImageUrl(effectiveImageUrl);
   const resolvedEndFrameUrl = useResolvedImageUrl(effectiveEndFrameUrl);
+  const resolvedVideoUrl = normalizeMediaUrl(scene.videoUrl);
 
   // 根据语言设置获取对应的提示词字段值
   const getPromptByLanguage = (zh: string | undefined, en: string | undefined): string => {
@@ -318,23 +320,23 @@ export function SplitSceneCard({
 
   // Status helpers
   const isImageGenerating = scene.imageStatus === 'generating' || scene.imageStatus === 'uploading';
-  const isVideoReady = scene.videoStatus === 'completed' && scene.videoUrl;
+  const isVideoReady = scene.videoStatus === 'completed' && resolvedVideoUrl;
   const isVideoGenerating = scene.videoStatus === 'generating' || scene.videoStatus === 'uploading';
   const isVideoFailed = scene.videoStatus === 'failed';
   const isVideoModerationSkipped = isVideoFailed && scene.videoError?.startsWith('MODERATION_SKIPPED:');
   const hasImage = !!effectiveImageUrl;
   const hasEndFrame = !!effectiveEndFrameUrl;
-  const canDragVideo = isVideoReady && scene.videoUrl;
+  const canDragVideo = Boolean(isVideoReady && resolvedVideoUrl);
 
   // Handle drag start for video
   const handleVideoDragStart = (e: React.DragEvent) => {
-    if (!canDragVideo || !scene.videoUrl) return;
+    if (!canDragVideo || !resolvedVideoUrl) return;
     
     const dragData = {
       id: scene.videoMediaId || `scene-${scene.id}-video`,
       type: 'video',
       name: `分镜 ${scene.id + 1} - AI视频`,
-      url: scene.videoUrl,
+      url: resolvedVideoUrl,
       thumbnailUrl: scene.imageDataUrl,
       duration: 5,
     };
@@ -850,15 +852,15 @@ export function SplitSceneCard({
             </div>
           )}
           
-          {isVideoReady && scene.videoUrl && (
+          {isVideoReady && resolvedVideoUrl && (
             <div className="flex items-center gap-1">
               <div 
                 className="flex-1 aspect-video max-w-[120px] bg-muted rounded overflow-hidden cursor-pointer relative"
-                onClick={() => setPreviewItem({ type: 'video', url: scene.videoUrl!, name: `分镜 ${scene.id + 1} 视频` })}
+                onClick={() => setPreviewItem({ type: 'video', url: resolvedVideoUrl, name: `分镜 ${scene.id + 1} 视频` })}
                 draggable={!!canDragVideo}
                 onDragStart={handleVideoDragStart}
               >
-                <video src={scene.videoUrl} className="w-full h-full object-cover" muted preload="none" poster={resolvedImageUrl || undefined} />
+                <video src={resolvedVideoUrl} className="w-full h-full object-cover" muted preload="metadata" poster={resolvedImageUrl || undefined} />
                 <div className="absolute inset-0 flex items-center justify-center bg-black/30">
                   <Play className="h-4 w-4 text-white" />
                 </div>
@@ -980,7 +982,7 @@ export function SplitSceneCard({
               <div className="border-l-[3px] border-blue-500 pl-3 py-1 space-y-1">
                 <Label className="text-[10px] text-blue-600 dark:text-blue-400 flex items-center gap-1 font-medium">
                   <ImageIcon className="h-3 w-3" />
-                  首帧提示词（静态画面）
+                  首帧图片说明（可编辑，随渲染）
                 </Label>
                 {editingPrompt === 'image' ? (
                   <>
@@ -988,7 +990,7 @@ export function SplitSceneCard({
                       value={editPromptValue}
                       onChange={(e) => setEditPromptValue(e.target.value)}
                       className="min-h-[150px] text-xs resize-none border-blue-500/30 focus-visible:ring-blue-500/30"
-                      placeholder="描述首帧的静态画面..."
+                      placeholder="描述首帧静态画面；此说明用于生成图片并随视频渲染提交..."
                       autoFocus
                     />
                     <div className="flex gap-1 justify-end mt-1">
@@ -1017,7 +1019,7 @@ export function SplitSceneCard({
               <div className="border-l-[3px] border-orange-500 pl-3 py-1 space-y-1">
                 <Label className="text-[10px] text-orange-600 dark:text-orange-400 flex items-center gap-1 font-medium">
                   <span>◉</span>
-                  尾帧提示词{scene.needsEndFrame ? '' : '（可选）'}
+                  尾帧图片说明{scene.needsEndFrame ? '（可编辑，随渲染）' : '（可选）'}
                 </Label>
                 {editingPrompt === 'endFrame' ? (
                   <>
@@ -1025,7 +1027,7 @@ export function SplitSceneCard({
                       value={editPromptValue}
                       onChange={(e) => setEditPromptValue(e.target.value)}
                       className="min-h-[150px] text-xs resize-none border-orange-500/30 focus-visible:ring-orange-500/30"
-                      placeholder="描述尾帧的静态画面..."
+                      placeholder="描述尾帧静态画面；此说明用于生成图片并随视频渲染提交..."
                       autoFocus
                     />
                     <div className="flex gap-1 justify-end mt-1">

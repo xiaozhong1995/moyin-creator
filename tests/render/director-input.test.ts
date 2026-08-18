@@ -1,9 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildDirectorRenderInputs, buildDirectorNegativePrompt, buildDirectorRenderPrompt } from '../../src/lib/render/director-render-input-builder.ts';
+import { buildDirectorRenderInputs, buildDirectorRenderPrompt, buildUpstreamPictureDescription } from '../../src/lib/render/director-render-input-builder.ts';
+import { getStaticFramePrompt } from '../../src/lib/generation/frame-prompt.ts';
 import type { SplitScene } from '../../src/stores/director-store.ts';
-import type { Character } from '../../src/stores/character-library-store.ts';
-import type { Scene } from '../../src/stores/scene-store.ts';
 
 function shot(overrides: Partial<SplitScene> = {}): SplitScene {
   return {
@@ -21,75 +20,44 @@ function shot(overrides: Partial<SplitScene> = {}): SplitScene {
   } as SplitScene;
 }
 
-const characters = [
-  {
-    id: 'alice',
-    name: 'Alice',
-    thumbnailUrl: 'alice-base.png',
-    variations: [{ id: 'battle', name: 'Battle', visualPrompt: '', referenceImage: 'alice-battle.png' }],
-  },
-] as Character[];
-
-const scenes = [
-  { id: 'scene-1', name: 'Room', referenceImage: 'parent-scene.png' },
-  { id: 'location-1', name: 'Room sofa', parentSceneId: 'scene-1', isViewpointVariant: true, referenceImage: 'sofa-location.png' },
-] as Scene[];
-
-test('resolves all six director image roles with variant and location semantics', () => {
+test('uses the selected H3 continuity or multimodal mode without LTX role resolution', () => {
   const result = buildDirectorRenderInputs(shot({
-    sceneLibraryId: 'location-1',
-    viewpointId: 'sofa',
-    characterVariationMap: { alice: 'battle' },
+    renderReferenceMode: 'multimodal',
     needsEndFrame: true,
-    endFrameImageUrl: 'end.png',
-  }), {
-    characters,
-    scenes,
-    previousScenes: [{ id: 1, endFrameImageUrl: 'previous-end.png', endFrameStatus: 'completed', videoMediaId: 'media-1' } as SplitScene],
+    endFrameImageUrl: 'old-end.png',
+    sceneReferenceImage: 'old-scene.png',
+    characterIds: ['old-character'],
     continuityMode: 'shared_boundary',
-  });
-
+    referenceMedia: [{ uri: 'material.png', kind: 'picture', name: 'material', description: { text: 'A detailed material reference', source: 'manual', status: 'ready', updatedAt: 1 } }],
+  }));
   assert.equal(result.report.errors.length, 0);
-  assert.equal(result.inputs.main?.uri, 'data:image/png;base64,main');
-  assert.equal(result.inputs.startFrame?.uri, 'previous-end.png');
-  assert.equal(result.inputs.endFrame?.uri, 'end.png');
-  assert.equal(result.inputs.sceneReferences[0]?.uri, 'parent-scene.png');
-  assert.equal(result.inputs.locationReferences[0]?.uri, 'sofa-location.png');
-  assert.equal(result.inputs.characterReferences[0]?.uri, 'alice-battle.png');
-  assert.equal(result.inputs.startFrame?.source, 'previous_shot');
-});
-
-test('independent shots use main as a start-frame fallback and do not inject an end frame', () => {
-  const result = buildDirectorRenderInputs(shot({ needsEndFrame: false }), { characters, scenes });
-  assert.equal(result.report.errors.length, 0);
-  assert.equal(result.inputs.startFrame?.uri, result.inputs.main?.uri);
-  assert.equal(result.inputs.startFrame?.source, 'fallback');
-  assert.equal(result.inputs.endFrame, undefined);
-  assert.ok(result.report.notes.some((note) => note.role === 'start_frame' && note.source === 'fallback'));
-});
-
-test('shared-boundary shots block without an archived upstream tail frame', () => {
-  const result = buildDirectorRenderInputs(shot(), {
-    characters,
-    scenes,
-    continuityMode: 'shared_boundary',
-    previousScenes: [{ id: 1, endFrameImageUrl: 'data:image/png;base64,temp', endFrameStatus: 'completed' } as SplitScene],
-  });
-  assert.ok(result.report.errors.some((message) => message.includes('连续镜头缺少首帧')));
+  assert.equal(result.inputs.mode, 'multimodal');
+  assert.deepEqual(result.inputs.referenceMedia?.map((item) => item.uri), ['material.png']);
+  assert.equal(result.inputs.main, undefined);
   assert.equal(result.inputs.startFrame, undefined);
+  assert.equal(result.inputs.endFrame, undefined);
+  assert.deepEqual(result.inputs.sceneReferences, []);
+  assert.deepEqual(result.inputs.locationReferences, []);
+  assert.deepEqual(result.inputs.characterReferences, []);
 });
 
-test('manual start frame overrides the shared-boundary dependency', () => {
-  const result = buildDirectorRenderInputs(shot({ startFrameOverrideUri: 'manual-start.png' }), {
-    characters,
-    scenes,
-    continuityMode: 'shared_boundary',
-    manualStartFrameUri: 'manual-start.png',
-    previousScenes: [],
-  });
+test('builds H3 continuity inputs from explicit boundary frames', () => {
+  const result = buildDirectorRenderInputs(shot({
+    renderReferenceMode: 'continuity',
+    renderReferences: {
+      mode: 'continuity',
+      continuity: {
+        startFrame: { slotIndex: 0, kind: 'picture', uri: 'start.png', status: 'ready' },
+        endFrame: { slotIndex: 0, kind: 'picture', uri: 'end.png', status: 'ready' },
+      },
+      multimodal: { pictures: [], videos: [], audios: [] },
+    },
+  }));
   assert.equal(result.report.errors.length, 0);
-  assert.equal(result.inputs.startFrame?.uri, 'manual-start.png');
-  assert.equal(result.inputs.startFrame?.source, 'manual');
+  assert.equal(result.inputs.mode, 'continuity');
+  assert.equal(result.inputs.startFrame?.uri, 'start.png');
+  assert.equal(result.inputs.endFrame?.uri, 'end.png');
+  assert.deepEqual(result.inputs.referenceMedia, []);
 });
 
 test('renders a Chinese-only prompt when the project language is Chinese', () => {
@@ -103,7 +71,6 @@ test('renders a Chinese-only prompt when the project language is Chinese', () =>
   }), 'zh');
   assert.match(prompt, /动漫风格/);
   assert.doesNotMatch(prompt, /anime style|close-up|pan right/);
-  assert.equal(buildDirectorNegativePrompt(shot(), 'zh').includes('flicker'), false);
 });
 
 test('renders an English-only prompt when the project language is English', () => {
@@ -117,5 +84,51 @@ test('renders an English-only prompt when the project language is English', () =
   }), 'en');
   assert.match(prompt, /anime style/);
   assert.doesNotMatch(prompt, /动漫风格|镜头向右摇移|画面设定/);
-  assert.match(buildDirectorNegativePrompt(shot(), 'en'), /flicker/);
+});
+
+test('uses the Chinese director prompt as the render source', () => {
+  const result = buildDirectorRenderInputs(shot({
+    renderPrompt: {
+      originalPrompt: 'subject_definitions:\nlegacy prompt should not override the Chinese source',
+      adjustedPromptStatus: 'empty',
+    },
+  }), { prompt: 'generated fallback' });
+  assert.equal(result.inputs.originalPrompt, 'generated fallback');
+});
+
+test('removes legacy global narrative context before rendering a shot', () => {
+  const prompt = buildDirectorRenderPrompt(shot({
+    videoPromptZh: '叙事语境：孔父随后给她披上道袍并要求她镇棺三天。\n孔雨绵拖着行李箱停在门口。',
+  }), 'zh');
+
+  assert.match(prompt, /孔雨绵拖着行李箱停在门口/);
+  assert.doesNotMatch(prompt, /叙事语境|道袍|镇棺三天/);
+});
+
+test('keeps editable static frame descriptions separate from motion prompts', () => {
+  assert.equal(getStaticFramePrompt(shot({
+    imagePrompt: '',
+    imagePromptZh: '',
+    videoPrompt: 'camera pan',
+    videoPromptZh: '镜头推近',
+  }), 'first'), '');
+  assert.equal(getStaticFramePrompt(shot({
+    endFramePrompt: 'stable ending pose',
+    endFramePromptZh: '门口站定，神情疲惫',
+    videoPromptZh: '她快步走到门口',
+  }), 'end'), '门口站定，神情疲惫');
+  assert.equal(getStaticFramePrompt(shot({
+    imagePrompt: 'edited English opening frame',
+    imagePromptZh: '旧的中文首帧说明',
+  }), 'first', 'en'), 'edited English opening frame');
+});
+
+test('uses the edited Chinese image description for render reference metadata', () => {
+  const description = buildUpstreamPictureDescription(shot({
+    imagePrompt: 'old English description',
+    imagePromptZh: '用户修改后的首帧静态画面',
+    videoPromptZh: '镜头缓慢推近',
+  }));
+  assert.match(description.text, /用户修改后的首帧静态画面/);
+  assert.doesNotMatch(description.text, /old English description/);
 });

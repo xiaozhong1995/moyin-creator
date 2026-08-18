@@ -25,6 +25,9 @@ export interface AnalyzedViewpoint {
 export interface ViewpointAnalysisResult {
   viewpoints: AnalyzedViewpoint[];
   analysisNote: string;
+  /** AI 请求失败时为 true；viewpoints 是可继续使用的兜底结果。 */
+  usedFallback?: boolean;
+  errorMessage?: string;
 }
 
 export interface ViewpointAnalysisOptions {
@@ -40,6 +43,16 @@ export interface ViewpointAnalysisOptions {
   era?: string;
   /** 世界观/风格设定 */
   worldSetting?: string;
+  /** 视角分析属于后台任务，使用较短超时，避免长期占用生成状态。 */
+  timeoutMs?: number;
+  maxRetries?: number;
+  /** 使用当前生成任务的配置快照，避免后台任务重新路由到其他模型。 */
+  apiKey?: string;
+  provider?: string;
+  baseUrl?: string;
+  model?: string;
+  /** 请求阶段标识，仅用于诊断日志和错误信息。 */
+  requestLabel?: string;
 }
 
 /**
@@ -151,7 +164,16 @@ ${shotSummaries}
     console.log('[analyzeSceneViewpoints] 分镜数量:', shots.length);
     
     // 统一从服务映射获取配置
-    const result = await callFeatureAPI('script_analysis', systemPrompt, userPrompt);
+    const result = await callFeatureAPI('script_analysis', systemPrompt, userPrompt, {
+      apiKey: opts.apiKey,
+      provider: opts.provider,
+      baseUrl: opts.baseUrl,
+      modelOverride: opts.model,
+      maxTokens: 2048,
+      timeoutMs: options?.timeoutMs ?? 30_000,
+      maxRetries: options?.maxRetries ?? 0,
+      requestLabel: options?.requestLabel,
+    });
     
     console.log('[analyzeSceneViewpoints] ✅ AI API 调用成功，返回内容长度:', result.length);
     console.log('[analyzeSceneViewpoints] 原始响应前 200 字符:', result.slice(0, 200));
@@ -200,6 +222,8 @@ ${shotSummaries}
         { id: 'detail', name: '细节', nameEn: 'Detail', description: '细节特写', descriptionEn: 'Detail close-up', keyProps: [], keyPropsEn: [], shotIndexes: [] },
       ],
       analysisNote: 'AI 分析失败，使用默认视角',
+      usedFallback: true,
+      errorMessage: err.message,
     };
   }
 }

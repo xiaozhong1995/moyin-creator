@@ -50,6 +50,7 @@ import {
   Check,
   Grid3X3,
   Loader2,
+  RefreshCw,
 } from "lucide-react";
 import {
   AlertDialog,
@@ -100,8 +101,12 @@ interface PropertyPanelProps {
   onGoToSceneLibrary?: (sceneId: string) => void;
   onGoToDirector?: (shotId: string) => void;
   onGoToDirectorFromScene?: (sceneId: string) => void; // 场景级别跳转
+  onAddSceneToDirector?: (sceneId: string) => void; // 场景下全部分镜批量加入
+  onGoToDirectorFromEpisode?: (episodeIndex: number) => void; // 整集批量加入
   onGenerateEpisodeShots?: (episodeIndex: number) => void; // 生成分镜
   onCalibrateShots?: (episodeIndex: number) => void;  // 校准分镜
+  onRegenerateShot?: (shotId: string) => void;
+  regenerateShotStatus?: 'idle' | 'calibrating' | 'completed' | 'error';
   // Edit callbacks
   onUpdateCharacter?: (id: string, updates: Partial<ScriptCharacter>) => void;
   onUpdateScene?: (id: string, updates: Partial<ScriptScene>) => void;
@@ -129,8 +134,12 @@ export function PropertyPanel({
   onGoToSceneLibrary,
   onGoToDirector,
   onGoToDirectorFromScene,
+  onAddSceneToDirector,
+  onGoToDirectorFromEpisode,
   onGenerateEpisodeShots,
   onCalibrateShots,
+  onRegenerateShot,
+  regenerateShotStatus = 'idle',
   onUpdateCharacter,
   onUpdateScene,
   onUpdateShot,
@@ -844,6 +853,15 @@ export function PropertyPanel({
                     </>
                   )}
                 </Button>
+                <Button
+                  variant="secondary"
+                  className="w-full"
+                  onClick={() => onGoToDirectorFromEpisode?.(episode.index)}
+                  disabled={episodeShots.length === 0}
+                >
+                  <Film className="h-4 w-4 mr-2" />
+                  本集批量去AI导演 ({episodeShots.length})
+                </Button>
               </>
             )}
           </div>
@@ -1372,6 +1390,15 @@ export function PropertyPanel({
             </Button>
             <Button
               variant="outline"
+              className="w-full"
+              onClick={() => onAddSceneToDirector?.(scene.id)}
+              disabled={sceneShots.length === 0}
+            >
+              <Film className="h-4 w-4 mr-2" />
+              批量加入AI导演 ({sceneShots.length})
+            </Button>
+            <Button
+              variant="outline"
               className="w-full text-destructive hover:text-destructive"
               onClick={() => setDeleteDialogOpen(true)}
             >
@@ -1518,6 +1545,46 @@ export function PropertyPanel({
                   <div className="text-sm leading-relaxed">{(shot as any).visualDescription}</div>
                 </div>
               )}
+
+              {/* 详细视频提示词 */}
+              <div className="space-y-2 rounded-lg border border-emerald-500/20 bg-emerald-500/5 p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-xs font-medium text-emerald-700 dark:text-emerald-300">详细视频提示词</div>
+                  {shot.promptDetailStatus === 'degraded' && (
+                    <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                      已降级
+                    </span>
+                  )}
+                </div>
+                {shot.promptDetailStatus === 'degraded' && (
+                  <p className="text-xs leading-relaxed text-amber-700 dark:text-amber-300">
+                    此镜头因模型输出截断仅保留最小字段，详细分段提示词未生成。
+                  </p>
+                )}
+                {(promptLanguage !== 'en' ? shot.videoPromptZh : shot.videoPrompt) ? (
+                  <p className="whitespace-pre-wrap text-sm leading-relaxed text-emerald-900 dark:text-emerald-100">
+                    {promptLanguage !== 'en' ? shot.videoPromptZh : shot.videoPrompt}
+                  </p>
+                ) : (
+                  <p className="text-xs text-muted-foreground">尚未生成详细视频提示词。</p>
+                )}
+                {onRegenerateShot && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="w-full border-emerald-500/30 text-emerald-700 hover:text-emerald-800 dark:text-emerald-300 dark:hover:text-emerald-200"
+                    onClick={() => onRegenerateShot(shot.id)}
+                    disabled={regenerateShotStatus === 'calibrating'}
+                  >
+                    {regenerateShotStatus === 'calibrating' ? (
+                      <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="mr-2 h-3.5 w-3.5" />
+                    )}
+                    {regenerateShotStatus === 'calibrating' ? '正在重新生成...' : '重新生成此镜头提示词'}
+                  </Button>
+                )}
+              </div>
 
               {/* 动作描述 */}
               <div>

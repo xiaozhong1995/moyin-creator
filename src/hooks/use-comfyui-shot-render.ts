@@ -16,7 +16,7 @@ import { useWorkflowStore } from '@/stores/workflow-store';
 import { useRenderJobStore } from '@/stores/render-job-store';
 import { submitRenderJob, pollJobUntilDone, cancelRenderJob } from '@/lib/render/render-service';
 import { useProjectStore } from '@/stores/project-store';
-import { buildDirectorNegativePrompt, buildDirectorRenderInputs, buildDirectorRenderPrompt, getDirectorRenderGovernanceErrors } from '@/lib/render/director-render-input-builder';
+import { buildDirectorRenderInputs, buildDirectorRenderPrompt } from '@/lib/render/director-render-input-builder';
 import { archiveDirectorRenderJob } from '@/lib/render/director-render-service';
 
 export interface ComfyUIShotRenderOptions {
@@ -72,18 +72,13 @@ export function useComfyUIShotRender(): ComfyUIShotRenderResult {
       return;
     }
 
-    const previousScenes = projectId
-      ? directorStore().projects[projectId]?.splitScenes
-      : undefined;
     const built = buildDirectorRenderInputs(scene, {
-      previousScenes,
       workflowId: opts.workflowId,
       instanceUrl: opts.instanceUrl,
-      prompt: buildDirectorRenderPrompt(scene),
+      prompt: buildDirectorRenderPrompt(scene, 'zh'),
     });
-    const governanceErrors = getDirectorRenderGovernanceErrors(scene, opts.workflowId, previousScenes, built.fingerprint);
-    if (built.report.errors.length > 0 || governanceErrors.length > 0) {
-      toast.error([...built.report.errors, ...governanceErrors].join('；'));
+    if (built.report.errors.length > 0) {
+      toast.error(built.report.errors.join('；'));
       return;
     }
 
@@ -102,22 +97,21 @@ export function useComfyUIShotRender(): ComfyUIShotRenderResult {
         backend: 'comfyui',
         workflowId: opts.workflowId,
         inputAssetIds: [],
-        prompt: buildDirectorRenderPrompt(scene),
-        negativePrompt: buildDirectorNegativePrompt(scene),
+        prompt: built.inputs.originalPrompt ?? buildDirectorRenderPrompt(scene, 'zh'),
         parameters: {
           instanceUrl: opts.instanceUrl,
           mediaDir: opts.mediaDir,
+          referenceMedia: built.inputs.referenceMedia ?? [],
           mainImageUri: built.inputs.main?.uri,
           startFrameUri: built.inputs.startFrame?.uri,
           endFrameUri: built.inputs.endFrame?.uri,
-          characterReferenceInputs: built.inputs.characterReferences,
-          characterReferenceUris: built.inputs.characterReferences.map((item) => item.uri),
-          sceneReferenceUris: built.inputs.sceneReferences.map((item) => item.uri),
-          locationReferenceUris: built.inputs.locationReferences.map((item) => item.uri),
           inputResolutionNotes: built.report.notes,
           renderInputFingerprint: built.fingerprint,
-          startFrameRequired: Boolean(scene.continuityMode === 'shared_boundary'),
-          endFrameRequired: Boolean(scene.needsEndFrame),
+          directorImageInputsSnapshot: built.inputs,
+          ignoredInputs: built.ignoredInputs,
+          originalPrompt: built.inputs.originalPrompt,
+          finalPrompt: built.inputs.originalPrompt,
+          renderPromptSnapshot: scene.renderPrompt,
           durationSeconds: Number(scene.duration) || 5,
         },
       });
@@ -125,8 +119,6 @@ export function useComfyUIShotRender(): ComfyUIShotRenderResult {
       activeRendersRef.current.set(scene.id, jobId);
       directorStore().updateSplitSceneField(scene.id, 'activeRenderJobId', jobId);
       directorStore().updateSplitSceneField(scene.id, 'renderInputFingerprint', built.fingerprint);
-      directorStore().markDownstreamContinuityStaleForProject(projectId, scene.id);
-      if (scene.workflowSelection) directorStore().updateSplitSceneField(scene.id, 'workflowSelection', { ...scene.workflowSelection, inputFingerprint: built.fingerprint, status: 'ready' });
       toast.info(`场景 ${scene.id} 已提交 ComfyUI 渲染`);
 
       // Poll until done (non-blocking — runs in background)

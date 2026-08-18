@@ -35,7 +35,8 @@ import type {
 import { isActiveStatus } from '@/lib/render/types';
 import { useRenderJobStore } from '@/stores/render-job-store';
 import type { DataStorySpec } from '@/lib/data-story';
-import type { DirectorReferenceMedia } from '@/lib/render/director-render-input';
+import type { DirectorReferenceMedia, RenderMediaSlot, RenderReferenceMode, RenderPromptState, SplitSceneRenderReferences } from '@/lib/render/director-render-input';
+import { normalizeRenderReferences } from '@/lib/render/minimax-h3-reference';
 
 // ==================== Types ====================
 
@@ -62,6 +63,7 @@ import type {
   ContinuitySuggestion,
   ReviewStatus,
   WorkflowSelection,
+  ReferenceIntentSuggestion,
 } from '@/lib/render/director-render-input';
 // 閲嶆柊瀵煎嚭锛氫繚鎸佸悜鍚庡吋瀹癸紝鐜版湁鐨?import { SHOT_SIZE_PRESETS } from '@/stores/director-store' 缁х画鍙敤
 export {
@@ -115,6 +117,8 @@ export interface GenerationSnapshot {
 
 export interface SplitScene {
   id: number;
+  /** Original script shot ID, used to avoid adding the same shot repeatedly. */
+  sourceShotId?: string;
   // 鍦烘櫙鍚嶇О锛堝锛氬北鏉戝鏍★級
   sceneName: string;
   // 鍦烘櫙鍦扮偣锛堝锛氭暀瀹ゅ唴閮級
@@ -165,6 +169,10 @@ export interface SplitScene {
   videoPrompt: string;
   // 瑙嗛鍔ㄤ綔鎻愮ず璇嶏紙涓枃锛岀敤浜庣敤鎴锋樉绀?缂栬緫锛?
   videoPromptZh: string;
+  /** 简化版视频动作提示词（英文）——一句话动作核心，用于快速预览/低 token 场景 */
+  videoPromptSimple?: string;
+  /** 简化版视频动作提示词（中文） */
+  videoPromptSimpleZh?: string;
   /** Optional workflow negative prompt; renderers use a safe default when empty. */
   negativePrompt?: string;
   // 瑙嗛鐢熸垚鐘舵€?
@@ -174,12 +182,19 @@ export interface SplitScene {
   videoError: string | null;
   /** Extra user-selected H3 reference pictures, videos, or audio. */
   referenceMedia?: DirectorReferenceMedia[];
+  /** New explicit render reference mode; legacy projects are normalized on read. */
+  renderReferenceMode?: RenderReferenceMode;
+  renderReferences?: SplitSceneRenderReferences;
+  /** URI of the last upstream storyboard image auto-synced into the H3 slots. */
+  upstreamReferencePictureUri?: string;
+  renderPrompt?: RenderPromptState;
   // 濯掍綋搴撳紩鐢紙鐢ㄤ簬鎷栨嫿鍒版椂闂寸嚎锛?
   videoMediaId: string | null;
   /** Optional local data-story layer used when the shot is a data narrative. */
   dataStory?: DataStorySpec;
   dataStoryVideoUrl?: string | null;
   /** Unified director render governance fields. */
+  referenceIntent?: ReferenceIntentSuggestion;
   continuityMode?: 'independent' | 'shared_boundary';
   continuitySuggestion?: ContinuitySuggestion;
   continuityReviewStatus?: ReviewStatus;
@@ -488,6 +503,7 @@ interface DirectorActions {
   
   // Mode 2: Add scenes from script directly (skip storyboard generation)
   addScenesFromScript: (scenes: Array<{
+    sourceShotId?: string;
     promptZh: string;
     promptEn?: string;
     // 涓夊眰鎻愮ず璇嶇郴缁?(Seedance 1.5 Pro)
@@ -495,6 +511,8 @@ interface DirectorActions {
     imagePromptZh?: string;    // 棣栧抚鎻愮ず璇嶏紙涓枃锛?
     videoPrompt?: string;      // 瑙嗛鎻愮ず璇嶏紙鑻辨枃锛?
     videoPromptZh?: string;    // 瑙嗛鎻愮ず璇嶏紙涓枃锛?
+    videoPromptSimple?: string;
+    videoPromptSimpleZh?: string;
     endFramePrompt?: string;   // 灏惧抚鎻愮ず璇嶏紙鑻辨枃锛?
     endFramePromptZh?: string; // 灏惧抚鎻愮ず璇嶏紙涓枃锛?
     needsEndFrame?: boolean;   // 鏄惁闇€瑕佸熬甯?
@@ -514,6 +532,7 @@ interface DirectorActions {
     sceneLibraryId?: string;
     viewpointId?: string;
     sceneReferenceImage?: string;
+    referenceIntent?: ReferenceIntentSuggestion;
     // 鍙欎簨椹卞姩璁捐锛堝熀浜庛€婄數褰辫瑷€鐨勮娉曘€嬶級
     narrativeFunction?: string;
     shotPurpose?: string;
@@ -997,8 +1016,9 @@ export const useDirectorStore = create<DirectorStore>()(
       // ========== 棣栧抚鐩稿叧 ==========
       imageHttpUrl: (s as any).imageHttpUrl ?? null,
       // 棣栧抚鎻愮ず璇嶏紙鏂板锛?
-      imagePrompt: (s as any).imagePrompt ?? s.videoPrompt ?? '',
-      imagePromptZh: (s as any).imagePromptZh ?? s.videoPromptZh ?? s.videoPrompt ?? '',
+      // 静态首帧说明必须独立于视频动作提示词，避免旧数据初始化时混入镜头运动。
+      imagePrompt: (s as any).imagePrompt ?? '',
+      imagePromptZh: (s as any).imagePromptZh ?? '',
       // 棣栧抚鐢熸垚鐘舵€?
       imageStatus: s.imageStatus || 'completed' as const,
       imageProgress: s.imageProgress ?? 100,
@@ -1024,6 +1044,11 @@ export const useDirectorStore = create<DirectorStore>()(
       videoProgress: s.videoProgress ?? 0,
       videoUrl: s.videoUrl ?? null,
       videoError: s.videoError ?? null,
+      referenceMedia: s.referenceMedia,
+      renderReferenceMode: s.renderReferenceMode ?? 'multimodal',
+      renderReferences: s.renderReferences,
+      upstreamReferencePictureUri: s.upstreamReferencePictureUri,
+      renderPrompt: s.renderPrompt ?? { originalPrompt: s.videoPromptZh ?? s.videoPrompt ?? s.imagePromptZh ?? s.imagePrompt ?? '', adjustedPromptStatus: 'empty' },
       videoMediaId: s.videoMediaId ?? null,
       dataStory: s.dataStory,
       dataStoryVideoUrl: s.dataStoryVideoUrl ?? null,
@@ -1031,6 +1056,7 @@ export const useDirectorStore = create<DirectorStore>()(
       continuitySuggestion: s.continuitySuggestion,
       continuityReviewStatus: s.continuityReviewStatus,
       characterReferenceSelection: s.characterReferenceSelection,
+      referenceIntent: s.referenceIntent,
       excludedCharacterReferenceIds: s.excludedCharacterReferenceIds,
       workflowSelection: s.workflowSelection,
       renderInputFingerprint: s.renderInputFingerprint,
@@ -1104,13 +1130,45 @@ export const useDirectorStore = create<DirectorStore>()(
     const { activeProjectId, projects } = get();
     if (!activeProjectId) return;
     const project = projects[activeProjectId];
-    const updated = project.splitScenes.map(scene =>
-      scene.id === sceneId ? { 
-        ...scene, 
+    const updated = project.splitScenes.map(scene => {
+      if (scene.id !== sceneId) return scene;
+      const nextImagePromptZh = promptZh !== undefined ? promptZh : scene.imagePromptZh;
+      const nextScene = {
+        ...scene,
         imagePrompt: prompt,
-        imagePromptZh: promptZh !== undefined ? promptZh : scene.imagePromptZh,
-      } : scene
-    );
+        imagePromptZh: nextImagePromptZh,
+        renderPrompt: scene.renderPrompt?.adjustedPrompt
+          ? { ...scene.renderPrompt, adjustedPromptStatus: 'stale' as const }
+          : scene.renderPrompt,
+      };
+
+      // Keep the auto-synced storyboard picture's H3 description aligned with
+      // the editable image description, while preserving manual descriptions.
+      if (nextScene.renderReferences) {
+        const imageDescription = nextImagePromptZh?.trim() || prompt?.trim() || '';
+        const descriptionText = [imageDescription, scene.visualDescription, scene.actionSummary]
+          .map((value) => value?.trim())
+          .filter(Boolean)
+          .join('. ')
+          .slice(0, 1600);
+        const pictures = nextScene.renderReferences.multimodal.pictures.map((slot) => {
+          if (!slot || slot.descriptionSource !== 'upstream') return slot;
+          const description = slot.description ?? {
+            text: '', source: 'upstream' as const, status: 'ready' as const, updatedAt: Date.now(),
+          };
+          return {
+            ...slot,
+            description: { ...description, text: descriptionText || description.text, source: 'upstream' as const, status: 'ready' as const, updatedAt: Date.now() },
+            upstreamDescription: descriptionText || description.text,
+          };
+        });
+        nextScene.renderReferences = {
+          ...nextScene.renderReferences,
+          multimodal: { ...nextScene.renderReferences.multimodal, pictures },
+        };
+      }
+      return nextScene;
+    });
     set({
       projects: {
         ...projects,
@@ -1129,6 +1187,9 @@ export const useDirectorStore = create<DirectorStore>()(
         ...scene, 
         videoPrompt: prompt,
         videoPromptZh: promptZh !== undefined ? promptZh : scene.videoPromptZh,
+        renderPrompt: scene.renderPrompt?.adjustedPrompt
+          ? { ...scene.renderPrompt, adjustedPromptStatus: 'stale' as const }
+          : scene.renderPrompt,
       } : scene
     );
     set({
@@ -1149,6 +1210,9 @@ export const useDirectorStore = create<DirectorStore>()(
         ...scene, 
         endFramePrompt: prompt,
         endFramePromptZh: promptZh !== undefined ? promptZh : scene.endFramePromptZh,
+        renderPrompt: scene.renderPrompt?.adjustedPrompt
+          ? { ...scene.renderPrompt, adjustedPromptStatus: 'stale' as const }
+          : scene.renderPrompt,
       } : scene
     );
     set({
@@ -1208,6 +1272,36 @@ export const useDirectorStore = create<DirectorStore>()(
       const newHttpUrl = httpUrl !== undefined ? (httpUrl || null) : null;
       const imageChanged = newHttpUrl !== scene.imageHttpUrl;
       const hadVideo = scene.videoUrl != null || scene.videoStatus === 'completed';
+      const upstreamUri = httpUrl || imageDataUrl;
+      const renderReferences = normalizeRenderReferences(scene);
+      const existingPictures = renderReferences.multimodal.pictures;
+      const alreadySynced = scene.upstreamReferencePictureUri === upstreamUri;
+      const hasManualPictureSlot = existingPictures.some((slot) => slot && slot.descriptionSource !== 'upstream');
+      const existingSlot = existingPictures.findIndex((slot) => slot?.uri === upstreamUri);
+      if (!alreadySynced && !hasManualPictureSlot && existingSlot < 0) {
+        const emptySlot = existingPictures.findIndex((slot) => !slot);
+        if (emptySlot >= 0) {
+          const imageDescription = scene.imagePromptZh?.trim() || scene.imagePrompt?.trim();
+          const description: RenderMediaSlot['description'] = {
+            text: [imageDescription, scene.visualDescription, scene.actionSummary]
+              .map((value) => value?.trim())
+              .filter(Boolean)
+              .join('. ')
+              .slice(0, 1600) || 'Generated storyboard image for the shot subject, environment, composition, and visual style.',
+            source: 'upstream', status: 'ready', updatedAt: Date.now(),
+          };
+          renderReferences.multimodal.pictures[emptySlot] = {
+            slotIndex: emptySlot,
+            kind: 'picture',
+            uri: upstreamUri,
+            name: `分镜 ${scene.id + 1} - 首帧`,
+            description,
+            upstreamDescription: description.text,
+            descriptionSource: 'upstream',
+            status: 'ready',
+          };
+        }
+      }
       return {
         ...scene,
         imageDataUrl,
@@ -1216,6 +1310,8 @@ export const useDirectorStore = create<DirectorStore>()(
         imageStatus: 'completed' as const,
         imageProgress: 100,
         imageError: null,
+        renderReferences,
+        upstreamReferencePictureUri: upstreamUri,
         ...(width !== undefined && { width }),
         ...(height !== undefined && { height }),
         // Clear stale video when the source image changes (unless shot is locked)
@@ -1619,10 +1715,19 @@ export const useDirectorStore = create<DirectorStore>()(
     if (!activeProjectId) return;
     const project = projects[activeProjectId];
     const splitScenes = project?.splitScenes || [];
+    const existingSourceShotIds = new Set(
+      splitScenes.map(scene => scene.sourceShotId).filter((id): id is string => Boolean(id))
+    );
+    const scenesToAdd = scenes.filter(scene => !scene.sourceShotId || !existingSourceShotIds.has(scene.sourceShotId));
+    if (scenesToAdd.length === 0) {
+      console.log('[DirectorStore] All requested script shots are already in the director list');
+      return;
+    }
     const startId = splitScenes.length > 0 ? Math.max(...splitScenes.map(s => s.id)) + 1 : 0;
     
-    const newScenes: SplitScene[] = scenes.map((scene, index) => ({
+    const newScenes: SplitScene[] = scenesToAdd.map((scene, index) => ({
       id: startId + index,
+      sourceShotId: scene.sourceShotId,
       sceneName: scene.sceneName || '',
       sceneLocation: scene.sceneLocation || '',
       imageDataUrl: '',
@@ -1634,6 +1739,8 @@ export const useDirectorStore = create<DirectorStore>()(
       imagePromptZh: scene.imagePromptZh || scene.promptZh || '',
       videoPrompt: scene.videoPrompt || scene.promptEn || '',
       videoPromptZh: scene.videoPromptZh || scene.promptZh,
+      videoPromptSimple: scene.videoPromptSimple,
+      videoPromptSimpleZh: scene.videoPromptSimpleZh,
       endFramePrompt: scene.endFramePrompt || '',
       endFramePromptZh: scene.endFramePromptZh || '',
       needsEndFrame: scene.needsEndFrame || false,
@@ -1666,6 +1773,10 @@ export const useDirectorStore = create<DirectorStore>()(
       sceneLibraryId: scene.sceneLibraryId,
       viewpointId: scene.viewpointId,
       sceneReferenceImage: scene.sceneReferenceImage,
+      referenceIntent: scene.referenceIntent,
+      renderReferenceMode: scene.renderReferenceMode ?? 'multimodal',
+      renderReferences: scene.renderReferences,
+      renderPrompt: scene.renderPrompt ?? { originalPrompt: scene.videoPromptZh || scene.videoPrompt || scene.imagePromptZh || scene.imagePrompt || '', adjustedPromptStatus: 'empty' },
       // 鍙欎簨椹卞姩璁捐锛堝熀浜庛€婄數褰辫瑷€鐨勮娉曘€嬶級
       narrativeFunction: scene.narrativeFunction || '',
       shotPurpose: scene.shotPurpose || '',
@@ -2355,6 +2466,9 @@ export const useDirectorStore = create<DirectorStore>()(
         characterReferenceSelection: scene.characterReferenceSelection
           ? { ...scene.characterReferenceSelection, reviewStatus: status }
           : scene.characterReferenceSelection,
+        referenceIntent: scene.referenceIntent
+          ? { ...scene.referenceIntent, reviewStatus: status }
+          : scene.referenceIntent,
         isStale: false,
       }),
     } } });
@@ -2370,13 +2484,17 @@ export const useDirectorStore = create<DirectorStore>()(
       splitScenes: project.splitScenes.map((scene) => {
         const continuityReady = Boolean(scene.continuitySuggestion && scene.continuitySuggestion.confidence >= 0.8);
         const characterReady = Boolean(scene.characterReferenceSelection && scene.characterReferenceSelection.confidence >= 0.8);
-        if (!continuityReady && !characterReady) return scene;
+        const referenceIntentReady = Boolean(scene.referenceIntent && scene.referenceIntent.confidence >= 0.8);
+        if (!continuityReady && !characterReady && !referenceIntentReady) return scene;
         return {
           ...scene,
           continuityReviewStatus: continuityReady ? 'auto_accepted' : scene.continuityReviewStatus,
           characterReferenceSelection: characterReady && scene.characterReferenceSelection
             ? { ...scene.characterReferenceSelection, reviewStatus: 'auto_accepted' }
             : scene.characterReferenceSelection,
+          referenceIntent: referenceIntentReady && scene.referenceIntent
+            ? { ...scene.referenceIntent, reviewStatus: 'auto_accepted' }
+            : scene.referenceIntent,
           continuityMode: continuityReady ? scene.continuitySuggestion!.mode : scene.continuityMode,
           isStale: false,
         };

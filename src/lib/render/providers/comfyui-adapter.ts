@@ -11,11 +11,12 @@ import { nanoid } from 'nanoid';
 import type { GenerationJob, AssetRecord, AssetRole } from '@/lib/render/types';
 import type { RenderBackendAdapter, RenderRequest, SubmitResult, JobStatusResult } from './provider-adapter';
 import { useWorkflowStore } from '@/stores/workflow-store';
-import { buildComfyWorkflow, normalizeComfyWorkflowCompatibility, preflightWorkflow } from '@/lib/render/comfy-workflow-builder';
+import { buildComfyWorkflow, getVideoDimensions, normalizeComfyWorkflowCompatibility, preflightWorkflow } from '@/lib/render/comfy-workflow-builder';
 import { createAssetRecord } from '@/lib/render/asset-resolver';
 import { getAbsoluteImagePath, saveImageToLocal } from '@/lib/image-storage';
-import { createCharacterReferenceGrid } from '@/lib/render/character-reference-grid';
 import type { DirectorImageInput, DirectorReferenceMedia } from '@/lib/render/director-render-input';
+import { buildH3DynamicMediaPrompt, buildH3MediaManifest, buildH3ReferenceManifest, buildH3Ref2VAPrompt, ensureH3ReferenceTags, getH3PromptReferences, hasSameH3ReferenceInputs, isH3DynamicMediaWorkflow, isH3Ref2VAWorkflow, isH3TemporalWorkflow, orderH3ReferenceCandidates, validateH3ReferenceManifest } from '@/lib/render/minimax-h3-reference';
+import type { H3ReferenceManifest } from '@/lib/render/minimax-h3-reference';
 import type { WorkflowTemplate } from '@/lib/render/workflow-template';
 import { normalizeXgcComfyUrl } from '@/lib/render/xgc-types';
 
@@ -40,16 +41,6 @@ function getJobInstanceUrl(job: GenerationJob): string | undefined {
   return job.instanceId?.startsWith('http://') || job.instanceId?.startsWith('https://')
     ? normalizeXgcComfyUrl(job.instanceId)
     : undefined;
-}
-
-function workflowDimensions(workflowId: string, parameters: Record<string, unknown>): { width: number; height: number } {
-  if (typeof parameters.width === 'number' && typeof parameters.height === 'number') {
-    return { width: parameters.width, height: parameters.height };
-  }
-  const portrait = parameters.aspectRatio === '9:16';
-  if (workflowId.startsWith('comfy-image-')) return portrait ? { width: 720, height: 1280 } : { width: 1024, height: 1024 };
-  if (workflowId.includes('minimax')) return portrait ? { width: 768, height: 1344 } : { width: 1344, height: 768 };
-  return portrait ? { width: 544, height: 960 } : { width: 960, height: 544 };
 }
 
 function supportedImageParameters(
@@ -219,62 +210,86 @@ export class ComfyUIAdapter implements RenderBackendAdapter {
     // Upload any local image files to the ComfyUI instance before building the workflow —
     // LoadImage nodes reference filenames already present in Comfy's input folder.
     const supported = supportedImageParameters(template, input.parameters);
-    const referenceMedia = template.capabilities.referenceMedia
+    const referenceMode = isH3TemporalWorkflow(input.workflowId) ? 'continuity' as const : 'multimodal' as const;
+    const referenceMedia = (referenceMode === 'multimodal' && (template.capabilities.referenceMedia || isH3Ref2VAWorkflow(input.workflowId) || isH3DynamicMediaWorkflow(input.workflowId)))
       ? ((input.parameters.referenceMedia as DirectorReferenceMedia[] | undefined) ?? [])
       : [];
+    const mainInput = referenceMode === 'continuity' ? supported.mainImage : undefined;
+    const startInput = undefined;
+    const endInput = referenceMode === 'continuity' ? supported.endFrame : undefined;
+    const characterReferenceInputs: DirectorImageInput[] = [];
+    const effectiveCharacterInputs: string[] = [];
+    const sceneInputs: string[] = [];
+    const locationInputs: string[] = [];
     const mediaFiles = referenceMedia.map((item) => item.uri);
-    const mainInput = supported.mainImage;
-    const startInput = supported.startFrame;
-    const endInput = supported.endFrame;
-    const characterReferenceInputs = template.capabilities.characterReference
-      ? ((input.parameters.characterReferenceInputs as DirectorImageInput[] | undefined) ?? []).slice(0, template.binding.characterReferences?.length ?? 0)
-      : [];
-    const characterInputs = characterReferenceInputs.length > 0
-      ? characterReferenceInputs.map((item) => item.uri)
-      : supported.characterReferences;
-    if (characterInputs.length > 4) {
-      throw Object.assign(new Error('ComfyUI character reference contract allows at most 4 references'), {
-        code: 'COMFY_INPUT_INVALID', retryable: false, unknownOutcome: false,
+    const allInputs = referenceMode === 'continuity' ? [mainInput, endInput].filter((value): value is string => Boolean(value)) : mediaFiles;
+    const allFilenames = await mapWithConcurrency(allInputs, 4, (value) => resolveCachedComfyImageFilename(api, instanceUrl, value));
+    let inputOffset = 0;
+    const mainImageFilename = referenceMode === 'continuity' ? allFilenames[inputOffset++] : undefined;
+    const startFrameFilename = undefined;
+    const endFrameFilename = referenceMode === 'continuity' ? allFilenames[inputOffset++] : undefined;
+    const characterReferenceFilenames: Array<string | undefined> = [];
+    const sceneReferenceFilenames: Array<string | undefined> = [];
+    const locationReferenceFilenames: Array<string | undefined> = [];
+    const referenceMediaFiles = referenceMode === 'continuity' ? [] : allFilenames;
+    const effectiveReferenceMedia = referenceMedia;
+    const effectiveReferenceMediaFiles = referenceMediaFiles;
+
+    const effectiveMainImageFilename = mainImageFilename;
+
+    const h3Candidates: Array<{ input: DirectorImageInput; comfyFilename?: string }> = [];
+    if (referenceMode === 'multimodal') {
+      referenceMedia.filter((item) => item.kind === 'picture').forEach((item, index) => {
+        const mediaIndex = referenceMedia.findIndex((candidate) => candidate === item);
+        h3Candidates.push({
+          input: { role: 'reference_media', uri: item.uri, source: 'explicit', label: item.name, description: item.description },
+          comfyFilename: referenceMediaFiles[mediaIndex],
+        });
       });
     }
-    const preserveH3ReferenceImages = input.workflowId.includes('minimax-h3-production-reference');
-    const characterGrid = !preserveH3ReferenceImages && characterInputs.length > 1
-      ? await createCharacterReferenceGrid(
-        characterReferenceInputs.length > 0
-          ? characterReferenceInputs
-          : characterInputs.map((uri) => ({ role: 'character_reference' as const, uri, source: 'explicit' as const })),
-        input.projectId,
-      )
+    const persistedH3Manifest = isH3Ref2VAWorkflow(input.workflowId)
+      ? input.parameters.h3ReferenceManifest as H3ReferenceManifest | undefined
       : undefined;
-    const effectiveCharacterInputs = characterGrid ? [characterGrid.uri] : characterInputs;
-    const sceneInputs = supported.sceneReferences;
-    const locationInputs = supported.locationReferences;
-    const allInputs = [mainInput, startInput, endInput, ...effectiveCharacterInputs, ...sceneInputs, ...locationInputs, ...mediaFiles];
-    const allFilenames = await mapWithConcurrency(allInputs, 4, (value) => resolveCachedComfyImageFilename(api, instanceUrl, value));
-    let offset = 0;
-    const mainImageFilename = allFilenames[offset++];
-    const startFrameFilename = allFilenames[offset++];
-    const endFrameFilename = allFilenames[offset++];
-    const characterReferenceFilenames = allFilenames.slice(offset, offset + effectiveCharacterInputs.length).filter((value): value is string => Boolean(value));
-    offset += effectiveCharacterInputs.length;
-    const sceneReferenceFilenames = allFilenames.slice(offset, offset + sceneInputs.length).filter((value): value is string => Boolean(value));
-    offset += sceneInputs.length;
-    const locationReferenceFilenames = allFilenames.slice(offset, offset + locationInputs.length).filter((value): value is string => Boolean(value));
-    offset += locationInputs.length;
-    const referenceMediaFiles = allFilenames.slice(offset, offset + mediaFiles.length).filter((value): value is string => Boolean(value));
-    const effectiveReferenceMedia = mainImageFilename && mainInput && !referenceMedia.some((item) => item.uri === mainInput)
-      ? [{ kind: 'picture' as const, uri: mainInput, name: '当前分镜主图', source: 'explicit' as const }, ...referenceMedia]
-      : referenceMedia;
-    const effectiveReferenceMediaFiles = mainImageFilename && mainInput && !referenceMedia.some((item) => item.uri === mainInput)
-      ? [mainImageFilename, ...referenceMediaFiles]
-      : referenceMediaFiles;
+    const validPersistedH3Manifest = persistedH3Manifest && validateH3ReferenceManifest(persistedH3Manifest).length === 0
+      ? persistedH3Manifest
+      : undefined;
+    const orderedH3Candidates = validPersistedH3Manifest
+      ? orderH3ReferenceCandidates(h3Candidates, validPersistedH3Manifest)
+      : h3Candidates;
+    const h3Manifest = isH3DynamicMediaWorkflow(input.workflowId)
+      ? buildH3MediaManifest(referenceMedia.map((item, index) => ({ input: { ...item, slotIndex: item.slotIndex ?? index }, comfyFilename: referenceMediaFiles[index] })))
+      : isH3Ref2VAWorkflow(input.workflowId) ? buildH3ReferenceManifest(orderedH3Candidates) : undefined;
+    if (h3Manifest) {
+      const manifestErrors = validateH3ReferenceManifest(h3Manifest);
+      if (manifestErrors.length) throw new Error(manifestErrors.join('；'));
+    }
+    const canReusePersistedPrompt = Boolean(
+      h3Manifest &&
+      typeof input.parameters.finalPrompt === 'string' &&
+      input.parameters.finalPromptFormat === 'h3' &&
+      (!validPersistedH3Manifest || hasSameH3ReferenceInputs(validPersistedH3Manifest, h3Candidates)),
+    );
+    const requestedPrompt = typeof input.parameters.finalPrompt === 'string'
+      ? input.parameters.finalPrompt
+      : typeof input.parameters.originalPrompt === 'string'
+        ? input.parameters.originalPrompt
+        : input.prompt ?? '';
+    const persistedFinalPrompt = input.parameters.finalPromptFormat === 'h3' && typeof input.parameters.finalPrompt === 'string'
+      ? input.parameters.finalPrompt
+      : undefined;
+    const h3FinalPrompt = h3Manifest
+      ? persistedFinalPrompt && canReusePersistedPrompt
+        ? ensureH3ReferenceTags(persistedFinalPrompt, getH3PromptReferences(h3Manifest))
+        : isH3DynamicMediaWorkflow(input.workflowId)
+          ? buildH3DynamicMediaPrompt(requestedPrompt, h3Manifest)
+          : buildH3Ref2VAPrompt(requestedPrompt, h3Manifest)
+      : undefined;
+    if (!h3Manifest && referenceMedia.length > 0) throw new Error('当前工作流不支持多模态 media manifest');
 
-    // Imported I2V workflows may expose only one image socket. For a
-    // continuity shot, the previous shot's tail frame is the correct image
-    // for that socket; independent shots keep their main image.
-    const effectiveMainImageFilename = !template.binding.startFrame && startFrameFilename
-      ? startFrameFilename
-      : mainImageFilename;
+    const dimensions = getVideoDimensions(
+      String(input.parameters.aspectRatio ?? '16:9'),
+      String(input.parameters.videoResolution ?? '480p'),
+    );
 
     // Build the workflow with injected parameters
     const buildResult = buildComfyWorkflow(template, {
@@ -286,14 +301,14 @@ export class ComfyUIAdapter implements RenderBackendAdapter {
       locationReferenceFilenames,
       referenceMedia: effectiveReferenceMedia,
       referenceMediaFiles: effectiveReferenceMediaFiles,
+      h3ReferenceManifest: h3Manifest,
+      h3FinalPrompt,
       requiredImageRoles: supportedRequiredImageRoles(template, input.parameters),
-      seed: input.parameters.seed as number | undefined,
-      motionPrompt: input.prompt,
-      positivePrompt: input.prompt,
-      negativePrompt: input.negativePrompt,
+      motionPrompt: requestedPrompt,
+      positivePrompt: requestedPrompt,
       durationSeconds: input.parameters.durationSeconds as number | undefined,
-      ...workflowDimensions(input.workflowId, input.parameters),
-      frameRate: 24,
+      width: dimensions.width,
+      height: dimensions.height,
     });
 
     if (!buildResult.validation.valid || buildResult.report.errors.length > 0) {
@@ -303,7 +318,13 @@ export class ComfyUIAdapter implements RenderBackendAdapter {
     }
 
     const workflowJson = normalizeComfyWorkflowCompatibility(buildResult.workflowJson);
-    console.info('[comfyui-adapter] submitting workflow', { instanceUrl, workflowId: input.workflowId, imageCount: allFilenames.filter(Boolean).length });
+    console.info('[comfyui-adapter] submitting workflow', {
+      instanceUrl,
+      workflowId: input.workflowId,
+      imageCount: allFilenames.filter(Boolean).length,
+      resolution: input.parameters.videoResolution ?? '480p',
+      dimensions,
+    });
     const result = await api.submitComfyWorkflow({ instanceUrl, workflowJson });
     if (!result.success || !result.data) {
       const err = result.error;
@@ -314,7 +335,29 @@ export class ComfyUIAdapter implements RenderBackendAdapter {
       });
     }
 
-    return { remoteTaskId: result.data.promptId, instanceId: instanceUrl };
+    return {
+      remoteTaskId: result.data.promptId,
+      instanceId: instanceUrl,
+      parameters: {
+        referenceMode,
+        mode: referenceMode,
+        originalPrompt: input.parameters.originalPrompt ?? input.prompt,
+        renderPromptSnapshot: input.parameters.renderPromptSnapshot,
+        h3ReferenceManifest: h3Manifest,
+        finalPrompt: h3FinalPrompt ?? requestedPrompt,
+        finalPromptFormat: h3FinalPrompt ? 'h3' : 'original',
+        ignoredInputs: input.parameters.ignoredInputs,
+        directorImageInputsSnapshot: {
+          main: mainInput,
+          startFrame: startInput,
+          endFrame: endInput,
+          characterReferences: characterReferenceInputs,
+          sceneReferences: sceneInputs,
+          locationReferences: locationInputs,
+          referenceMedia,
+        },
+      },
+    };
   }
 
   async getStatus(job: GenerationJob): Promise<JobStatusResult> {
@@ -463,6 +506,11 @@ export class ComfyUIAdapter implements RenderBackendAdapter {
       }
 
       const binding = outputBindings.find((candidate) => candidate.nodeId === output.nodeId);
+      // The IPC downloader returns an absolute path under media/<projectId>.
+      // Convert it to the app's supported local-image protocol so both <video>
+      // previews and the persisted media library can resolve the output after
+      // restart. local-image:// is MIME-aware and also serves video files.
+      const localUri = `local-image://${encodeURIComponent(job.projectId)}/${encodeURIComponent(downloadResult.data.filename)}`;
       const kind = binding?.kind === 'custom'
         ? (ext === 'mp4' || ext === 'webm' || ext === 'mov' || ext === 'gif' ? 'video' : ['mp3', 'wav', 'm4a', 'aac'].includes(ext) ? 'audio' : 'image')
         : binding?.kind ?? (ext === 'mp4' || ext === 'webm' || ext === 'mov' || ext === 'gif'
@@ -476,7 +524,7 @@ export class ComfyUIAdapter implements RenderBackendAdapter {
           ? (job.type === 'character' ? 'character_reference' : job.type === 'scene' ? 'scene_reference' : 'main_image')
           : (binding?.role as AssetRole | undefined) ?? (imageOutputs.includes(output) ? 'main_image' : videoOutputs.includes(output) ? 'video_result' : 'custom'),
         name: downloadResult.data.filename,
-        uri: downloadResult.data.localPath,
+        uri: localUri,
         sourceJobId: job.id,
         sourceOutputName: output.filename,
       });

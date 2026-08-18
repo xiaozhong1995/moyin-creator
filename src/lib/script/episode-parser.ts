@@ -26,6 +26,7 @@ import type {
   ScriptScene,
   ScriptCharacter,
 } from "@/types/script";
+import { deduplicateEpisodeRawScripts } from './episode-normalizer';
 
 /**
  * 清理场景地点字符串，移除人物信息等无关内容
@@ -304,11 +305,22 @@ function extractThemes(outline: string, characterBios: string): string[] {
  */
 export function parseEpisodes(text: string): EpisodeRawScript[] {
   const episodes: EpisodeRawScript[] = [];
-  
-  // 匹配集标记：第X集 或 第X集：标题
-  // 支持 **第X集** 或 **第X集：标题** 格式
-  const episodeRegex = /\*{0,2}第([\u4e00\u4e8c\u4e09\u56db\u4e94\u516d\u4e03\u516b\u4e5d\u5341\u767e\u5343\d]+)集[\uff1a:]?\s*([^\n\*]*?)\*{0,2}(?=\n|$)/g;
-  const matches = [...text.matchAll(episodeRegex)];
+
+  // 匹配“独占一行”的集标记：第X集 或 第X集：标题。
+  //
+  // 这里必须同时满足两个条件：
+  // 1. 集标记位于行首，避免正文里的“第X集……”被当成新的一集；
+  // 2. 标题不能是结束标记。
+  //
+  // 生成式剧本中常见以下伪集标记：
+  //   第3集：1-1 夜 内 灵堂   （集标题缺失，但仍是第3集的边界）
+  //   第3集：完)             （实际是本集结束符）
+  // 如果不排除它们，就会出现“第3集”和“第3集：完)”两条重复分集。
+  const episodeRegex = /^\s*(?:#{1,6}\s*)?\*{0,2}\s*第([\u4e00\u4e8c\u4e09\u56db\u4e94\u516d\u4e03\u516b\u4e5d\u5341\u767e\u5343\d]+)集\s*(?:[\uff1a:]\s*)?([^\n]*?)\s*\*{0,2}\s*$/gm;
+  const matches = [...text.matchAll(episodeRegex)].filter((match) => {
+    const title = (match[2] || '').trim();
+    return !isEpisodeTerminator(title);
+  });
   
   if (matches.length === 0) {
     // 如果没有找到集标记，把整个文本当作第一集
@@ -327,6 +339,11 @@ export function parseEpisodes(text: string): EpisodeRawScript[] {
     const episodeIndex = chineseToNumber(match[1]);
     // 清理标题：移除前后空格和 ** 符号
     let rawTitle = match[2]?.trim().replace(/^\*+|\*+$/g, '').trim() || '';
+    const sceneHeaderInTitle = looksLikeSceneHeader(rawTitle);
+    // 某些生成结果会把第一场戏紧跟在“第X集：”后面。保留这行作为本集
+    // 的第一场景，同时不要把它展示成集标题。
+    const sceneHeaderPrefix = sceneHeaderInTitle ? `${rawTitle}\n` : '';
+    if (sceneHeaderInTitle) rawTitle = '';
     // 确保标题包含集号
     const episodeTitle = rawTitle 
       ? `第${episodeIndex}集：${rawTitle}` 
@@ -335,7 +352,7 @@ export function parseEpisodes(text: string): EpisodeRawScript[] {
     // 获取本集内容（从当前集到下一集之间）
     const startIndex = match.index! + match[0].length;
     const endIndex = i < matches.length - 1 ? matches[i + 1].index! : text.length;
-    const rawContent = text.slice(startIndex, endIndex).trim();
+    const rawContent = `${sceneHeaderPrefix}${text.slice(startIndex, endIndex).trim()}`.trim();
     
     // 解析场景
     const scenes = parseScenes(rawContent);
@@ -353,7 +370,19 @@ export function parseEpisodes(text: string): EpisodeRawScript[] {
     });
   }
   
-  return episodes;
+  return deduplicateEpisodeRawScripts(episodes);
+}
+
+/** 过滤 AI/网页剧本里常见的“本集结束”伪集标记。 */
+export function isEpisodeTerminator(title: string): boolean {
+  if (!title) return false;
+  return /^(?:完|完结|结束|终|终了|the\s+end|end)[\s\p{P}\p{S}]*$/iu.test(title);
+}
+
+/** 过滤被错误写成“第X集：1-1 夜 内 地点”的场景行。 */
+export function looksLikeSceneHeader(title: string): boolean {
+  if (!title) return false;
+  return /^(?:\d+\s*[-－—]\s*\d+)[\s,，]*(?:(?:日|夜|晨|暮|黄昏|黎明|清晨|傍晚)(?=\s|[,，]|$)|(?:内|外|内外)(?=\s|[,，]|$))/u.test(title);
 }
 
 /**
@@ -1000,6 +1029,7 @@ export function convertToScriptData(
   background: ProjectBackground,
   episodeScripts: EpisodeRawScript[]
 ): ScriptData {
+  episodeScripts = deduplicateEpisodeRawScripts(episodeScripts);
   // 1. 从人物小传提取主要角色
   const mainCharacters = parseCharacterBios(background.characterBios);
   

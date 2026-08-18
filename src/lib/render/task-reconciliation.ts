@@ -64,13 +64,20 @@ export async function reconcileJobs(projectId: string): Promise<ReconciliationRe
         continue;
       }
 
-      // An unknown job without a remote prompt ID never reached ComfyUI. It
-      // cannot be reconciled remotely and must not remain active forever.
+      // A missing prompt ID does not prove that ComfyUI rejected the request:
+      // the remote queue may already be running it while the response is lost.
+      // Keep it unknown to avoid a false failure and duplicate submission.
       if (job.status === 'unknown' && !job.remoteTaskId) {
-        const message = '任务在提交到 ComfyUI 前失败，请重新提交';
-        store.markFailed(job.id, 'COMFY_SUBMIT_FAILED', message, false);
-        result = { jobId: job.id, previousStatus: previous, newStatus: 'failed', message };
+        const message = '未收到 ComfyUI 的任务 ID，远端结果未知；请先检查 ComfyUI 任务列表，避免重复提交';
+        store.updateJob(job.id, {
+          status: 'unknown',
+          unknownOutcome: true,
+          errorCode: 'COMFY_UNKNOWN',
+          errorMessage: message,
+        });
+        result = { jobId: job.id, previousStatus: previous, newStatus: 'unknown', message };
         updated++;
+        stillUnknown++;
         results.push(result);
         continue;
       }

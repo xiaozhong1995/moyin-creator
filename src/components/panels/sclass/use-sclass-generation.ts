@@ -180,7 +180,7 @@ export function useSClassGeneration() {
       const directorProject = directorState.projects[directorState.activeProjectId || ''];
       const storyboardConfig = directorProject?.storyboardConfig;
       const aspectRatio = (storyboardConfig?.aspectRatio || '16:9') as SClassAspectRatio;
-      const videoResolution = (storyboardConfig?.videoResolution || '720p') as SClassResolution;
+      const videoResolution = (storyboardConfig?.videoResolution || '480p') as SClassResolution;
       const styleTokens = storyboardConfig?.styleTokens;
 
       // 2. 获取组内场景
@@ -621,7 +621,7 @@ export function useSClassGeneration() {
       const dirProj = dirState.projects[dirState.activeProjectId || ''];
       const sbConfig = dirProj?.storyboardConfig;
       const singleAspectRatio = (sbConfig?.aspectRatio || '16:9') as SClassAspectRatio;
-      const singleVideoRes = (sbConfig?.videoResolution || '720p') as SClassResolution;
+      const singleVideoRes = (sbConfig?.videoResolution || '480p') as SClassResolution;
 
       updateSingleShotVideo(sceneId, {
         videoStatus: "generating",

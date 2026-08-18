@@ -20,6 +20,7 @@ import { processBatched } from '@/lib/ai/batch-processor';
 import { estimateTokens, safeTruncate } from '@/lib/ai/model-registry';
 import { useScriptStore } from '@/stores/script-store';
 import { buildSeriesContextSummary } from './series-meta-sync';
+import { runStaggered } from '@/lib/utils/concurrency';
 
 // ==================== 类型定义 ====================
 
@@ -90,6 +91,12 @@ export interface CalibrationOptions {
   promptLanguage?: PromptLanguage;
   /** 校准严格度 */
   strictness?: CalibrationStrictness;
+  /** 单次角色分析请求超时，避免校准界面永久停留在处理中。 */
+  timeoutMs?: number;
+  /** 单次 API 请求失败后的重试次数。 */
+  maxRetries?: number;
+  /** 批次失败后的重试次数。 */
+  maxBatchRetries?: number;
 }
 
 // ==================== 从剧本重新提取角色 ====================
@@ -102,6 +109,9 @@ export function extractAllCharactersFromEpisodes(
   episodeScripts: EpisodeRawScript[]
 ): ScriptCharacter[] {
   const characterSet = new Set<string>();
+  const nonCharacterLabels = new Set([
+    '人物', '角色', '演员', '场景人物', '人物列表', '旁白', '画外音', '音效',
+  ]);
   
   if (!episodeScripts || !Array.isArray(episodeScripts)) {
     console.warn('[extractAllCharactersFromEpisodes] episodeScripts 无效');
@@ -118,16 +128,18 @@ export function extractAllCharactersFromEpisodes(
       // 从场景人物列表提取
       const sceneChars = scene.characters || [];
       for (const name of sceneChars) {
-        if (name && name.trim()) {
-          characterSet.add(name.trim());
+        const normalizedName = name?.trim();
+        if (normalizedName && !nonCharacterLabels.has(normalizedName)) {
+          characterSet.add(normalizedName);
         }
       }
       
       // 从对白中提取说话人
       const dialogues = scene.dialogues || [];
       for (const dialogue of dialogues) {
-        if (dialogue && dialogue.character && dialogue.character.trim()) {
-          characterSet.add(dialogue.character.trim());
+        const normalizedName = dialogue?.character?.trim();
+        if (normalizedName && !nonCharacterLabels.has(normalizedName)) {
+          characterSet.add(normalizedName);
         }
       }
     }
@@ -580,7 +592,11 @@ ${batchDialogues.slice(0, 100).join('\n')}
       apiOptions: {
         temperature: 0,
         maxTokens: 16384,
+        timeoutMs: options?.timeoutMs ?? 180_000,
+        maxRetries: options?.maxRetries ?? 0,
+        requestLabel: 'character-calibration-analysis',
       },
+      maxBatchRetries: options?.maxBatchRetries ?? 0,
     });
     
     if (failedBatches > 0) {
@@ -601,8 +617,7 @@ ${batchDialogues.slice(0, 100).join('\n')}
     console.error('[CharacterCalibrator] AI角色分析失败:', err.message);
     console.error('[CharacterCalibrator] 错误堆栈:', err.stack);
     // 返回原始数据作为降级方案，但带上统计信息
-    return {
-      characters: rawCharacters.map((c, i) => {
+    const fallbackCharacters = rawCharacters.map((c, i) => {
         const s = stats.get(c.name);
         return {
           id: c.id || `char_${i + 1}`,
@@ -613,7 +628,17 @@ ${batchDialogues.slice(0, 100).join('\n')}
           role: c.role,
           nameVariants: [c.name],
         };
-      }),
+      });
+    const fallbackRanked = [...fallbackCharacters]
+      .map(character => {
+        const stat = stats.get(character.name);
+        return { character, score: (stat?.sceneCount || 0) * 2 + (stat?.dialogueCount || 0) };
+      })
+      .sort((a, b) => b.score - a.score);
+    if (fallbackRanked[0]) fallbackRanked[0].character.importance = 'protagonist';
+    fallbackRanked.slice(1, 4).forEach(({ character }) => { character.importance = 'supporting'; });
+    return {
+      characters: fallbackCharacters,
       filteredWords: [],
       filteredCharacters: [],
       mergeRecords: [],
@@ -634,6 +659,20 @@ ${batchDialogues.slice(0, 100).join('\n')}
     nameVariants: c.nameVariants || [c.name],
     episodeRange: c.episodeSpan,
   }));
+
+  // 某些模型会把所有角色都标成 extra，导致 UI 的主角组显示为 0。
+  // 当没有任何 protagonist/supporting 时，按真实出场和对白统计恢复最低限度的主次角色分类。
+  if (characters.length > 0 && !characters.some(c => c.importance === 'protagonist' || c.importance === 'supporting')) {
+    const ranked = [...characters]
+      .map(character => {
+        const stat = stats.get(character.name);
+        return { character, score: (stat?.sceneCount || 0) * 2 + (stat?.dialogueCount || 0) };
+      })
+      .sort((a, b) => b.score - a.score);
+    if (ranked[0]) ranked[0].character.importance = 'protagonist';
+    ranked.slice(1, 4).forEach(({ character }) => { character.importance = 'supporting'; });
+    console.warn('[CharacterCalibrator] AI 未返回主次分类，已按出场统计恢复:', ranked.slice(0, 4).map(({ character }) => character.name));
+  }
     
   // === 第三步：为主角和重要配角生成专业视觉提示词（独立 try/catch，失败不影响校准结果）===
   let enrichedCharacters = characters;
@@ -896,10 +935,10 @@ async function enrichCharactersWithVisualPrompts(
   episodeScripts: EpisodeRawScript[],
   promptLanguage: PromptLanguage = 'zh+en'
 ): Promise<CalibratedCharacter[]> {
-  // 只为主角和重要配角生成详细提示词
-  const keyCharacters = characters.filter(c => 
+  // 只为最多 8 个核心角色生成详细提示词，避免几十个串行请求阻塞基础校准。
+  const keyCharacters = characters.filter(c =>
     c.importance === 'protagonist' || c.importance === 'supporting'
-  );
+  ).slice(0, 8);
   
   if (keyCharacters.length === 0) {
     return characters;
@@ -1148,11 +1187,9 @@ ${promptLanguage === 'zh' ? `    "avoid": ["金色头发", "蓝色眼睛", "胡�
   }
 }`;
 
-  // 逐个角色调用 AI，避免一次性输出过多 JSON 导致推理模型 token 耗尽
+  // 受控并发调用，避免一次性输出过多 JSON，也避免几十个角色串行等待。
   const designMap = new Map<string, any>();
-  
-  for (let i = 0; i < keyCharacters.length; i++) {
-    const c = keyCharacters[i];
+  const designTasks = keyCharacters.map((c, i) => async () => {
     const charLabel = `${c.name}（${c.importance === 'protagonist' ? '主角' : '重要配角'}）`;
     console.log(`[enrichCharactersWithVisualPrompts] [${i + 1}/${keyCharacters.length}] 生成: ${charLabel}`);
     
@@ -1167,6 +1204,9 @@ ${c.name}（${c.importance === 'protagonist' ? '主角' : '重要配角'}）
     try {
       const result = await callFeatureAPI('script_analysis', systemPrompt, userPrompt, {
         maxTokens: 4096, // 单角色输出 4096 足够
+        timeoutMs: 120_000,
+        maxRetries: 0,
+        requestLabel: `character-visual-design-${c.name}`,
       });
       
       // 解析单角色 JSON
@@ -1189,7 +1229,8 @@ ${c.name}（${c.importance === 'protagonist' ? '主角' : '重要配角'}）
       console.warn(`[enrichCharactersWithVisualPrompts] ⚠️ ${c.name} 生成失败（不影响其他角色）:`, err.message);
       // 单个角色失败不影响整体，继续处理下一个
     }
-  }
+  });
+  await runStaggered(designTasks, 2, 0);
   
   console.log(`[enrichCharactersWithVisualPrompts] 完成: ${designMap.size}/${keyCharacters.length} 个角色生成成功`);
   

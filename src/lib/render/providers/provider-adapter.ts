@@ -29,6 +29,8 @@ export type RenderReferenceMedia = DirectorReferenceMedia;
 export interface SubmitResult {
   remoteTaskId: string;
   instanceId?: string;
+  /** Submission-time artifacts that must be persisted for retry/reconciliation. */
+  parameters?: Record<string, unknown>;
 }
 
 export interface JobStatusResult {

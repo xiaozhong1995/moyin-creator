@@ -33,6 +33,13 @@ export interface CharacterView {
   generatedAt: number;
 }
 
+/** A generated image waiting for the user to confirm it as a character view. */
+export interface CharacterPendingPreview {
+  imageUrl: string;
+  prompt?: string;
+  generatedAt: number;
+}
+
 /**
  * Character Variation (Wardrobe System)
  * Allows creating different outfits/states for the same character
@@ -81,6 +88,8 @@ export interface Character {
   // Wardrobe system - different outfits/states
   variations: CharacterVariation[];
   thumbnailUrl?: string; // Main preview image (Base Look)
+  /** Persisted separately from views so leaving the page does not lose confirmation state. */
+  pendingPreview?: CharacterPendingPreview;
   // Enhanced fields (AniKuku inspired)
   tags?: string[];        // 角色标签 如 #武侠 #男主 #剑客
   notes?: string;         // 角色备注 (剧情说明)
@@ -124,6 +133,7 @@ interface CharacterLibraryActions {
   // Character views
   addCharacterView: (characterId: string, view: Omit<CharacterView, 'generatedAt'>) => void;
   removeCharacterView: (characterId: string, viewType: CharacterView['viewType']) => void;
+  setCharacterPendingPreview: (characterId: string, preview: CharacterPendingPreview | null) => void;
   
   // Character variations (Wardrobe System)
   addVariation: (characterId: string, variation: Omit<CharacterVariation, 'id'>) => string;
@@ -354,6 +364,21 @@ export const useCharacterLibraryStore = create<CharacterLibraryStore>()(
         }));
       },
 
+      setCharacterPendingPreview: (characterId, preview) => {
+        set((state) => ({
+          characters: state.characters.map((char) => {
+            if (char.id !== characterId) return char;
+            const next = { ...char, updatedAt: Date.now() };
+            if (preview) {
+              next.pendingPreview = preview;
+            } else {
+              delete next.pendingPreview;
+            }
+            return next;
+          }),
+        }));
+      },
+
       // Character variations (Wardrobe System)
       addVariation: (characterId, variationData) => {
         const variationId = `var_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
@@ -499,6 +524,14 @@ export const useCharacterLibraryStore = create<CharacterLibraryStore>()(
             stageDescription: v.stageDescription,
             // clothingReferenceImages: intentionally excluded (base64, recreated at runtime)
           })),
+          // Keep the generated file path, but never persist a large base64 payload.
+          pendingPreview: char.pendingPreview
+            ? {
+                imageUrl: char.pendingPreview.imageUrl,
+                prompt: char.pendingPreview.prompt,
+                generatedAt: char.pendingPreview.generatedAt,
+              }
+            : undefined,
         })),
       }),
       merge: (persisted: any, current: any) => {

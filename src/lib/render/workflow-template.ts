@@ -41,6 +41,8 @@ export interface TemporalGuideBinding {
 }
 
 export interface WorkflowCapabilities {
+  /** Explicit mode for new director render routing. Legacy templates may omit it. */
+  referenceMode?: 'continuity' | 'multimodal';
   mainImage: boolean;
   /** Whether a main image must be supplied when this workflow is submitted. */
   mainImageRequired?: boolean;
@@ -512,6 +514,7 @@ export function capabilitiesFromBinding(
   };
   const supportsAny = (nodes: NodeBinding[] | undefined): boolean => (nodes ?? []).some(supports);
   return {
+    referenceMode: binding.mediaLoader ? 'multimodal' : (binding.startFrame || binding.endFrame ? 'continuity' : undefined),
     mainImage: supports(binding.mainImage),
     mainImageRequired: supports(binding.mainImage) && binding.mainImage?.required !== false,
     startFrame: supports(binding.startFrame),

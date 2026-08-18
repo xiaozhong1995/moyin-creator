@@ -14,7 +14,7 @@
  * - Pose sheet
  */
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { type Character, type CharacterView, useCharacterLibraryStore } from "@/stores/character-library-store";
 import { generateCharacterImage as generateCharacterImageAPI } from "@/lib/ai/image-generator";
 import { saveImageToLocal } from "@/lib/image-storage";
@@ -53,7 +53,8 @@ interface CharacterGeneratorProps {
 export function CharacterGenerator({ character }: CharacterGeneratorProps) {
   const { 
     updateCharacter, 
-    addCharacterView, 
+    addCharacterView,
+    setCharacterPendingPreview,
     setGenerationStatus,
     generationStatus,
     generatingCharacterId,
@@ -68,6 +69,16 @@ export function CharacterGenerator({ character }: CharacterGeneratorProps) {
   // Preview state - generated image waiting for confirmation
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [previewPrompt, setPreviewPrompt] = useState<string>('');
+  const pendingPreview = character.pendingPreview;
+
+  // Keep the confirmation screen recoverable when this detail panel is
+  // unmounted and mounted again.
+  useEffect(() => {
+    if (pendingPreview) {
+      setPreviewUrl(pendingPreview.imageUrl);
+      setPreviewPrompt(pendingPreview.prompt || '');
+    }
+  }, [character.id, pendingPreview]);
 
   const isGenerating = generationStatus === 'generating' && generatingCharacterId === character.id;
 
@@ -131,7 +142,19 @@ export function CharacterGenerator({ character }: CharacterGeneratorProps) {
       });
 
       // Show preview instead of saving directly
-      setPreviewUrl(result.imageUrl);
+      const previewImageUrl = result.imageUrl.startsWith('local-image://')
+        ? result.imageUrl
+        : await saveImageToLocal(
+            result.imageUrl,
+            'characters',
+            `pending_${character.id}_${Date.now()}.png`
+          );
+      setCharacterPendingPreview(character.id, {
+        imageUrl: previewImageUrl,
+        prompt: sheetPrompt,
+        generatedAt: Date.now(),
+      });
+      setPreviewUrl(previewImageUrl);
       setGenerationStatus('completed');
       toast.success("图片生成完成，请预览确认");
     } catch (error) {
@@ -153,11 +176,13 @@ export function CharacterGenerator({ character }: CharacterGeneratorProps) {
     try {
       // Save image to local file storage
       const safeName = character.name.replace(/[^a-zA-Z0-9\u4e00-\u9fa5]/g, '_');
-      const localPath = await saveImageToLocal(
-        previewUrl,
-        'characters',
-        `${safeName}_${Date.now()}.png`
-      );
+      const localPath = previewUrl.startsWith('local-image://')
+        ? previewUrl
+        : await saveImageToLocal(
+            previewUrl,
+            'characters',
+            `${safeName}_${Date.now()}.png`
+          );
 
       // Save as front view with local-image:// path
       addCharacterView(character.id, {
@@ -168,6 +193,7 @@ export function CharacterGenerator({ character }: CharacterGeneratorProps) {
       // Generate visual traits from description (English)
       const visualTraits = generateVisualTraits(description, character.name);
       updateCharacter(character.id, { visualTraits });
+      setCharacterPendingPreview(character.id, null);
 
       // 同步归档到素材库 AI图片 文件夹
       const aiFolderId = getOrCreateCategoryFolder('ai-image');
@@ -191,6 +217,7 @@ export function CharacterGenerator({ character }: CharacterGeneratorProps) {
 
   // Discard preview and regenerate
   const handleDiscardPreview = () => {
+    setCharacterPendingPreview(character.id, null);
     setPreviewUrl(null);
     setPreviewPrompt('');
   };

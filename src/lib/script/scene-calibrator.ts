@@ -98,6 +98,16 @@ export interface CalibrationOptions {
   provider?: string;
   baseUrl?: string;
   promptLanguage?: PromptLanguage;
+  /** 单批次请求超时，避免校准界面无限等待。 */
+  timeoutMs?: number;
+  /** 单次 API 请求失败后的重试次数。 */
+  maxRetries?: number;
+  /** 单次请求最大输出 token 数。 */
+  maxTokens?: number;
+  /** 批次失败后的重试次数。 */
+  maxBatchRetries?: number;
+  /** 将当前校准阶段反馈给界面。 */
+  onProgress?: (message: string) => void;
 }
 
 // ==================== 统计函数 ====================
@@ -258,7 +268,7 @@ export async function calibrateScenes(
   currentScenes: ScriptScene[],
   background: ProjectBackground,
   episodeScripts: EpisodeRawScript[],
-  _options?: CalibrationOptions // 不再需要，保留以兼容
+  _options?: CalibrationOptions
 ): Promise<SceneCalibrationResult> {
   
   // 【轻量级模式】直接使用 currentScenes，不重新统计
@@ -393,7 +403,7 @@ ${sceneList}
 }`;
         return { system: systemPrompt, user };
       },
-      parseResult: (raw) => {
+      parseResult: (raw, batch) => {
         // 增强容错的 JSON 解析
         let cleaned = raw.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim();
         const jsonStart = cleaned.indexOf('{');
@@ -437,13 +447,35 @@ ${sceneList}
           if (s.location) map.set('loc:' + normalizeLocation(s.location), s);
           if (s.name) map.set('loc:' + normalizeLocation(s.name), s);
         }
+        const returnedSceneIds = new Set(
+          (batchParsed.scenes || [])
+            .map((scene) => String(scene?.sceneId || ''))
+            .filter(Boolean),
+        );
+        const missingSceneIds = batch
+          .map((scene) => scene.sceneId)
+          .filter((sceneId) => !returnedSceneIds.has(sceneId));
+        if (missingSceneIds.length > 0) {
+          throw new Error(`AI 未完整返回场景设计：缺少 ${missingSceneIds.join(', ')}`);
+        }
         return map;
       },
       estimateItemTokens: (item) => estimateTokens(
         `${item.name} ${item.location} ${item.characters} ` +
         item.actionSamples.join(' ') + ' ' + item.dialogueSamples.join(' ')
       ),
-      estimateItemOutputTokens: () => 300,
+      // 每个场景包含多个长文本设计字段，按 800 token 估算，避免一批输出被截断。
+      estimateItemOutputTokens: () => 800,
+      apiOptions: {
+        timeoutMs: _options?.timeoutMs ?? 120_000,
+        maxRetries: _options?.maxRetries ?? 0,
+        maxTokens: _options?.maxTokens,
+        requestLabel: 'scene-calibration-analysis',
+      },
+      maxBatchRetries: _options?.maxBatchRetries ?? 1,
+      onProgress: (completed, total, message) => {
+        _options?.onProgress?.(`场景美术分析 ${completed}/${total}：${message}`);
+      },
     });
     
     if (failedBatches > 0) {
@@ -484,7 +516,13 @@ ${sceneList}
     const enrichedScenes = await enrichScenesWithVisualPrompts(
       scenes,
       background,
-      _options?.promptLanguage || 'zh+en'
+      _options?.promptLanguage || 'zh+en',
+      {
+        // 视觉提示词是增强项，不能让主场景校准长时间无结果。
+        timeoutMs: Math.min(_options?.timeoutMs ?? 120_000, 60_000),
+        maxRetries: _options?.maxRetries ?? 0,
+        onProgress: _options?.onProgress,
+      },
     );
     
     return {
@@ -533,11 +571,23 @@ export async function calibrateEpisodeScenes(
     throw new Error(`找不到第 ${episodeIndex} 集的剧本`);
   }
   
-  // 只校准该集的场景
+  // 只校准该集的场景。不能把 currentScenes 全量传入，否则单集按钮会
+  // 实际校准整部剧的场景。
   const singleEpisodeScripts = [episodeScript];
-  
+  const episodeNamePattern = new RegExp(`^\\s*${episodeIndex}\\s*[-－—]\\s*\\d+(?:\\s|$)`);
+  const episodeIdPattern = new RegExp(`^scene_ep${episodeIndex}(?:_|$)`, 'i');
+  const episodeScenes = currentScenes.filter((scene) =>
+    episodeNamePattern.test(scene.name || '') ||
+    episodeIdPattern.test(scene.id) ||
+    scene.episodeNumbers?.includes(episodeIndex),
+  );
+  if (episodeScenes.length === 0) {
+    throw new Error(`第 ${episodeIndex} 集没有可归属的场景，已停止校准，避免误处理其他集场景`);
+  }
+  console.log(`[calibrateEpisodeScenes] 第 ${episodeIndex} 集仅校准 ${episodeScenes.length} 个场景`);
+
   // 复用全局校准逻辑，但只传入单集数据
-  return calibrateScenes(currentScenes, background, singleEpisodeScripts, options);
+  return calibrateScenes(episodeScenes, background, singleEpisodeScripts, options);
 }
 
 // ==================== 专业视觉设计 ====================
@@ -548,7 +598,8 @@ export async function calibrateEpisodeScenes(
 async function enrichScenesWithVisualPrompts(
   scenes: CalibratedScene[],
   background: ProjectBackground,
-  promptLanguage: PromptLanguage = 'zh+en'
+  promptLanguage: PromptLanguage = 'zh+en',
+  options?: Pick<CalibrationOptions, 'timeoutMs' | 'maxRetries' | 'onProgress'>,
 ): Promise<CalibratedScene[]> {
   // 只为主要场景和次要场景生成详细提示词
   const keyScenes = scenes.filter(s => 
@@ -560,6 +611,7 @@ async function enrichScenesWithVisualPrompts(
   }
   
   console.log(`[enrichScenesWithVisualPrompts] 为 ${keyScenes.length} 个关键场景生成专业提示词...`);
+  options?.onProgress?.(`正在生成 ${keyScenes.length} 个关键场景的视觉提示词...`);
   
   const systemPrompt = `你是好莱坞顶级美术指导，曾为《盗梦空间》《布达佩斯大饭店》等电影设计场景。
 
@@ -604,7 +656,11 @@ ${promptLanguage !== 'zh' ? '- 英文视觉提示词（50-80词，适合AI图像
 
   try {
     // 统一从服务映射获取配置
-    const result = await callFeatureAPI('script_analysis', systemPrompt, '请为以上场景生成专业视觉提示词');
+    const result = await callFeatureAPI('script_analysis', systemPrompt, '请为以上场景生成专业视觉提示词', {
+      timeoutMs: options?.timeoutMs ?? 120_000,
+      maxRetries: options?.maxRetries ?? 0,
+      requestLabel: 'scene-calibration-visual-prompts',
+    });
     
     // 解析结果
     let cleaned = result.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim();
@@ -634,6 +690,7 @@ ${promptLanguage !== 'zh' ? '- 英文视觉提示词（50-80词，适合AI图像
     });
   } catch (error) {
     console.error('[enrichScenesWithVisualPrompts] 生成失败:', error);
+    options?.onProgress?.('视觉提示词生成失败，已保留场景美术分析结果');
     return scenes;
   }
 }
@@ -650,8 +707,8 @@ export function convertToScriptScenes(
 ): ScriptScene[] {
   return calibrated.map(c => {
     // 查找原始场景数据
-    const original = originalScenes?.find(orig => 
-      orig.name === c.name || 
+    const original = originalScenes?.find(orig => orig.id === c.id) || originalScenes?.find(orig =>
+      orig.name === c.name ||
       orig.location === c.location ||
       normalizeLocation(orig.location) === normalizeLocation(c.location)
     );
@@ -673,12 +730,12 @@ export function convertToScriptScenes(
       // 专业场景设计字段
       visualPrompt: promptLanguage === 'en' ? undefined : nextVisualPromptZh,
       visualPromptEn: promptLanguage === 'zh' ? undefined : nextVisualPromptEn,
-      architectureStyle: c.architectureStyle,
-      lightingDesign: c.lightingDesign,
-      colorPalette: c.colorPalette,
-      keyProps: c.keyProps,
-      spatialLayout: c.spatialLayout,
-      eraDetails: c.eraDetails,
+      architectureStyle: c.architectureStyle || original?.architectureStyle,
+      lightingDesign: c.lightingDesign || original?.lightingDesign,
+      colorPalette: c.colorPalette || original?.colorPalette,
+      keyProps: c.keyProps || original?.keyProps,
+      spatialLayout: c.spatialLayout || original?.spatialLayout,
+      eraDetails: c.eraDetails || original?.eraDetails,
       // 出场统计
       episodeNumbers: c.episodeNumbers,
       appearanceCount: c.appearanceCount,

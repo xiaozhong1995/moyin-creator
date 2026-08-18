@@ -1,13 +1,20 @@
 // Copyright (c) 2025 hotflow2024
 // Licensed under AGPL-3.0-or-later. See LICENSE for details.
 // Commercial licensing available. See COMMERCIAL_LICENSE.md.
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { usePreviewStore } from "@/stores/preview-store";
 import { Video } from "lucide-react";
+import { normalizeMediaUrl } from "@/lib/media-url";
 
 export function PreviewPanel() {
   const { previewItem, shouldAutoPlay, setVideoRef, playNext, playlist } = usePreviewStore();
   const videoRef = useRef<HTMLVideoElement>(null);
+  const [videoError, setVideoError] = useState(false);
+  const previewUrl = normalizeMediaUrl(previewItem?.url);
+
+  useEffect(() => {
+    setVideoError(false);
+  }, [previewItem]);
 
   // Register video ref with store
   useEffect(() => {
@@ -60,14 +67,21 @@ export function PreviewPanel() {
         ) : (
           <video
             ref={videoRef}
-            src={previewItem.url}
+            src={previewUrl || undefined}
             controls
+            preload="metadata"
+            onError={() => setVideoError(true)}
             className="max-w-full max-h-full"
           >
             Your browser does not support the video tag.
           </video>
         )}
       </div>
+      {videoError && previewItem.type === "video" && (
+        <div className="px-3 py-2 text-center text-xs text-destructive bg-background/80">
+          视频无法读取，请重新生成或检查本地视频文件。
+        </div>
+      )}
       {previewItem.name && (
         <div className="p-2 bg-background/80 text-center text-sm truncate">
           {previewItem.name}

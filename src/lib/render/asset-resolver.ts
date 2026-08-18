@@ -16,6 +16,7 @@ import type { AssetRecord, AssetKind, AssetRole } from './types';
 
 export type UriKind =
   | 'local-image'    // local-image://...
+  | 'local-video'    // local-video://...
   | 'local-file'     // absolute path or file://
   | 'remote'         // http(s)://
   | 'data-url'       // data:...
@@ -27,6 +28,7 @@ export function classifyUri(uri: string | null | undefined): UriKind {
   const trimmed = uri.trim();
   const lower = trimmed.toLowerCase();
   if (lower.startsWith('local-image://')) return 'local-image';
+  if (lower.startsWith('local-video://')) return 'local-video';
   if (lower.startsWith('file://')) return 'local-file';
   if (trimmed.startsWith('/') || /^[A-Za-z]:\\/.test(trimmed)) return 'local-file';
   if (lower.startsWith('http://') || lower.startsWith('https://')) return 'remote';
@@ -43,7 +45,7 @@ export function classifyUri(uri: string | null | undefined): UriKind {
  */
 export function toLocalUri(uri: string): string | undefined {
   const kind = classifyUri(uri);
-  if (kind === 'local-image') return uri;
+  if (kind === 'local-image' || kind === 'local-video') return uri;
   if (kind === 'local-file') {
     const path = uri.startsWith('file://') ? decodeURIComponent(uri.slice(7)) : uri;
     // Prevent directory traversal
@@ -88,6 +90,7 @@ export function createAssetRecord(opts: CreateAssetOptions): AssetRecord {
 
   switch (uriKind) {
     case 'local-image':
+    case 'local-video':
     case 'local-file':
       localUri = opts.uri ? toLocalUri(opts.uri) : undefined;
       if (!localUri) status = 'missing';

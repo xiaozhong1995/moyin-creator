@@ -29,6 +29,7 @@ import {
   Plus,
 } from "lucide-react";
 import type { Shot, CompletionStatus, ScriptScene } from "@/types/script";
+import { sanitizeReferenceIntentSuggestion } from '@/lib/render/director-render-input';
 import { DEFAULT_STYLE_ID, getStyleById } from "@/lib/constants/visual-styles";
 import { useDirectorStore, useActiveDirectorProject, type SoundEffectTag } from '@/stores/director-store';
 import { useCharacterLibraryStore } from '@/stores/character-library-store';
@@ -52,7 +53,7 @@ function StatusIcon({ status }: { status?: CompletionStatus }) {
 
 // 导出组件
 export function DirectorContextPanel() {
-  const { setActiveTab, goToDirectorWithData } = useMediaPanelStore();
+  const { setActiveTab } = useMediaPanelStore();
   const scriptProject = useActiveScriptProject();
   const { addScenesFromScript, setStoryboardConfig } = useDirectorStore();
   const { resourceSharing } = useAppSettingsStore();
@@ -206,6 +207,26 @@ export function DirectorContextPanel() {
     }
     
     return libraryIds;
+  };
+
+  const mapReferenceIntentToLibraryIds = (shot: Shot, libraryIds: string[]) => {
+    if (!shot.referenceIntent) return undefined;
+    const scriptToLibrary = new Map<string, string>();
+    for (const scriptCharId of shot.characterIds ?? []) {
+      const scriptCharacter = scriptData?.characters.find((character) => character.id === scriptCharId);
+      const libraryId = scriptCharacter?.characterLibraryId && libraryIds.includes(scriptCharacter.characterLibraryId)
+        ? scriptCharacter.characterLibraryId
+        : libraryCharacters.find((character) => character.name === scriptCharacter?.name)?.id;
+      if (libraryId && libraryIds.includes(libraryId)) scriptToLibrary.set(scriptCharId, libraryId);
+    }
+    const mapped = {
+      ...shot.referenceIntent,
+      characterPriorities: shot.referenceIntent.characterPriorities.map((item) => ({
+        ...item,
+        characterId: scriptToLibrary.get(item.characterId) ?? item.characterId,
+      })),
+    };
+    return sanitizeReferenceIntentSuggestion(mapped, libraryIds);
   };
   
   // 根据分镜和场景信息查找匹配的场景库视角
@@ -391,6 +412,7 @@ export function DirectorContextPanel() {
     
     // 将剧本角色ID/名称映射到角色库ID
     const characterLibraryIds = mapScriptCharacterIdsToLibraryIds(shot.characterIds || [], shot.characterNames);
+    const referenceIntent = mapReferenceIntentToLibraryIds(shot, characterLibraryIds);
     
     // 获取分镜在场景内的序号
     const sceneShots = shotsByScene[scene.id] || [];
@@ -400,6 +422,7 @@ export function DirectorContextPanel() {
     const sceneMatch = findMatchingSceneAndViewpointQuick(shot, scene, shotIndexInScene >= 0 ? shotIndexInScene : undefined);
     
     addScenesAndSyncStyle([{
+      sourceShotId: shot.id,
       // 场景信息
       sceneName: sceneMatch?.matchedSceneName || scene.name || '',
       sceneLocation: scene.location || '',
@@ -411,11 +434,14 @@ export function DirectorContextPanel() {
       imagePromptZh: shot.imagePromptZh || '',
       videoPrompt: shot.videoPrompt || '',
       videoPromptZh: shot.videoPromptZh || '',
+      videoPromptSimple: shot.videoPromptSimple,
+      videoPromptSimpleZh: shot.videoPromptSimpleZh,
       endFramePrompt: shot.endFramePrompt || '',
       endFramePromptZh: shot.endFramePromptZh || '',
       needsEndFrame: shot.needsEndFrame || false,
       // 角色（使用角色库ID）
       characterIds: characterLibraryIds,
+      referenceIntent,
       // 情绪标签（AI校准产出）
       emotionTags: (shot.emotionTags || []) as any,
       // 景别
@@ -533,12 +559,14 @@ export function DirectorContextPanel() {
       
       // 将剧本角色ID/名称映射到角色库ID
       const characterLibraryIds = mapScriptCharacterIdsToLibraryIds(shot.characterIds || [], shot.characterNames);
+      const referenceIntent = mapReferenceIntentToLibraryIds(shot, characterLibraryIds);
       
       // 自动匹配场景库中的场景和视角（优先使用已有的视角关联，保底用序号）
       const sceneMatch = findMatchingSceneAndViewpointQuick(shot, scene, shotIndexInScene);
       if (sceneMatch) matchedCount++;
       
       return {
+        sourceShotId: shot.id,
         // 场景信息
         sceneName: sceneMatch?.matchedSceneName || scene.name || '',
         sceneLocation: scene.location || '',
@@ -550,11 +578,14 @@ export function DirectorContextPanel() {
         imagePromptZh: shot.imagePromptZh || '',
         videoPrompt: shot.videoPrompt || '',
         videoPromptZh: shot.videoPromptZh || '',
+        videoPromptSimple: shot.videoPromptSimple,
+        videoPromptSimpleZh: shot.videoPromptSimpleZh,
         endFramePrompt: shot.endFramePrompt || '',
         endFramePromptZh: shot.endFramePromptZh || '',
         needsEndFrame: shot.needsEndFrame || false,
         // 角色（使用角色库ID）
         characterIds: characterLibraryIds,
+        referenceIntent,
         // 情绪标签（AI校准产出）
         emotionTags: (shot.emotionTags || []) as any,
         // 景别
@@ -611,84 +642,14 @@ export function DirectorContextPanel() {
 
   // 发送单个分镜到AI导演输入（模式一）
   const handleSendShot = (shot: Shot, scene: ScriptScene) => {
-    // 构建故事提示
-    const parts: string[] = [];
-    if (scene.location) parts.push(`场景：${scene.location}`);
-    if (scene.time) parts.push(`时间：${scene.time}`);
-    if (shot.actionSummary) parts.push(`动作：${shot.actionSummary}`);
-    if (shot.dialogue) parts.push(`对白：${shot.dialogue}`);
-
-    const storyPrompt = parts.join("\n");
-
-    // 提取角色名
-    const characterNames: string[] = [];
-    if (shot.characterIds && scriptData) {
-      shot.characterIds.forEach((charId) => {
-        const char = scriptData.characters.find((c) => c.id === charId);
-        if (char) characterNames.push(char.name);
-      });
-    }
-
-    goToDirectorWithData({
-      storyPrompt,
-      characterNames,
-      sceneLocation: scene.location,
-      sceneTime: scene.time,
-      shotId: shot.id,
-      sceneCount: 1,
-      styleId,
-      sourceType: "shot",
-    });
-
+    handleAddShotToSplitScenes(shot, scene);
     setSelectedShotId(shot.id);
     setSelectedSceneId(null);
   };
 
   // 发送整个场景到AI导演输入
   const handleSendScene = (scene: ScriptScene) => {
-    const sceneShots = shotsByScene[scene.id] || [];
-
-    // 构建故事提示 - 合并场景下所有分镜
-    const parts: string[] = [];
-    if (scene.location) parts.push(`场景：${scene.location}`);
-    if (scene.time) parts.push(`时间：${scene.time}`);
-    if (scene.atmosphere) parts.push(`氛围：${scene.atmosphere}`);
-
-    // 添加所有分镜的动作和对白
-    sceneShots.forEach((shot, idx) => {
-      const shotParts: string[] = [];
-      if (shot.actionSummary) shotParts.push(shot.actionSummary);
-      if (shot.dialogue) shotParts.push(`"${shot.dialogue}"`);
-      if (shotParts.length > 0) {
-        parts.push(`[镜头${idx + 1}] ${shotParts.join(" - ")}`);
-      }
-    });
-
-    const storyPrompt = parts.join("\n");
-
-    // 收集场景中所有角色
-    const characterNames: string[] = [];
-    if (scriptData) {
-      const charIds = new Set<string>();
-      sceneShots.forEach((shot) => {
-        shot.characterIds?.forEach((id) => charIds.add(id));
-      });
-      charIds.forEach((charId) => {
-        const char = scriptData.characters.find((c) => c.id === charId);
-        if (char) characterNames.push(char.name);
-      });
-    }
-
-    goToDirectorWithData({
-      storyPrompt,
-      characterNames,
-      sceneLocation: scene.location,
-      sceneTime: scene.time,
-      sceneCount: sceneShots.length || 1,
-      styleId,
-      sourceType: "scene",
-    });
-
+    handleAddSceneToSplitScenes(scene);
     setSelectedSceneId(scene.id);
     setSelectedShotId(null);
   };

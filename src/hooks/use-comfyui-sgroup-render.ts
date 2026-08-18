@@ -20,7 +20,7 @@ import { useWorkflowStore } from '@/stores/workflow-store';
 import { useRenderJobStore } from '@/stores/render-job-store';
 import { submitRenderJob, pollJobUntilDone, cancelRenderJob } from '@/lib/render/render-service';
 import { useProjectStore } from '@/stores/project-store';
-import { buildDirectorNegativePrompt, buildDirectorRenderInputs, buildDirectorRenderPrompt, getDirectorRenderGovernanceErrors } from '@/lib/render/director-render-input-builder';
+import { buildDirectorRenderInputs, buildDirectorRenderPrompt } from '@/lib/render/director-render-input-builder';
 import { archiveDirectorRenderJob } from '@/lib/render/director-render-service';
 import { useMediaStore } from '@/stores/media-store';
 
@@ -66,10 +66,6 @@ export function useComfyUISGroupRender(): ComfyUISGroupRenderResult {
       toast.error(`工作流模板 "${opts.workflowId}" 不存在`);
       return;
     }
-    if (!template.capabilities.mainImage && !template.capabilities.startFrame) {
-      toast.error(`模板 "${template.name}" 不支持图像输入，无法用于视频生成组`);
-      return;
-    }
 
     const splitScenes = useDirectorStore.getState().getProjectData(projectId).splitScenes;
     const scenesToRender = group.sceneIds
@@ -93,13 +89,11 @@ export function useComfyUISGroupRender(): ComfyUISGroupRenderResult {
     for (const scene of scenesToRender) {
       try {
         const built = buildDirectorRenderInputs(scene, {
-          previousScenes: splitScenes,
           workflowId: opts.workflowId,
           instanceUrl: opts.instanceUrl,
-          prompt: buildDirectorRenderPrompt(scene),
+          prompt: buildDirectorRenderPrompt(scene, 'zh'),
         });
-        const governanceErrors = getDirectorRenderGovernanceErrors(scene, opts.workflowId, splitScenes, built.fingerprint);
-        if (built.report.errors.length > 0 || governanceErrors.length > 0) throw new Error([...built.report.errors, ...governanceErrors].join('；'));
+        if (built.report.errors.length > 0) throw new Error(built.report.errors.join('；'));
         const jobId = await submitRenderJob({
           projectId,
           shotId: String(scene.id),
@@ -107,22 +101,21 @@ export function useComfyUISGroupRender(): ComfyUISGroupRenderResult {
           backend: 'comfyui',
           workflowId: opts.workflowId,
           inputAssetIds: [],
-            prompt: buildDirectorRenderPrompt(scene),
-            negativePrompt: buildDirectorNegativePrompt(scene),
+            prompt: built.inputs.originalPrompt ?? buildDirectorRenderPrompt(scene, 'zh'),
           parameters: {
             instanceUrl: opts.instanceUrl,
             mediaDir: opts.mediaDir,
+            referenceMedia: built.inputs.referenceMedia ?? [],
             mainImageUri: built.inputs.main?.uri,
             startFrameUri: built.inputs.startFrame?.uri,
             endFrameUri: built.inputs.endFrame?.uri,
-            characterReferenceInputs: built.inputs.characterReferences,
-            characterReferenceUris: built.inputs.characterReferences.map((item) => item.uri),
-            sceneReferenceUris: built.inputs.sceneReferences.map((item) => item.uri),
-            locationReferenceUris: built.inputs.locationReferences.map((item) => item.uri),
             inputResolutionNotes: built.report.notes,
             renderInputFingerprint: built.fingerprint,
-            startFrameRequired: Boolean(built.inputs.startFrame?.required),
-            endFrameRequired: Boolean(built.inputs.endFrame?.required),
+            directorImageInputsSnapshot: built.inputs,
+            ignoredInputs: built.ignoredInputs,
+            originalPrompt: built.inputs.originalPrompt,
+            finalPrompt: built.inputs.originalPrompt,
+            renderPromptSnapshot: scene.renderPrompt,
             durationSeconds: Number(scene.duration) || 5,
             groupId: group.id,
           },
@@ -135,8 +128,6 @@ export function useComfyUISGroupRender(): ComfyUISGroupRenderResult {
           activeRenderJobId: jobId,
           renderInputFingerprint: built.fingerprint,
         });
-        useDirectorStore.getState().markDownstreamContinuityStaleForProject(projectId, scene.id);
-        if (scene.workflowSelection) useDirectorStore.getState().updateSplitSceneField(scene.id, 'workflowSelection', { ...scene.workflowSelection, inputFingerprint: built.fingerprint, status: 'ready' });
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         console.error(`[useComfyUISGroupRender] scene ${scene.id} submit failed:`, message);

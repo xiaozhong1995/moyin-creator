@@ -47,7 +47,7 @@ function toDurationMs(duration: number | string | undefined): number {
     const n = parseFloat(duration);
     if (!isNaN(n)) return n < 100 ? n * 1000 : n;
   }
-  return 3000; // default 3 s
+  return 5000; // default 5 s; generated shots use a 4-15 s range
 }
 
 // ─────────────────────────────────────────────

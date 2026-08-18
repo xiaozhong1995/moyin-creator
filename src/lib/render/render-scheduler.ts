@@ -13,8 +13,6 @@ import { getAdapter } from './render-router';
 import { normalizeRenderError } from './types';
 import { useRenderJobStore } from '@/stores/render-job-store';
 import { useWorkstationStore } from '@/stores/workstation-store';
-import { useDirectorStore } from '@/stores/director-store';
-import { buildDirectorRenderInputs, buildDirectorRenderPrompt } from './director-render-input-builder';
 import { normalizeXgcComfyUrl } from './xgc-types';
 
 export interface RenderInstanceSlot {
@@ -96,43 +94,13 @@ function requestFromJob(job: GenerationJob, instance: RenderInstanceSlot): Rende
   };
 }
 
-function refreshDeferredShotInputs(job: GenerationJob, instance: RenderInstanceSlot): Record<string, unknown> {
-  if (!job.shotId) return { ...job.parameters, instanceUrl: instance.url };
-  const project = useDirectorStore.getState().getProjectData(job.projectId);
-  const scene = project.splitScenes.find((item) => String(item.id) === job.shotId);
-  if (!scene) return { ...job.parameters, instanceUrl: instance.url };
-  const built = buildDirectorRenderInputs(scene, {
-    previousScenes: project.splitScenes,
-    workflowId: job.workflowId,
-    instanceUrl: instance.url,
-    prompt: buildDirectorRenderPrompt(scene),
-    aspectRatio: project.storyboardConfig.aspectRatio,
-    videoResolution: project.storyboardConfig.videoResolution,
-  });
-  return {
-    ...job.parameters,
-    instanceUrl: instance.url,
-    mainImageUri: built.inputs.main?.uri,
-    startFrameUri: built.inputs.startFrame?.uri,
-    endFrameUri: built.inputs.endFrame?.uri,
-    characterReferenceInputs: built.inputs.characterReferences,
-    characterReferenceUris: built.inputs.characterReferences.map((item) => item.uri),
-    sceneReferenceUris: built.inputs.sceneReferences.map((item) => item.uri),
-    locationReferenceUris: built.inputs.locationReferences.map((item) => item.uri),
-    referenceMedia: built.inputs.referenceMedia ?? [],
-    inputResolutionNotes: built.report.notes,
-    renderInputFingerprint: built.fingerprint,
-  };
-}
-
 async function submitQueuedJob(jobId: string, instance: RenderInstanceSlot): Promise<void> {
   const store = useRenderJobStore.getState();
   const job = store.getJob(jobId);
   if (!job || job.status !== 'queued') return;
-  const refreshedParameters = refreshDeferredShotInputs(job, instance);
   store.updateJob(jobId, {
     instanceId: instance.id,
-    parameters: { ...refreshedParameters, assignedInstanceName: instance.name },
+    parameters: { ...job.parameters, instanceUrl: instance.url, assignedInstanceName: instance.name },
   });
   const refreshedJob = store.getJob(jobId)!;
   const adapter = getAdapter(job.backend);
@@ -143,6 +111,7 @@ async function submitQueuedJob(jobId: string, instance: RenderInstanceSlot): Pro
     if (store.getJob(jobId)?.status !== 'queued') return;
     store.markUploading(jobId);
     const submitted = await adapter.submit(request);
+    if (submitted.parameters) store.updateJob(jobId, { parameters: { ...store.getJob(jobId)?.parameters, ...submitted.parameters } });
     const current = store.getJob(jobId);
     if (current?.status !== 'uploading') {
       // Cancellation may win while the network submit is in flight. The

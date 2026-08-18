@@ -93,6 +93,7 @@ import {
 } from "@/lib/constants/visual-styles";
 import { getCinematographyProfile, DEFAULT_CINEMATOGRAPHY_PROFILE_ID } from "@/lib/constants/cinematography-profiles";
 import { buildVideoPrompt, buildEmotionDescription as buildEmotionDesc } from "@/lib/generation/prompt-builder";
+import { getStaticFramePrompt } from "@/lib/generation/frame-prompt";
 import { StylePicker } from "@/components/ui/style-picker";
 import { CinematographyProfilePicker } from "@/components/ui/cinematography-profile-picker";
 
@@ -1235,6 +1236,7 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
   }, [
     quadGridTarget,
     splitScenes,
+    promptLanguage,
     storyboardConfig,
     buildEmotionDescription,
     getSceneCharacterContexts,
@@ -1387,9 +1389,35 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
           row: s.row,
           col: s.col,
           // Pass existing script data for better context
+          sceneLocation: s.sceneLocation,
           actionSummary: s.actionSummary,
           cameraMovement: s.cameraMovement,
           dialogue: s.dialogue,
+          duration: s.duration,
+          shotSize: s.shotSize,
+          visualDescription: s.visualDescription,
+          characterBlocking: s.characterBlocking,
+          cameraPosition: s.cameraPosition,
+          visualFocus: s.visualFocus,
+          rhythm: s.rhythm,
+          ambientSound: s.ambientSound,
+          soundEffectText: s.soundEffectText,
+          soundEffects: s.soundEffects,
+          emotionTags: s.emotionTags.map((tag) => String(tag)),
+          lightingStyle: s.lightingStyle,
+          lightingDirection: s.lightingDirection,
+          colorTemperature: s.colorTemperature,
+          lightingNotes: s.lightingNotes,
+          depthOfField: s.depthOfField,
+          focusTarget: s.focusTarget,
+          focusTransition: s.focusTransition,
+          cameraRig: s.cameraRig,
+          movementSpeed: s.movementSpeed,
+          backgroundMusic: s.backgroundMusic,
+          audioAmbientEnabled: s.audioAmbientEnabled,
+          audioSfxEnabled: s.audioSfxEnabled,
+          audioDialogueEnabled: s.audioDialogueEnabled,
+          audioBgmEnabled: s.audioBgmEnabled,
           // Additional fields for text-based generation
           sceneName: s.sceneName,
           sceneDescription: s.sceneLocation,
@@ -1590,9 +1618,9 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
       });
       
       // 使用用户设置的时长，默认 5 秒
-      // Seedance 1.5 Pro 要求 4-12 秒，强制限制范围
+      // Seedance 支持 4-15 秒，保留用户/剧本的连续性时长
       const rawDuration = scene.duration || 5;
-      const videoDuration = Math.max(4, Math.min(12, rawDuration));
+      const videoDuration = Math.max(4, Math.min(15, rawDuration));
 
       console.log('[SplitScenes] Video generation params:', {
         sceneId,
@@ -1939,9 +1967,8 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
     
     console.log('[SingleImage] Using config:', { platform, model, imageBaseUrl });
 
-    // Need a prompt to generate - prefer imagePromptZh (first frame static), fallback to videoPromptZh
-    const promptToUse = scene.imagePromptZh?.trim() || scene.imagePrompt?.trim() 
-      || scene.videoPromptZh?.trim() || scene.videoPrompt?.trim() || '';
+    // 图片只使用可编辑的静态首帧说明，不把视频动作提示词带入静态画面。
+    const promptToUse = getStaticFramePrompt(scene, 'first', promptLanguage);
     if (!promptToUse) {
       toast.warning("请先填写首帧提示词后再生成图片");
       return;
@@ -2160,6 +2187,7 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
     setIsGenerating(false);
   }, [
     splitScenes,
+    promptLanguage,
     storyboardConfig,
     storyboardImage,
     currentStyleId,
@@ -2242,7 +2270,7 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
   };
 
   const composeTilePrompt = (scene: SplitScene, angle: Angle, aspect: '16:9'|'9:16', styleTokens?: string[]) => {
-    const base = scene.imagePromptZh?.trim() || scene.imagePrompt?.trim() || scene.videoPromptZh?.trim() || scene.videoPrompt?.trim() || '';
+    const base = getStaticFramePrompt(scene, 'first', promptLanguage);
     const shot = allowedShotFromSize(scene.shotSize);
     const vertical = aspect === '9:16' ? 'vertical composition, tighter framing, avoid letterboxing, ' : '';
     // 禁用相机运动与节奏，仅保留视角/景别/构图
@@ -2316,25 +2344,31 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
 
     // 构建任务列表（根据用户选择的 mode）
     const tasks: GridTask[] = [];
+    let missingStaticPromptCount = 0;
     for (const scene of splitScenes) {
       if (isSceneCompleted(scene)) continue; // 视频已完成，跳过
       
       // 仅首帧 或 首+尾：检查是否需要首帧
       if ((mode === 'first' || mode === 'both') && !scene.imageDataUrl) {
-        tasks.push({ scene, type: 'first' });
+        if (getStaticFramePrompt(scene, 'first', promptLanguage)) tasks.push({ scene, type: 'first' });
+        else missingStaticPromptCount++;
       }
       
       // 仅尾帧 或 首+尾：检查是否需要尾帧
       if ((mode === 'last' || mode === 'both') && scene.needsEndFrame && !scene.endFrameImageUrl) {
-        tasks.push({ scene, type: 'end' });
+        if (getStaticFramePrompt(scene, 'end', promptLanguage)) tasks.push({ scene, type: 'end' });
+        else missingStaticPromptCount++;
       }
     }
 
     // 检查是否有需要生成的
     if (tasks.length === 0) {
-      toast.info('所有分镜已生成完成，无需重复生成');
+      toast.info(missingStaticPromptCount > 0 ? '请先填写可编辑的首帧/尾帧图片说明' : '所有分镜已生成完成，无需重复生成');
       setIsMergedRunning(false);
       return;
+    }
+    if (missingStaticPromptCount > 0) {
+      toast.warning(`已跳过 ${missingStaticPromptCount} 个缺少首帧/尾帧图片说明的任务`);
     }
 
     // 统计信息
@@ -2570,11 +2604,8 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
         const row = Math.floor(idx / cols) + 1;
         const col = (idx % cols) + 1;
         let desc = '';
-        if (task.type === 'end') {
-          desc = s.endFramePromptZh?.trim() || s.endFramePrompt?.trim() || (s.imagePromptZh || s.imagePrompt || '') + ' end state';
-        } else {
-          desc = s.imagePromptZh?.trim() || s.imagePrompt?.trim() || s.videoPromptZh?.trim() || s.videoPrompt?.trim() || `scene ${idx + 1}`;
-        }
+        desc = getStaticFramePrompt(s, task.type === 'end' ? 'end' : 'first', promptLanguage);
+        if (!desc) return;
         const sceneCharacterContexts = getSceneCharacterContexts(s.characterIds || [], s.characterVariationMap);
         const identityInline = getSceneIdentityLockLines(
           s,
@@ -2909,6 +2940,7 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
     setIsMergedRunning(false);
   }, [
     splitScenes,
+    promptLanguage,
     storyboardConfig,
     currentStyleId,
     updateSplitSceneImage,
@@ -3045,7 +3077,7 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
     if (!scene) return;
 
     // Must have end frame prompt
-    const promptToUse = scene.endFramePromptZh?.trim() || scene.endFramePrompt?.trim() || '';
+    const promptToUse = getStaticFramePrompt(scene, 'end', promptLanguage);
     if (!promptToUse) {
       toast.warning("请先填写尾帧提示词后再生成");
       return;
@@ -3299,6 +3331,7 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
     setIsGenerating(false);
   }, [
     splitScenes,
+    promptLanguage,
     storyboardConfig,
     currentStyleId,
     updateSplitSceneEndFrame,

@@ -39,6 +39,7 @@ import {
 import type { CinematographyProfile } from '@/lib/constants/cinematography-profiles';
 import type { MediaType } from '@/lib/constants/visual-styles';
 import { translateToken, type CinematographyField } from '@/lib/generation/media-type-tokens';
+import { stripGlobalNarrativeContext } from '@/lib/generation/prompt-scope';
 
 // ==================== 辅助函数 ====================
 
@@ -327,8 +328,16 @@ export function buildVideoPrompt(
     promptParts.push(`Style: ${config.styleTokens.join(', ')}`);
   }
 
+  // ---------- Static opening frame: user-editable image description ----------
+  // The video model receives the image as a reference, but the editable
+  // description also needs to reach text-driven renderers.
+  const firstFramePrompt = scene.imagePromptZh || scene.imagePrompt || '';
+  if (firstFramePrompt.trim()) {
+    promptParts.push(`Opening frame visual description: ${firstFramePrompt.trim()}`);
+  }
+
   // ---------- Base Prompt: 用户视频提示词 ----------
-  const basePrompt = scene.videoPromptZh || scene.videoPrompt || '';
+  const basePrompt = stripGlobalNarrativeContext(scene.videoPromptZh || scene.videoPrompt);
   if (basePrompt.trim()) {
     promptParts.push(basePrompt.trim());
   }

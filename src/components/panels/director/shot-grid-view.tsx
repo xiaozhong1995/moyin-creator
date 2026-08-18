@@ -213,7 +213,7 @@ export function ShotGridView({ onGenerateImage, onGenerateVideo }: ShotGridViewP
         videoStatus: "completed",
         interval: {
           videoUrl,
-          duration: 3,
+          duration: shot.duration || 5,
           status: "completed",
         },
       });

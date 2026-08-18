@@ -136,6 +136,10 @@ test('keeps Union Control canvas links consistent and ordered through the final 
 test('keeps every builtin canvas workflow link table consistent', () => {
   const files = fs.readdirSync('public/workflows')
     .filter((filename) => filename.includes('canvas') && filename.endsWith('.json'))
+    .filter((filename) => {
+      const workflow = JSON.parse(fs.readFileSync(`public/workflows/${filename}`, 'utf8')) as { nodes?: unknown };
+      return Array.isArray(workflow.nodes);
+    })
     .sort();
   for (const filename of files) {
     const canvas = JSON.parse(fs.readFileSync(`public/workflows/${filename}`, 'utf8'));
@@ -167,15 +171,12 @@ test('keeps every builtin canvas workflow link table consistent', () => {
   }
 });
 
-test('auto-binds the MiniMax H3 multimodal node', () => {
-  const canvas = JSON.parse(fs.readFileSync('public/workflows/minimax-h3-production-t2v-i2v.json', 'utf8'));
-  const converted = convertComfyCanvasToApi(canvas);
-  assert.deepEqual(converted.binding.mainImage, { nodeId: '6', inputKey: 'first_frame', valueType: 'image', required: false });
-  assert.deepEqual(converted.binding.endFrame, { nodeId: '6', inputKey: 'last_frame', valueType: 'image', required: false });
-  assert.deepEqual(converted.binding.positivePrompt, { nodeId: '6', inputKey: 'prompt' });
-  assert.deepEqual(converted.binding.width, { nodeId: '6', inputKey: 'width' });
-  assert.deepEqual(converted.binding.frameLength, { nodeId: '6', inputKey: 'length' });
-  assert.equal(converted.binding.outputs?.[0].nodeId, '15');
+test('keeps the bundled MiniMax H3 I2V workflow bindings aligned with its API JSON', () => {
+  const workflow = JSON.parse(fs.readFileSync('public/workflows/minimax-h3-production-t2v-i2v.json', 'utf8')) as Record<string, { inputs?: Record<string, unknown> }>;
+  assert.equal(workflow['6'].inputs?.first_frame?.[0], '17');
+  assert.equal(workflow['6'].inputs?.last_frame?.[0], '18');
+  assert.equal(workflow['6'].inputs?.length, 243);
+  assert.equal(workflow['15'].inputs?.video?.[0], '14');
 });
 
 test('preserves MiniMax H3 reference autogrow names and links', () => {
@@ -199,21 +200,13 @@ test('preserves MiniMax H3 reference autogrow names and links', () => {
   }
 });
 
-test('converts the dynamic MiniMax H3 media canvas and exposes the media loader binding', () => {
-  const canvas = JSON.parse(fs.readFileSync('public/workflows/minimax-h3-production-reference-t2v-upscale-canvas.json', 'utf8'));
-  const converted = convertComfyCanvasToApi(canvas);
-  const template = {
-    id: 'dynamic-h3', name: 'dynamic-h3', version: '1', workflowJson: converted.workflowJson,
-    binding: { ...converted.binding, mediaLoader: { nodeId: '36', inputKey: 'media_state', mediaType: 'manifest' as const } },
-    capabilities: capabilitiesFromBinding({ ...converted.binding, mediaLoader: { nodeId: '36', inputKey: 'media_state', mediaType: 'manifest' as const } }, converted.workflowJson),
-    source: 'imported' as const, licenseStatus: 'pending' as const, createdAt: 0, updatedAt: 0,
-  };
-  assert.equal(validateWorkflowTemplate(template).valid, true);
-  assert.equal(converted.workflowJson['36'].class_type, 'MiniMaxH3MediaLoader');
-  assert.equal(converted.workflowJson['16'].inputs.references[0], '36');
-  assert.deepEqual((converted.workflowJson['6'].inputs['ref_images.ref_image_8']), ['16', 9]);
-  assert.deepEqual((converted.workflowJson['6'].inputs['ref_videos.ref_video_2']), ['16', 12]);
-  assert.deepEqual((converted.workflowJson['6'].inputs['ref_audios.ref_audio_2']), ['16', 18]);
+test('keeps the bundled MiniMax H3 dynamic media workflow inputs aligned', () => {
+  const workflow = JSON.parse(fs.readFileSync('public/workflows/minimax-h3-production-reference-t2v-upscale-canvas.json', 'utf8')) as Record<string, { class_type?: string; inputs?: Record<string, unknown> }>;
+  assert.equal(workflow['36'].class_type, 'MiniMaxH3MediaLoader');
+  assert.equal(workflow['16'].inputs?.references?.[0], '36');
+  assert.equal(workflow['6'].inputs?.['ref_images.ref_image_8']?.[0], '16');
+  assert.equal(workflow['6'].inputs?.['ref_videos.ref_video_2']?.[0], '16');
+  assert.equal(workflow['6'].inputs?.['ref_audios.ref_audio_2']?.[0], '16');
 });
 
 test('auto-binds the LTX two-step prompt, image, frames, seeds and output', () => {

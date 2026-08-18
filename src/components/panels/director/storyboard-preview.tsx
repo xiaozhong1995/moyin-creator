@@ -183,7 +183,7 @@ export function StoryboardPreview({ onBack, onSplitComplete }: StoryboardPreview
           characterIds: [],
           emotionTags: [],
           shotSize: null,
-          duration: 5, // 默认 5 秒，支持 4-12 秒
+          duration: 5, // 默认 5 秒，支持 4-15 秒
           ambientSound: '',
           soundEffects: [],
           soundEffectText: '',

@@ -905,7 +905,7 @@ async function callWanVideoApi(
     parameters: {
       resolution: (resolution || '480P').toUpperCase(),
       prompt_extend: true,
-      ...(duration ? { duration: Math.max(3, Math.min(10, duration)) } : {}),
+      ...(duration ? { duration: Math.max(4, Math.min(15, duration)) } : {}),
       audio: enableAudio !== false,
     },
   };

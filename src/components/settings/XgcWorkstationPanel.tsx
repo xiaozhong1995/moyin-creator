@@ -9,7 +9,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Badge } from '@/components/ui/badge';
 import { Separator } from '@/components/ui/separator';
-import { useWorkstationStore, getWorkstationStatusLabel, type IdleAction } from '@/stores/workstation-store';
+import { useWorkstationStore, getWorkstationStatusLabel, statusFromProvider, type IdleAction } from '@/stores/workstation-store';
 import type { XgcAction, XgcDeployInput } from '@/lib/render/xgc-types';
 import { XGC_GPU_MODELS, XGC_IMAGE_TYPES } from '@/lib/render/xgc-types';
 
@@ -28,7 +28,7 @@ function errorMessage(error: unknown): string {
 export function XgcWorkstationPanel() {
   const {
     account, instance, instances, health, status, busy, idleAction, idleMinutes,
-    restore, connect, disconnect, refresh, deploy, action, checkComfy, setIdlePolicy,
+    restore, connect, disconnect, refresh, selectInstance, deploy, action, checkComfy, setIdlePolicy,
   } = useWorkstationStore();
   const [token, setToken] = useState('');
   const [showDeploy, setShowDeploy] = useState(false);
@@ -48,6 +48,13 @@ export function XgcWorkstationPanel() {
   }, [isDesktop, restore]);
 
   const selectedInstance = useMemo(() => instance ? instances.find((item) => item.id === instance.id) ?? instance : null, [instance, instances]);
+
+  const instanceBadgeVariant = (instanceStatus: string) => {
+    const mappedStatus = statusFromProvider(instanceStatus);
+    return mappedStatus === 'ready' || mappedStatus === 'running'
+      ? 'default'
+      : mappedStatus === 'error' ? 'destructive' : 'outline';
+  };
 
   const run = async (operation: () => Promise<unknown>, success: string) => {
     try { await operation(); toast.success(success); } catch (error) { toast.error(errorMessage(error)); }
@@ -93,6 +100,18 @@ export function XgcWorkstationPanel() {
       ) : (
         <>
           <div className="flex flex-wrap items-center gap-4 border bg-card p-4 text-sm"><span className="font-medium">账户：{account.identity}</span><span className="text-muted-foreground">余额：{account.balanceLabel}</span><Button size="sm" variant="outline" onClick={() => void run(() => refresh(), '实例列表已刷新')} disabled={busy}><RefreshCw className="mr-2 h-4 w-4" />刷新实例</Button><Button size="sm" variant="ghost" onClick={() => void run(() => disconnect(), '已断开仙宫云')} disabled={busy}>断开</Button></div>
+
+          <div className="border bg-card p-4">
+            <div className="flex flex-wrap items-center justify-between gap-3"><div className="flex items-center gap-2 text-sm font-medium"><Server className="h-4 w-4" />实例列表（{instances.length}）</div><span className="text-xs text-muted-foreground">点击实例查看详情并执行操作</span></div>
+            {instances.length > 0 ? <div className="mt-4 space-y-2">{instances.map((item) => {
+              const itemStatus = statusFromProvider(item.status);
+              const isSelected = item.id === selectedInstance?.id;
+              return <button key={item.id} type="button" aria-pressed={isSelected} onClick={() => selectInstance(item.id)} disabled={busy} className={`w-full border p-3 text-left transition-colors ${isSelected ? 'border-primary bg-primary/5' : 'hover:bg-accent/40'}`}>
+                <div className="flex flex-wrap items-center justify-between gap-2"><span className="font-medium">{item.name}</span><div className="flex items-center gap-2"><Badge variant={instanceBadgeVariant(item.status)}>{getWorkstationStatusLabel(itemStatus)}</Badge>{isSelected && <span className="text-xs text-primary">当前</span>}</div></div>
+                <div className="mt-2 grid gap-1 text-xs text-muted-foreground sm:grid-cols-2"><span>GPU：{item.gpuModel || '未返回'}</span><span className="font-mono">ID：{item.id}</span><span className="sm:col-span-2 break-all">入口：{item.webUrl || '等待云端提供'}</span></div>
+              </button>;
+            })}</div> : <p className="mt-4 text-sm text-muted-foreground">暂无实例。</p>}
+          </div>
 
           <div className="border bg-card p-4">
             <div className="flex flex-wrap items-center justify-between gap-3"><div className="flex items-center gap-2 text-sm font-medium"><Server className="h-4 w-4" />当前实例</div><Badge variant={status === 'ready' || status === 'running' ? 'default' : status === 'error' ? 'destructive' : 'outline'}>{getWorkstationStatusLabel(status)}</Badge></div>

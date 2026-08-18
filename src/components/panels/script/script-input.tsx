@@ -37,9 +37,10 @@ import {
 } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { StylePicker } from "@/components/ui/style-picker";
-import type { VisualStyleId } from "@/lib/constants/visual-styles";
 import type { PromptLanguage } from "@/types/script";
 import { useScriptStore } from "@/stores/script-store";
+import type { NovelScriptDraft, NovelScriptInput } from "@/stores/script-store";
+import { NovelScriptDialog } from "./novel-script-dialog";
 
 const PROMPT_LANGUAGE_OPTIONS = [
   { value: "zh", label: "仅中文" },
@@ -117,11 +118,18 @@ interface ScriptInputProps {
   characterCalibrationStatus?: 'idle' | 'calibrating' | 'completed' | 'error';
   // 场景校准状态
   sceneCalibrationStatus?: 'idle' | 'calibrating' | 'completed' | 'error';
+  sceneCalibrationProgress?: string;
   // 二次校准追踪（中栏独立按钮触发）
   secondPassTypes?: Set<string>;
   // 提示词语言
   promptLanguage?: PromptLanguage;
   onPromptLanguageChange?: (value: PromptLanguage) => void;
+  novelScriptDrafts?: NovelScriptDraft[];
+  novelScriptInput?: NovelScriptInput;
+  onSaveNovelDraft?: (draft: NovelScriptDraft) => void;
+  onSaveNovelInput?: (input: Partial<NovelScriptInput>) => void;
+  onDeleteNovelDraft?: (id: string) => void;
+  onUseNovelDraft?: (draft: NovelScriptDraft) => Promise<void>;
 }
 
 export function ScriptInput({
@@ -154,9 +162,16 @@ export function ScriptInput({
   viewpointAnalysisStatus,
   characterCalibrationStatus,
   sceneCalibrationStatus,
+  sceneCalibrationProgress,
   secondPassTypes,
   promptLanguage,
   onPromptLanguageChange,
+  novelScriptDrafts = [],
+  novelScriptInput,
+  onSaveNovelDraft,
+  onSaveNovelInput,
+  onDeleteNovelDraft,
+  onUseNovelDraft,
 }: ScriptInputProps) {
   const scriptActiveProjectId = useScriptStore((state) => state.activeProjectId);
   const inputDraft = useScriptStore((state) => {
@@ -173,6 +188,7 @@ export function ScriptInput({
   const [isImporting, setIsImporting] = useState(false);
   const [isCalibrating, setIsCalibrating] = useState(false);
   const [isGeneratingSynopsis, setIsGeneratingSynopsis] = useState(false);
+  const [novelDialogOpen, setNovelDialogOpen] = useState(false);
 
   // Reload persisted draft when project switches
   useEffect(() => {
@@ -230,7 +246,7 @@ export function ScriptInput({
   };
 
   return (
-    <div className="h-full flex flex-col p-3 space-y-3">
+    <div className="h-full min-h-0 flex flex-col overflow-y-auto p-3 space-y-3">
       {/* 模式切换 */}
       <Tabs value={mode} onValueChange={(v) => setMode(v as "import" | "create")}>
         <TabsList className="grid w-full grid-cols-2">
@@ -243,6 +259,12 @@ export function ScriptInput({
             创作
           </TabsTrigger>
         </TabsList>
+
+        <Button type="button" variant="secondary" className="mt-2 w-full" onClick={() => setNovelDialogOpen(true)}>
+          <BookOpen />
+          小说转剧本
+          {novelScriptDrafts.length > 0 && <span className="ml-auto rounded-full bg-primary/10 px-2 py-0.5 text-[10px] text-primary">{novelScriptDrafts.length} 份候选</span>}
+        </Button>
 
         {/* 导入模式 */}
         <TabsContent value="import" className="flex-1 mt-3 overflow-y-auto">
@@ -287,6 +309,11 @@ export function ScriptInput({
                     {secondPassTypes && secondPassTypes.size > 0 ? '🔄 二次校准中...' : '正在处理中...'}
                   </span>
                 </div>
+                {sceneCalibrationStatus === 'calibrating' && sceneCalibrationProgress && (
+                  <div className="text-sm text-muted-foreground truncate" title={sceneCalibrationProgress}>
+                    {sceneCalibrationProgress}
+                  </div>
+                )}
                 <div className="space-y-2">
                   {/* === 二次校准模式：只显示相关步骤 === */}
                   {secondPassTypes && secondPassTypes.size > 0 ? (
@@ -490,6 +517,23 @@ export function ScriptInput({
           </div>
         </TabsContent>
       </Tabs>
+
+      {onSaveNovelDraft && onDeleteNovelDraft && onUseNovelDraft && (
+        <NovelScriptDialog
+          open={novelDialogOpen}
+          onOpenChange={setNovelDialogOpen}
+          drafts={novelScriptDrafts}
+          novelScriptInput={novelScriptInput}
+          onSaveNovelInput={onSaveNovelInput}
+          language={language}
+          targetDuration={targetDuration}
+          styleId={styleId}
+          chatConfigured={chatConfigured}
+          onSaveDraft={onSaveNovelDraft}
+          onDeleteDraft={onDeleteNovelDraft}
+          onUseDraft={onUseNovelDraft}
+        />
+      )}
 
       {/* 设置区域 - 根据模式显示不同选项 */}
       <div className="space-y-3 pt-2 border-t">

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildComfyWorkflow, normalizeComfyWorkflowCompatibility, preflightWorkflow } from '../../src/lib/render/comfy-workflow-builder.ts';
+import { buildComfyWorkflow, getVideoDimensions, normalizeComfyWorkflowCompatibility, preflightWorkflow } from '../../src/lib/render/comfy-workflow-builder.ts';
 import { validateWorkflowTemplate } from '../../src/lib/render/workflow-template.ts';
 import type { WorkflowTemplate } from '../../src/lib/render/workflow-template.ts';
 
@@ -53,6 +53,22 @@ test('injects all bound input roles without mutating the template', () => {
   assert.equal(source.workflowJson['1'].inputs.image, 'old-main');
 });
 
+test('calculates and injects aligned 480P video dimensions', () => {
+  assert.deepEqual(getVideoDimensions('16:9', '480p'), { width: 864, height: 480 });
+  assert.deepEqual(getVideoDimensions('9:16', '480p'), { width: 480, height: 864 });
+
+  const source = template();
+  source.workflowJson['12'] = { inputs: { width: 1280, height: 720 } };
+  source.binding.width = { nodeId: '12', inputKey: 'width' };
+  source.binding.height = { nodeId: '12', inputKey: 'height' };
+  const result = buildComfyWorkflow(source, {
+    width: getVideoDimensions('16:9', '480p').width,
+    height: getVideoDimensions('16:9', '480p').height,
+  });
+  assert.equal(result.workflowJson['12'].inputs.width, 864);
+  assert.equal(result.workflowJson['12'].inputs.height, 480);
+});
+
 test('injects a variable H3 media manifest without requiring six pictures', () => {
   const source = template();
   source.workflowJson['12'] = { class_type: 'MiniMaxH3MediaLoader', inputs: { media_state: '[]' } };
@@ -72,6 +88,74 @@ test('injects a variable H3 media manifest without requiring six pictures', () =
     { kind: 'video', file: 'remote-clip.mp4 [input]', name: 'clip.mp4', duration: null, has_audio: true, audio_mode: 'paired', enabled: true },
     { kind: 'audio', file: 'remote-voice.wav [input]', name: 'voice.wav', duration: null, has_audio: false, audio_mode: 'off', enabled: true },
   ]);
+});
+
+test('forces dynamic H3 media workflows to REF mode without mutating the template', () => {
+  const source = template();
+  source.workflowJson['12'] = { class_type: 'MiniMaxH3MediaLoader', inputs: { media_state: '[]' } };
+  source.workflowJson['13'] = {
+    class_type: 'MiniMaxH3PromptBuilder',
+    inputs: {
+      prompt_text: 'old prompt',
+      builder_state: JSON.stringify({ version: 1, mode: 'L2VA', duration: 5 }),
+    },
+  };
+  source.binding.mediaLoader = { nodeId: '12', inputKey: 'media_state', mediaType: 'manifest' };
+  source.binding.positivePrompt = { nodeId: '13', inputKey: 'prompt_text' };
+  source.capabilities.referenceMedia = true;
+
+  const result = buildComfyWorkflow(source, {
+    h3ReferenceManifest: {
+      mode: 'dynamic-media', generatedAt: 0, promptPictureTags: ['<Picture 1>'],
+      items: [{ pictureIndex: 1, mediaIndex: 0, role: 'reference_media', uri: 'one.png', comfyFilename: 'remote-one.png', source: 'explicit', purpose: 'anchor', kind: 'picture', slotIndex: 0 }],
+    },
+    referenceMedia: [{ kind: 'picture', uri: 'one.png', name: 'one.png' }],
+    referenceMediaFiles: ['remote-one.png'],
+    h3FinalPrompt: 'Use <Picture 1>.',
+  });
+
+  const builderState = JSON.parse((result.workflowJson['13'] as { inputs: { builder_state: string } }).inputs.builder_state);
+  assert.equal(builderState.mode, 'REF');
+  assert.equal(source.workflowJson['13'].inputs.builder_state, JSON.stringify({ version: 1, mode: 'L2VA', duration: 5 }));
+  assert.equal(result.workflowJson['13'].inputs.prompt_text, 'Use <Picture 1>.');
+  assert.ok(result.report.injected.some((item) => item.field === 'h3ReferenceMode'));
+});
+
+test('injects H3 manifest pictures in continuous picture order instead of semantic slots', () => {
+  const source = template();
+  const result = buildComfyWorkflow(source, {
+    h3ReferenceManifest: {
+      mode: 'ref2va', generatedAt: 0, promptPictureTags: ['<Picture 1>', '<Picture 2>'],
+      items: [
+        { pictureIndex: 1, role: 'main', uri: 'main.png', comfyFilename: 'remote-main.png', source: 'explicit', purpose: 'anchor' },
+        { pictureIndex: 2, role: 'scene', uri: 'scene.png', comfyFilename: 'remote-scene.png', source: 'explicit', purpose: 'environment' },
+      ],
+    },
+    h3FinalPrompt: 'subject_definitions:\n<Subject 1> is defined by <Picture 1>.',
+  });
+  assert.equal(result.workflowJson['1'].inputs.image, 'remote-main.png');
+  assert.equal(result.workflowJson['6'].inputs.image, 'remote-scene.png');
+  assert.equal(result.workflowJson['4'].inputs.image, 'old-scene');
+  assert.equal(result.workflowJson['10'].inputs.text, 'subject_definitions:\n<Subject 1> is defined by <Picture 1>.');
+});
+
+test('rejects fixed Ref2VA manifests that exceed the six-image binding matrix', () => {
+  const source = template();
+  const result = buildComfyWorkflow(source, {
+    h3ReferenceManifest: {
+      mode: 'ref2va', generatedAt: 0, promptPictureTags: Array.from({ length: 7 }, (_, index) => `<Picture ${index + 1}>`),
+      items: Array.from({ length: 7 }, (_, index) => ({
+        pictureIndex: index + 1,
+        role: index === 0 ? 'main' : 'scene',
+        uri: `picture-${index + 1}.png`,
+        comfyFilename: `remote-${index + 1}.png`,
+        source: 'explicit',
+        purpose: `picture ${index + 1}`,
+      })),
+    },
+    h3FinalPrompt: 'subject_definitions:\n<Subject 1> is defined by <Picture 1>.',
+  });
+  assert.ok(result.report.errors.some((message) => message.includes('6 张图片')));
 });
 
 test('inserts LoadImage for direct image sockets and injects generic video parameters', () => {

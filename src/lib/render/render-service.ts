@@ -92,6 +92,7 @@ export async function submitRenderJob(input: RenderRequest): Promise<string> {
   try {
     store.markUploading(job.id);
     const submitted = await adapter.submit(input);
+    if (submitted.parameters) store.updateJob(job.id, { parameters: { ...store.getJob(job.id)?.parameters, ...submitted.parameters } });
     store.markSubmitted(job.id, submitted.remoteTaskId, submitted.instanceId);
     return job.id;
   } catch (err) {
@@ -119,7 +120,13 @@ export async function retryRenderJob(jobId: string): Promise<string> {
     inputAssetIds: job.inputAssetIds,
     prompt: job.prompt,
     negativePrompt: job.negativePrompt,
-    parameters: job.parameters,
+    parameters: {
+      ...job.parameters,
+      ...(job.parameters.h3ReferenceManifest ? { h3ReferenceManifest: job.parameters.h3ReferenceManifest } : {}),
+      ...(job.parameters.finalPrompt ? { finalPrompt: job.parameters.finalPrompt } : {}),
+      ...(job.parameters.directorImageInputsSnapshot ? { directorImageInputsSnapshot: job.parameters.directorImageInputsSnapshot } : {}),
+      ...(job.parameters.ignoredInputs ? { ignoredInputs: job.parameters.ignoredInputs } : {}),
+    },
   };
   return job.backend === 'comfyui' || job.backend === 'comfyui_image' ? enqueueRenderJob(request) : submitRenderJob(request);
 }

@@ -34,6 +34,7 @@
     "build:linux": "node ./scripts/build-desktop.mjs --linux",
     "lint": "eslint . --ext ts,tsx --report-unused-disable-directives --max-warnings 0",
     "test:render": "node scripts/run-render-tests.mjs",
+    "test:script": "node scripts/run-script-tests.mjs",
     "verify:render-contract": "node scripts/verify-render-contract.mjs",
     "preview": "electron-vite preview"
   },

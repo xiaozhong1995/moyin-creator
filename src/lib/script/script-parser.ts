@@ -7,13 +7,14 @@
  * Based on CineGen-AI geminiService.ts patterns
  */
 
-import type { ScriptData, ScriptCharacter, ScriptScene, ScriptParagraph, Shot } from "@/types/script";
+import type { ScriptData, Shot } from "@/types/script";
 import { retryOperation } from "@/lib/utils/retry";
-import { cleanJsonString, safeParseJson, normalizeIds } from "@/lib/utils/json-cleaner";
-import { delay, RATE_LIMITS } from "@/lib/utils/rate-limiter";
+import { cleanJsonString } from "@/lib/utils/json-cleaner";
 import { ApiKeyManager } from "@/lib/api-key-manager";
 import { getModelLimits, parseModelLimitsFromError, cacheDiscoveredLimits, estimateTokens } from "@/lib/ai/model-registry";
 import { corsFetch } from "@/lib/cors-fetch";
+import { AIOutputTruncatedError } from './storyboard-contracts';
+import { generateDetailedStoryboard } from './storyboard-generation';
 
 /**
  * Normalize time value to match scene-store TIME_PRESETS
@@ -133,51 +134,6 @@ const PARSE_SYSTEM_PROMPT = `你是一个专业的剧本分析师。分析用户
 6. 场景ID使用 scene_1, scene_2 格式
 7. 集ID使用 ep_1, ep_2 格式`;
 
-// Per-scene shot generation prompt (based on CineGen-AI)
-const SHOT_GENERATION_SYSTEM_PROMPT = `你是一个专业的分镜师/摄影指导。为单个场景生成电影级别的详细镜头列表（Camera Blocking）。
-
-请严格按照以下JSON数组格式返回结果（不要包含任何其他文字）：
-[
-  {
-    "sceneId": "scene_1",
-    "shotSize": "景别（WS/MS/CU/ECU）",
-    "duration": 4.0,
-    "visualDescription": "详细的中文画面描述，包括场景、光线、角色动作、表情等",
-    "actionSummary": "简短的动作概述",
-    "cameraMovement": "镜头运动",
-    "dialogue": "对白内容（包含说话者和语气）",
-    "ambientSound": "环境声描述",
-    "soundEffect": "音效描述",
-    "characters": ["角色名"],
-    "keyframes": [
-      {
-        "id": "kf-1-start",
-        "type": "start",
-        "visualPrompt": "详细的英文视觉描述（用于图片生成）"
-      }
-    ]
-  }
-]
-
-分镜原则：
-1. 【重要】每个场景最多6-8个镜头，避免JSON截断
-2. 【景别缩写】WS=远景, MS=中景, CU=近景, ECU=特写, FS=全景
-3. 【镜头运动】使用专业术语：
-   - Static(固定), Dolly In(推进), Dolly Out(拉远), Pan Left/Right(摇), Tilt Up/Down(仰/俯)
-   - Tracking(跟随), Crane(升降), Handheld(手持), Zoom In/Out(变焦)
-4. 【视觉描述】visualDescription 要像写电影文学剧本，详细描述：
-   - 场景光影（如"黑暗中微弱光芒笼罩"）
-   - 角色状态（如"身穿明黄色八卦袝，身姿矫健"）
-   - 气氛营造（如"紧张的对峰气氛"）
-   - 具体动作（如"镜头缓缓推进"）
-5. 【音频设计】每个镜头都要考虑：
-   - ambientSound: 环境音（风声、雨声、人声鼎沸、寢静等）
-   - soundEffect: 音效（脚步声、剑鸣、门响、爆炸等）
-   - dialogue: 对白要包含说话人和语气（如"天师（低沉肇立）：天地大无边..."）
-6. 【时长】duration 估算每个镜头秒数（2-8秒，根据内容复杂度）
-7. 【visualPrompt】英文描述，40词内，用于图片生成，格式：
-   "[Scene setting], [lighting], [character appearance and action], [mood], [camera angle], [style keywords]"
-   示例："Ancient altar in darkness, dim candlelight, Taoist priest in yellow robe standing solemnly, mysterious atmosphere, wide shot, cinematic, dramatic lighting"`;
 
 interface ParseOptions {
   apiKey: string; // Supports comma-separated multiple keys
@@ -192,6 +148,16 @@ interface ParseOptions {
   maxTokens?: number; // 自定义最大输出 token 数，默认 4096
   /** 关闭推理模型深度思考（智谱 GLM-4.7/4.5 等），避免 reasoning 耗尽 token */
   disableThinking?: boolean;
+  /** OpenAI 推理模型的推理强度。 */
+  reasoningEffort?: 'none' | 'low' | 'medium' | 'high' | 'xhigh';
+  /** 单次聊天请求超时时间，避免服务商无响应时界面永久卡住。 */
+  timeoutMs?: number;
+  /** 服务商临时错误的最大重试次数。 */
+  maxRetries?: number;
+  /** 请求阶段标识，仅用于诊断日志和错误信息。 */
+  requestLabel?: string;
+  /** 依赖注入的 fetch 实现（默认 corsFetch），仅用于测试。 */
+  fetchImpl?: typeof corsFetch;
 }
 
 interface ShotGenerationOptions extends ParseOptions {
@@ -200,6 +166,21 @@ interface ShotGenerationOptions extends ParseOptions {
   characterDescriptions?: Record<string, string>;
   shotCount?: number; // 限制总分镜数量（用于预告片等）
   concurrency?: number; // 并行处理场景数（默认1，多 key 时可设置更高）
+}
+
+/** 兼容 OpenAI 兼容网关返回的字符串、文本分段数组和嵌套 content 结构。 */
+function normalizeChatContent(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) return value.map(normalizeChatContent).filter(Boolean).join('');
+  if (!value || typeof value !== 'object') return '';
+  const item = value as Record<string, unknown>;
+  for (const key of ['text', 'content', 'value', 'output_text']) {
+    if (key in item) {
+      const text = normalizeChatContent(item[key]);
+      if (text) return text;
+    }
+  }
+  return '';
 }
 
 // Use imported cleanJsonString from json-cleaner.ts
@@ -213,6 +194,8 @@ export async function callChatAPI(
   options: ParseOptions
 ): Promise<string> {
   const { apiKey, provider, baseUrl, model } = options;
+  const requestLabel = options.requestLabel || 'chat';
+  const requestStartedAt = Date.now();
   
   console.log('\n[callChatAPI] ==================== API 调用开始 ====================');
   console.log('[callChatAPI] provider:', provider);
@@ -283,16 +266,18 @@ export async function callChatAPI(
     );
   }
   
-  console.log('[callChatAPI] 请求 URL:', url);
+  console.log(`[callChatAPI] [${requestLabel}] 请求 URL:`, url);
 
   // Use retryOperation with key rotation on rate limit
   return await retryOperation(async () => {
+    const attemptStartedAt = Date.now();
     // Get current key from rotation
     const currentKey = keyManager.getCurrentKey();
     if (!currentKey) {
       throw new Error('No API keys available');
     }
     
+    const fetchImpl = options.fetchImpl ?? corsFetch;
     console.log(`[callChatAPI] Using key index, available: ${keyManager.getAvailableKeyCount()}/${totalKeys}`);
 
     const headers: Record<string, string> = {
@@ -314,17 +299,59 @@ export async function callChatAPI(
       max_tokens: effectiveMaxTokens,
     };
 
-    // 智谱推理模型 (GLM-4.7/4.5 等) 支持通过 thinking.type 关闭深度思考
-    if (options.disableThinking) {
+    // GPT-5/o 系列使用 reasoning_effort；thinking.type 对这类模型无效。
+    // 其他兼容智谱的模型继续使用 thinking.type，避免把不兼容参数发给普通模型。
+    // gpt-5.6-luna 是兼容网关模型，沿用 thinking.disabled；不要把
+    // OpenAI 原生 reasoning_effort 参数发给它。
+    const isOpenAIReasoningModel = /^(?:gpt-5|o[1-4])(?:[.-]|$)/i.test(modelName) && !/luna/i.test(modelName);
+    const reasoningEffort = options.reasoningEffort ?? (
+      options.disableThinking && isOpenAIReasoningModel ? 'none' : undefined
+    );
+    if (reasoningEffort) {
+      body.reasoning_effort = reasoningEffort;
+      console.log(`[callChatAPI] 已设置 OpenAI 推理强度: ${reasoningEffort}`);
+    } else if (options.disableThinking) {
       body.thinking = { type: 'disabled' };
       console.log('[callChatAPI] 已关闭深度思考 (thinking: disabled)');
     }
 
-    const response = await corsFetch(url, {
+    const controller = new AbortController();
+    const timeoutMs = options.timeoutMs ?? 120_000;
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    let response: Response;
+    try {
+      console.log(`[callChatAPI] [${requestLabel}] fetch 发起，距请求开始 ${Date.now() - requestStartedAt}ms`);
+      response = await fetchImpl(url, {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
-    });
+        signal: controller.signal,
+      });
+    } catch (requestError) {
+      if (controller.signal.aborted) {
+        const timeoutError = new Error(`AI 请求[${requestLabel}]超过 ${Math.round(timeoutMs / 1000)} 秒未响应，已自动终止。请检查 API 服务或稍后重试。`);
+        (timeoutError as any).code = 'AI_REQUEST_TIMEOUT';
+        (timeoutError as any).requestLabel = requestLabel;
+        (timeoutError as any).elapsedMs = Date.now() - requestStartedAt;
+        throw timeoutError;
+      }
+      // Browser/Electron often collapses DNS, connection reset, CORS and
+      // invalid URL failures into the unhelpful "Failed to fetch" message.
+      // Preserve the original error while adding the stage and endpoint so
+      // the UI can tell which request failed and what to fix.
+      const detail = requestError instanceof Error ? requestError.message : String(requestError);
+      const networkError = new Error(
+        `AI 请求[${requestLabel}]网络连接失败（${url}）：${detail || '请检查 Base URL、网络连接或 API 服务状态'}`,
+      );
+      (networkError as any).cause = requestError;
+      (networkError as any).requestLabel = requestLabel;
+      (networkError as any).url = url;
+      throw networkError;
+    } finally {
+      clearTimeout(timeoutId);
+    }
+
+    console.log(`[callChatAPI] [${requestLabel}] 收到响应头 status=${response.status}，本次耗时 ${Date.now() - attemptStartedAt}ms`);
 
     if (!response.ok) {
       const errorText = await response.text();
@@ -348,14 +375,16 @@ export async function callChatAPI(
               `以 max_tokens=${correctedMaxTokens} 自动重试...`
             );
             const retryBody = { ...body, max_tokens: correctedMaxTokens };
-            const retryResp = await corsFetch(url, {
+            const retryResp = await fetchImpl(url, {
               method: 'POST',
               headers,
               body: JSON.stringify(retryBody),
             });
             if (retryResp.ok) {
               const retryData = await retryResp.json();
-              const retryContent = retryData.choices?.[0]?.message?.content;
+              const retryContent = normalizeChatContent(
+                retryData.choices?.[0]?.message?.content ?? retryData.choices?.[0]?.message?.output_text ?? retryData.output_text,
+              );
               if (retryContent) {
                 if (totalKeys > 1) keyManager.rotateKey();
                 return retryContent;
@@ -372,14 +401,39 @@ export async function callChatAPI(
       throw error;
     }
 
-    const data = await response.json();
-    const content = data.choices?.[0]?.message?.content;
+    let data: any;
+    try {
+      // Some gateways return headers first and stream the large JSON body later.
+      // Keep a separate body deadline so response.json() cannot hang forever.
+      const bodyTimeoutId = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        data = await response.json();
+      } finally {
+        clearTimeout(bodyTimeoutId);
+      }
+    } catch (bodyError) {
+      if (controller.signal.aborted) {
+        const timeoutError = new Error(`AI 请求[${requestLabel}]响应体超过 ${Math.round(timeoutMs / 1000)} 秒未读完，已自动终止。`);
+        (timeoutError as any).code = 'AI_REQUEST_TIMEOUT';
+        (timeoutError as any).requestLabel = requestLabel;
+        (timeoutError as any).elapsedMs = Date.now() - requestStartedAt;
+        throw timeoutError;
+      }
+      throw bodyError;
+    }
+    console.log(`[callChatAPI] [${requestLabel}] 响应体读取完成，总耗时 ${Date.now() - attemptStartedAt}ms`);
+    const message = data.choices?.[0]?.message;
+    const content = normalizeChatContent(
+      message?.content ?? message?.output_text ?? data.output_text ?? data.content,
+    );
 
     if (!content) {
       // 诊断日志：记录 API 实际返回的结构
       const finishReason = data.choices?.[0]?.finish_reason;
       const usage = data.usage;
-      const reasoningContent = data.choices?.[0]?.message?.reasoning_content;
+      const reasoningContent = normalizeChatContent(
+        message?.reasoning_content ?? message?.reasoning ?? data.reasoning_content,
+      );
       console.error('[callChatAPI] ⚠️ API 返回空内容！诊断信息:');
       console.error('[callChatAPI]   finish_reason:', finishReason);
       console.error('[callChatAPI]   usage:', JSON.stringify(usage));
@@ -396,8 +450,9 @@ export async function callChatAPI(
         throw new Error(`内容被安全过滤(finish_reason: ${finishReason})`);
       }
       
-      // 推理模型回退：如果有 reasoning_content 但 content 为空，说明模型耗尽 token 在思考上
-      if (finishReason === 'length' && reasoningContent) {
+      // 某些 OpenAI 兼容网关不会返回 reasoning_content；只要 finish_reason
+      // 是 length 且正文为空，就应扩大预算重试，而不能直接报 Empty response。
+      if (finishReason === 'length') {
         // 先尝试从 reasoning_content 提取 JSON（少数情况下思考中已包含结果）
         const jsonMatch = reasoningContent.match(/```json\s*([\s\S]*?)```/) ||
                           reasoningContent.match(/(\{[\s\S]*"characters"[\s\S]*\})/);
@@ -406,52 +461,28 @@ export async function callChatAPI(
           return jsonMatch[1] || jsonMatch[0];
         }
         
-        // 检测推理 token 占比 — 如果 reasoning 占了 >80% 的 completion tokens，
-        // 说明模型在「思考」上花了太多预算，以双倍 max_tokens 自动重试一次
-        const reasoningTokens = usage?.completion_tokens_details?.reasoning_tokens || 0;
-        const completionTokens = usage?.completion_tokens || 0;
-        const currentMaxTokens = body.max_tokens;
-        const newMaxTokens = Math.min(currentMaxTokens * 2, modelLimits.maxOutput);
-        
-        if (reasoningTokens > 0 && completionTokens > 0 &&
-            reasoningTokens / completionTokens > 0.8 &&
-            newMaxTokens > currentMaxTokens) {
-          console.warn(
-            `[callChatAPI] 推理模型 token 耗尽 (reasoning: ${reasoningTokens}/${completionTokens})，` +
-            `以 max_tokens=${newMaxTokens} 自动重试...`
-          );
-          
-          const retryBody = { ...body, max_tokens: newMaxTokens };
-          const retryResp = await corsFetch(url, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify(retryBody),
-          });
-          
-          if (retryResp.ok) {
-            const retryData = await retryResp.json();
-            const retryContent = retryData.choices?.[0]?.message?.content;
-            const retryUsage = retryData.usage;
-            console.log(
-              `[callChatAPI] 重试结果: content=${retryContent?.length || 0}字, ` +
-              `reasoning=${retryUsage?.completion_tokens_details?.reasoning_tokens || '?'}, ` +
-              `completion=${retryUsage?.completion_tokens || '?'}`
-            );
-            if (retryContent) {
-              if (totalKeys > 1) keyManager.rotateKey();
-              return retryContent;
-            }
-          } else {
-            console.warn('[callChatAPI] 重试请求失败:', retryResp.status);
-          }
-        } else {
-          console.warn(
-            `[callChatAPI] 推理模型 token 耗尽：reasoning ${reasoningContent.length} 字，content 为空。` +
-            `(reasoning_tokens=${reasoningTokens}, completion_tokens=${completionTokens}, max_tokens=${currentMaxTokens})`
-          );
-        }
+        // 不再自动翻倍 max_tokens 重试：那会把单次请求输出推到模型上限（上万 token）
+        // 且对推理型模型无效（思考会吃掉更大的预算）。截断恢复统一由调用方
+        // （分镜展开管线的「关推理 → 拆批 → 紧凑 → 最小字段」阶梯）按有界预算完成。
+        console.warn(
+          `[callChatAPI] 推理模型 token 耗尽：reasoning ${reasoningContent.length} 字，content 为空。` +
+          `(reasoning_tokens=${usage?.completion_tokens_details?.reasoning_tokens || 0}, ` +
+          `completion_tokens=${usage?.completion_tokens || 0}, max_tokens=${body.max_tokens})`
+        );
       }
       
+      if (finishReason === 'length') {
+        // 类型化截断错误：携带预算/模型/可见性元数据，供分镜展开管线做
+        // 「关推理 → 拆批 → 紧凑重试」恢复；普通调用方仍只读 message。
+        throw new AIOutputTruncatedError({
+          message: `AI 输出被截断且未返回正文（max_tokens=${body.max_tokens}）。请减少单集内容或更换支持更大输出的模型`,
+          stage: requestLabel,
+          requestedMaxTokens,
+          effectiveMaxTokens: body.max_tokens,
+          model: modelName,
+          hasVisibleContent: false,
+        });
+      }
       throw new Error(`Empty response from API (finish_reason: ${finishReason || 'unknown'})`);
     }
 
@@ -461,7 +492,7 @@ export async function callChatAPI(
     }
 
     return content;
-  }, { maxRetries: 3, baseDelay: 2000 });
+  }, { maxRetries: options.maxRetries ?? 2, baseDelay: 2000 });
 }
 
 /**
@@ -576,215 +607,56 @@ export async function generateShotList(
   scriptData: ScriptData,
   options: ShotGenerationOptions,
   onSceneProgress?: (sceneIndex: number, total: number) => void,
-  onShotsGenerated?: (newShots: Shot[], sceneIndex: number) => void // 流式回调，每个场景完成后立即通知
+  onShotsGenerated?: (newShots: Shot[], sceneIndex: number) => void, // 流式回调，每批校验通过后立即通知
+  onWarning?: (stage: string, message: string, plannedShotIds: string[]) => void, // 非阻塞警告（如连续性审查失败）
 ): Promise<Shot[]> {
   if (!scriptData.scenes || scriptData.scenes.length === 0) {
     return [];
   }
 
-  const lang = options.language || scriptData.language || '中文';
-  const allShots: Shot[] = [];
-  
-  // 计算每个场景应该生成的分镜数
-  const totalScenes = scriptData.scenes.length;
-  const targetShotCount = options.shotCount;
-  const durationSec = options.targetDuration && options.targetDuration !== 'auto'
-    ? (parseInt(options.targetDuration) || 0)
-    : 0;
+  const sceneIndexById = new Map(scriptData.scenes.map((scene, index) => [scene.id, index]));
 
-  // 确定每个场景的分镜数
-  let shotsPerScene: number | undefined;
-  let shotsPerSceneHint = '6-8个';
-  if (targetShotCount) {
-    // 用户明确指定了总分镜数
-    shotsPerScene = Math.max(1, Math.ceil(targetShotCount / totalScenes));
-  } else if (durationSec > 0) {
-    // 根据时长计算合理的每场景分镜数（参考：每镜头约2-5秒）
-    const totalBudget = Math.max(2, Math.ceil(durationSec / 3));
-    shotsPerScene = Math.max(1, Math.ceil(totalBudget / totalScenes));
-    shotsPerSceneHint = `${shotsPerScene}个（目标时长 ${durationSec}秒，总计约 ${totalBudget} 个分镜）`;
-  }
+  console.log(`[generateShotList] 使用有弹性的分镜管线处理 ${scriptData.scenes.length} 个场景（${scriptData.episodes?.length || 1} 集）`);
 
-  if (targetShotCount) {
-    console.log(`[generateShotList] Target: ${targetShotCount} shots total, ${shotsPerScene} per scene (${totalScenes} scenes)`);
-  } else if (durationSec > 0) {
-    console.log(`[generateShotList] Duration-based: ~${shotsPerScene} shots/scene for ${durationSec}s (${totalScenes} scenes)`);
-  }
-
-  // Determine concurrency based on available keys
-  const keyManager = new ApiKeyManager(options.apiKey);
-  const keyCount = keyManager.getTotalKeyCount();
-  const concurrency = options.concurrency || Math.min(keyCount, 4); // Max 4 parallel
-  
-  console.log(`[generateShotList] Processing ${totalScenes} scenes with concurrency ${concurrency} (${keyCount} keys)`);
-
-  // Helper function to process a single scene
-  const processScene = async (sceneIndex: number): Promise<Shot[]> => {
-    const scene = scriptData.scenes[sceneIndex];
-    const sceneShots: Shot[] = [];
-    
-    // Get paragraphs for this scene
-    const paragraphs = scriptData.storyParagraphs
-      .filter(p => String(p.sceneRefId) === String(scene.id))
-      .map(p => p.text)
-      .join('\n');
-
-    const sceneContent = paragraphs.trim() 
-      ? paragraphs 
-      : `场景${sceneIndex + 1}: ${scene.name || scene.location}，${scene.atmosphere || ''}环境`;
-
-    const userPrompt = `为场景 ${sceneIndex + 1} 生成电影级别的详细分镜。
-输出语言: ${lang}
-
-=== 场景信息 ===
-场景名: ${scene.name || scene.location}
-地点: ${scene.location}
-时间: ${scene.time}
-氛围: ${scene.atmosphere}
-${(scene as any).visualPrompt ? `场景视觉参考: ${(scene as any).visualPrompt}` : ''}
-
-=== 场景内容 ===
-"${sceneContent.slice(0, 5000)}"
-
-=== 项目信息 ===
-类型: ${scriptData.genre || '通用'}
-目标时长: ${options.targetDuration}
-视觉风格: ${options.styleId}
-
-=== 角色信息 ===
-${scriptData.characters.map(c => `- ${c.name}: ${c.personality || ''} ${c.appearance || ''}`).join('\n')}
-
-=== 分镜要求 ===
-1. 为该场景生成${shotsPerScene ? `恰好 ${shotsPerScene} 个` : shotsPerSceneHint}镜头，挑选最具视觉冲击力的画面
-2. 每个镜头必须包含：
-   - shotSize: 景别（WS/MS/CU/ECU）
-   - duration: 时长（秒）
-   - visualDescription: 详细中文画面描述（像写电影剧本那样详细）
-   - actionSummary: 简短动作概述
-   - cameraMovement: 镜头运动
-   - ambientSound: 环境声
-   - soundEffect: 音效
-   - dialogue: 对白（包含说话人和语气）
-   - characters: 出场角色名列表
-   - keyframes: 包含start关键帧的visualPrompt（英文，40词内）
-3. visualDescription 要详细，包括光影、角色状态、气氛、镜头运动
-4. 音频设计要具体，能复现场景氛围`;
-
-    try {
-      const response = await callChatAPI(SHOT_GENERATION_SYSTEM_PROMPT, userPrompt, options);
-      const cleaned = cleanJsonString(response);
-      const shots = safeParseJson<any[]>(cleaned, []);
-
-      // Validate and transform shots - FORCE TRUNCATE to shotsPerScene
-      let validShots = Array.isArray(shots) ? shots : [];
-      
-      // 强制截取到每场景限制数量（AI可能返回更多）
-      if (shotsPerScene && validShots.length > shotsPerScene) {
-        console.log(`[generateShotList] Scene ${sceneIndex + 1}: truncating ${validShots.length} shots to ${shotsPerScene}`);
-        validShots = validShots.slice(0, shotsPerScene);
-      }
-      
-      for (const s of validShots) {
-        const characterIds = (s.characters || s.characterNames || [])
-          .map((nameOrId: string) => {
-            const char = scriptData.characters.find(
-              c => c.name === nameOrId || c.id === nameOrId
-            );
-            return char?.id;
-          })
-          .filter(Boolean) as string[];
-
-        const keyframes: NonNullable<Shot['keyframes']> = [];
-        if (s.keyframes && Array.isArray(s.keyframes)) {
-          keyframes.push(...s.keyframes.map((k: any) => ({
-            ...k,
-            status: 'pending' as const,
-          })));
-        } else if (s.visualPrompt) {
-          keyframes.push({
-            id: `kf-${sceneIndex}-${sceneShots.length}-start`,
-            type: 'start' as const,
-            visualPrompt: s.visualPrompt,
-            status: 'pending' as const,
-          });
+  const shots = await generateDetailedStoryboard(
+    scriptData,
+    {
+      apiKey: options.apiKey,
+      provider: options.provider,
+      baseUrl: options.baseUrl,
+      model: options.model,
+      language: options.language || scriptData.language || '中文',
+      targetDuration: options.targetDuration,
+      styleId: options.styleId,
+      characterDescriptions: options.characterDescriptions,
+      temperature: options.temperature,
+      timeoutMs: options.timeoutMs,
+      maxRetries: options.maxRetries,
+    },
+    {
+      onShotsGenerated: (batch) => {
+        const first = batch[0];
+        const sceneIndex = first ? sceneIndexById.get(first.sceneRefId) ?? 0 : 0;
+        onShotsGenerated?.(batch, sceneIndex);
+      },
+      onProgress: (progress) => {
+        if (progress.stage === 'review_warning') {
+          onWarning?.(progress.stage, progress.message, progress.plannedShotIds);
         }
+      },
+    },
+  );
 
-        sceneShots.push({
-          id: `shot_${sceneIndex}_${sceneShots.length}`,
-          index: sceneShots.length + 1,
-          sceneRefId: String(scene.id),
-          actionSummary: s.actionSummary || '',
-          visualDescription: s.visualDescription || '',
-          cameraMovement: s.cameraMovement,
-          shotSize: s.shotSize,
-          duration: s.duration || 4,
-          visualPrompt: s.visualPrompt || keyframes[0]?.visualPrompt || '',
-          videoPrompt: s.videoPrompt || '',
-          dialogue: s.dialogue,
-          ambientSound: s.ambientSound || '',
-          soundEffect: s.soundEffect || '',
-          characterNames: s.characters || s.characterNames || [],
-          characterIds,
-          characterVariations: {},
-          keyframes,
-          imageStatus: 'idle' as const,
-          imageProgress: 0,
-          videoStatus: 'idle' as const,
-          videoProgress: 0,
-        });
-      }
-      
-      console.log(`[generateShotList] Scene ${sceneIndex + 1} generated ${sceneShots.length} shots`);
-      
-      // 流式回调：立即通知新生成的分镜
-      if (onShotsGenerated && sceneShots.length > 0) {
-        onShotsGenerated(sceneShots, sceneIndex);
-      }
-    } catch (e) {
-      console.error(`[generateShotList] Failed for scene ${sceneIndex + 1}:`, e);
-    }
-    
-    return sceneShots;
-  };
-
-  // Process scenes in parallel batches
-  let completedCount = 0;
-  for (let i = 0; i < scriptData.scenes.length; i += concurrency) {
-    const batch = scriptData.scenes.slice(i, i + concurrency);
-    const batchIndices = batch.map((_, idx) => i + idx);
-    
-    console.log(`[generateShotList] Processing batch ${Math.floor(i / concurrency) + 1}: scenes ${batchIndices.map(x => x + 1).join(', ')}`);
-    
-    // Process batch in parallel
-    const batchResults = await Promise.all(
-      batchIndices.map(idx => processScene(idx))
-    );
-    
-    // Collect results
-    batchResults.forEach(shots => allShots.push(...shots));
-    
-    // Update progress
-    completedCount += batch.length;
-    if (onSceneProgress) {
-      onSceneProgress(completedCount, scriptData.scenes.length);
-    }
-    
-    // Small delay between batches to avoid overwhelming the API
-    if (i + concurrency < scriptData.scenes.length) {
-      await delay(500);
-    }
-  }
-
-  // Re-index shots to be sequential
-  let finalShots = allShots.map((s, idx) => ({
-    ...s,
-    id: `shot-${idx + 1}`,
-    index: idx + 1,
+  // 重新编号为顺序 ID（与旧行为一致）
+  let finalShots = shots.map((shot, index) => ({
+    ...shot,
+    id: `shot-${index + 1}`,
+    index: index + 1,
   }));
 
-  // 如果设置了分镜数量限制，截取到指定数量
+  // 如果设置了分镜数量限制，截取到指定数量（按场景均匀挑选，与旧行为一致）
+  const targetShotCount = options.shotCount;
   if (targetShotCount && finalShots.length > targetShotCount) {
-    // 从每个场景均匀挑选，而不是简单截取前 N 个
     const sceneShotMap = new Map<string, Shot[]>();
     for (const shot of finalShots) {
       const sceneId = shot.sceneRefId;
@@ -794,11 +666,10 @@ ${scriptData.characters.map(c => `- ${c.name}: ${c.personality || ''} ${c.appear
       sceneShotMap.get(sceneId)!.push(shot);
     }
 
-    // 从每个场景按比例挑选
     const selectedShots: Shot[] = [];
     const sceneIds = Array.from(sceneShotMap.keys());
     const shotsNeededPerScene = Math.ceil(targetShotCount / sceneIds.length);
-    
+
     for (const sceneId of sceneIds) {
       const sceneShots = sceneShotMap.get(sceneId)!;
       // 取前 N 个（最重要的）

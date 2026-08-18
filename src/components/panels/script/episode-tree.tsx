@@ -138,6 +138,7 @@ interface EpisodeTreeProps {
   onCalibrateScenes?: () => void;  // 全局校准所有场景
   onCalibrateEpisodeScenes?: (episodeIndex: number) => void;  // 校准单集场景
   sceneCalibrationStatus?: 'idle' | 'calibrating' | 'completed' | 'error';
+  sceneCalibrationProgress?: string;
   // 预告片相关
   trailerConfig?: TrailerConfig | null;
   onGenerateTrailer?: (duration: TrailerDuration) => void;
@@ -194,6 +195,7 @@ export function EpisodeTree({
   onCalibrateScenes,
   onCalibrateEpisodeScenes,
   sceneCalibrationStatus,
+  sceneCalibrationProgress,
   // 预告片相关
   trailerConfig,
   onGenerateTrailer,
@@ -707,7 +709,7 @@ export function EpisodeTree({
                 disabled={sceneCalibrationStatus === 'calibrating'}
               >
                 {sceneCalibrationStatus === 'calibrating' ? (
-                  <><Loader2 className="h-3 w-3 mr-1 animate-spin" />校准中...</>
+                  <><Loader2 className="h-3 w-3 mr-1 animate-spin" />{sceneCalibrationProgress || '校准中...'}</>
                 ) : (
                   <><Wand2 className="h-3 w-3 mr-1" />AI场景校准</>
                 )}

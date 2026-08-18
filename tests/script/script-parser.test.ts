@@ -1,0 +1,49 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { callChatAPI } from '../../src/lib/script/script-parser.ts';
+import { injectDiscoveryCache } from '../../src/lib/ai/model-registry.ts';
+
+test('callChatAPI throws a typed truncation error with budget/model metadata on empty length responses', async () => {
+  // 模拟一次 400 错误学到的模型限制：maxOutput=7000（正是用户遇到的 capped 模型）。
+  injectDiscoveryCache(() => ({ maxOutput: 7000, discoveredAt: Date.now() }), () => {});
+
+  const fakeFetch = async (): Promise<Response> => new Response(
+    JSON.stringify({
+      choices: [{ finish_reason: 'length', message: { content: '' } }],
+      usage: {},
+    }),
+    { status: 200, headers: { 'Content-Type': 'application/json' } },
+  );
+
+  await assert.rejects(
+    callChatAPI('sys', 'user', {
+      apiKey: 'k',
+      provider: 'openai',
+      baseUrl: 'https://example.com',
+      model: 'capped-model',
+      maxTokens: 8192, // 请求超过 7000 → 被 clamp 到 7000
+      fetchImpl: fakeFetch,
+    }),
+    (error: unknown) => {
+      const typed = error as {
+        code?: string;
+        name?: string;
+        effectiveMaxTokens?: number;
+        requestedMaxTokens?: number;
+        model?: string;
+        hasVisibleContent?: boolean;
+        stage?: string;
+        message?: string;
+      };
+      assert.equal(typed.code, 'AI_OUTPUT_TRUNCATED');
+      assert.equal(typed.name, 'AIOutputTruncatedError');
+      assert.equal(typed.effectiveMaxTokens, 7000);
+      assert.equal(typed.requestedMaxTokens, 8192);
+      assert.equal(typed.model, 'capped-model');
+      assert.equal(typed.hasVisibleContent, false);
+      assert.equal(typed.stage, 'chat');
+      assert.match(typed.message || '', /max_tokens=7000/);
+      return true;
+    },
+  );
+});

@@ -55,7 +55,7 @@ export async function analyzeCharacterStages(
   background: ProjectBackground,
   characters: ScriptCharacter[],
   totalEpisodes: number,
-  promptLanguage: PromptLanguage = 'zh+en'
+  promptLanguage: PromptLanguage = 'zh+en',
 ): Promise<CharacterStageAnalysis[]> {
   
   // 只分析主要角色（前3个或有详细描述的）
@@ -144,7 +144,11 @@ ${promptLanguage !== 'en' ? '          "visualPromptZh": "35-40岁中国男性�
 
   try {
     // 统一从服务映射获取配置
-    const result = await callFeatureAPI('script_analysis', systemPrompt, userPrompt);
+    const result = await callFeatureAPI('script_analysis', systemPrompt, userPrompt, {
+      timeoutMs: 120_000,
+      maxRetries: 0,
+      requestLabel: 'character-stage-analysis',
+    });
     
     // 解析JSON结果
     let cleaned = result.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim();

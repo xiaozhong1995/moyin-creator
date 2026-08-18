@@ -7,65 +7,9 @@
     "mediaLoaderInputKey": "media_state",
     "positivePromptNodeId": "16",
     "positivePromptInputKey": "prompt_text",
-    "motionNodeId": "16",
-    "motionInputKey": "prompt_text",
-    "seedNodeId": "8",
-    "seedInputKey": "noise_seed",
-    "widthNodeId": "6",
-    "widthInputKey": "width",
-    "heightNodeId": "6",
-    "heightInputKey": "height",
     "frameLengthNodeId": "6",
-    "frameLengthInputKey": "length",
-    "imageNodeId": "16",
-    "imageInputKey": "picture_1",
-    "imageInputType": "image",
-    "mainImageRequired": false
+    "frameLengthInputKey": "length"
   },
-  "imageSlots": [
-    {
-      "nodeId": "16",
-      "inputKey": "picture_1",
-      "role": "main",
-      "required": false,
-      "imageInputType": "image"
-    },
-    {
-      "nodeId": "16",
-      "inputKey": "picture_2",
-      "role": "character_reference",
-      "required": false,
-      "imageInputType": "image"
-    },
-    {
-      "nodeId": "16",
-      "inputKey": "picture_3",
-      "role": "character_reference",
-      "required": false,
-      "imageInputType": "image"
-    },
-    {
-      "nodeId": "16",
-      "inputKey": "picture_4",
-      "role": "character_reference",
-      "required": false,
-      "imageInputType": "image"
-    },
-    {
-      "nodeId": "16",
-      "inputKey": "picture_5",
-      "role": "scene",
-      "required": false,
-      "imageInputType": "image"
-    },
-    {
-      "nodeId": "16",
-      "inputKey": "picture_6",
-      "role": "location",
-      "required": false,
-      "imageInputType": "image"
-    }
-  ],
   "outputBindings": [
     {
       "nodeId": "15",

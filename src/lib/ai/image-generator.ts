@@ -830,6 +830,8 @@ async function pollTaskStatus(
 
       if (mappedStatus === 'completed') {
         onProgress?.(100);
+        const extractedImage = extractImageResponseValue(data);
+        if (extractedImage) return extractedImage;
         const images = data.result?.images ?? data.data?.result?.images;
         let resultUrl: string | undefined;
         if (images?.[0]) {
@@ -981,6 +983,11 @@ export async function submitGridImageRequest(params: {
     retryOn429: true,
   });
   console.log('[GridImageAPI] Response received');
+
+  // 不同中转服务可能返回 url、b64_json、嵌套图片对象或 Markdown 图片。
+  // 与其它图片生成入口使用同一套解析逻辑，避免“生成成功但未返回 URL”。
+  const extractedImage = extractImageResponseValue(data);
+  if (extractedImage) return { imageUrl: extractedImage };
 
   // GPT Image 可能通过 images/generations 返回 choices 格式
   if (data.choices?.[0]?.message?.content) {

@@ -79,6 +79,9 @@ export interface ProcessBatchedOptions<TItem, TResult> {
    * 进度回调
    */
   onProgress?: (completed: number, total: number, message: string) => void;
+
+  /** 单批次失败后的重试次数。长耗时结构化任务可设为 0，避免界面长时间无反馈。 */
+  maxBatchRetries?: number;
 }
 
 export interface ProcessBatchedResult<TResult> {
@@ -115,6 +118,7 @@ export async function processBatched<TItem, TResult>(
     estimateItemOutputTokens,
     apiOptions,
     onProgress,
+    maxBatchRetries = MAX_BATCH_RETRIES,
   } = opts;
 
   // 空输入快速返回
@@ -158,6 +162,13 @@ export async function processBatched<TItem, TResult>(
     systemPromptTokens,
   );
 
+  // 分批器已经按 outputBudget 控制了单批大小；如果调用方没有显式指定
+  // maxTokens，就把该预算传给 API，避免模型只返回批次前几个场景。
+  const batchApiOptions: CallFeatureAPIOptions = {
+    ...apiOptions,
+    maxTokens: apiOptions?.maxTokens ?? outputBudget,
+  };
+
   console.log(
     `[BatchProcessor] 分批结果: ${batches.length} 批次 ` +
     `(${batches.map(b => b.length).join(', ')} items)`,
@@ -168,7 +179,7 @@ export async function processBatched<TItem, TResult>(
     onProgress?.(0, 1, `处理中 (1/1)...`);
     try {
       const result = await executeBatchWithRetry(
-        batches[0], feature, buildPrompts, parseResult, apiOptions,
+        batches[0], feature, buildPrompts, parseResult, batchApiOptions, maxBatchRetries,
       );
       onProgress?.(1, 1, '完成');
       return { results: result, failedBatches: 0, totalBatches: 1 };
@@ -187,7 +198,7 @@ export async function processBatched<TItem, TResult>(
     return async () => {
       onProgress?.(completedCount, batches.length, `处理批次 ${idx + 1}/${batches.length}...`);
       const result = await executeBatchWithRetry(
-        batch, feature, buildPrompts, parseResult, apiOptions,
+        batch, feature, buildPrompts, parseResult, batchApiOptions, maxBatchRetries,
       );
       completedCount++;
       onProgress?.(completedCount, batches.length, `批次 ${idx + 1} 完成`);
@@ -295,10 +306,11 @@ async function executeBatchWithRetry<TItem, TResult>(
   buildPrompts: (batch: TItem[]) => { system: string; user: string },
   parseResult: (raw: string, batch: TItem[]) => Map<string, TResult>,
   apiOptions?: CallFeatureAPIOptions,
+  maxBatchRetries = MAX_BATCH_RETRIES,
 ): Promise<Map<string, TResult>> {
   let lastError: Error | null = null;
 
-  for (let attempt = 0; attempt <= MAX_BATCH_RETRIES; attempt++) {
+  for (let attempt = 0; attempt <= maxBatchRetries; attempt++) {
     try {
       const { system, user } = buildPrompts(batch);
       const raw = await callFeatureAPI(feature, system, user, apiOptions);
@@ -311,10 +323,10 @@ async function executeBatchWithRetry<TItem, TResult>(
         throw lastError;
       }
 
-      if (attempt < MAX_BATCH_RETRIES) {
+      if (attempt < maxBatchRetries) {
         const delay = RETRY_BASE_DELAY * Math.pow(2, attempt);
         console.warn(
-          `[BatchProcessor] 批次执行失败 (attempt ${attempt + 1}/${MAX_BATCH_RETRIES + 1}), ` +
+          `[BatchProcessor] 批次执行失败 (attempt ${attempt + 1}/${maxBatchRetries + 1}), ` +
           `${delay}ms 后重试: ${lastError.message}`,
         );
         await new Promise(r => setTimeout(r, delay));

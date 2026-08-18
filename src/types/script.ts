@@ -9,6 +9,7 @@ export type PromptLanguage = 'zh' | 'en' | 'zh+en';
 
 // AI角色校准严格度
 export type CalibrationStrictness = 'strict' | 'normal' | 'loose';
+import type { ReferenceIntentSuggestion } from '@/lib/render/director-render-input';
 
 /** 被过滤的角色记录（用于恢复） */
 export interface FilteredCharacterRecord {
@@ -480,9 +481,17 @@ export interface Shot {
   imagePromptZh?: string;    // 首帧提示词（中文）
   videoPrompt?: string;      // 视频提示词（英文，动态动作）
   videoPromptZh?: string;    // 视频提示词（中文）
+  /** 简化版视频动作提示词（英文）——一句话概括镜头动作核心，用于快速预览/低 token 场景 */
+  videoPromptSimple?: string;
+  /** 简化版视频动作提示词（中文） */
+  videoPromptSimpleZh?: string;
+  /** 提示词输出是否因模型截断而降级为最小字段。 */
+  promptDetailStatus?: 'complete' | 'degraded';
   endFramePrompt?: string;   // 尾帧提示词（英文，静态描述）
   endFramePromptZh?: string; // 尾帧提示词（中文）
   needsEndFrame?: boolean;   // 是否需要尾帧
+  /** AI-proposed reference constraints. It never contains an asset URI or Picture number. */
+  referenceIntent?: ReferenceIntentSuggestion;
   
   // === 音频设计 ===
   dialogue?: string;         // 对白/台词
@@ -506,6 +515,16 @@ export interface Shot {
   cameraPosition?: string;      // 机位描述：摄影机相对于人物的位置
   characterBlocking?: string;   // 人物布局：人物在画面中的位置关系
   rhythm?: string;              // 节奏描述：这个镜头的节奏感
+
+  // === AI 连续性分组 ===
+  /** AI 判断的连续动作组；相邻且同组的镜头由系统合并执行。 */
+  continuityGroupId?: string;
+  /** AI 判断该镜头为何需要与前后镜头切开。 */
+  cutReason?: string;
+  /** 合并后保留的原始镜头 ID，便于追溯和重新拆分。 */
+  sourceShotIds?: string[];
+  /** 原始剧本节拍 ID，用于确认生成结果没有省略剧情。 */
+  sourceBeatIds?: string[];
 
   // === 灯光师 (Gaffer) ===
   lightingStyle?: LightingStyle;           // 灯光风格预设

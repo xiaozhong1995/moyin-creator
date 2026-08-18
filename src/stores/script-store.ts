@@ -5,6 +5,7 @@ import { create } from "zustand";
 import { persist, createJSONStorage } from "zustand/middleware";
 import { createProjectScopedStorage } from "@/lib/project-storage";
 import type { ScriptData, Shot, Episode, ScriptScene, ScriptCharacter, EpisodeRawScript, ProjectBackground, PromptLanguage, CalibrationStrictness, FilteredCharacterRecord, SeriesMeta } from "@/types/script";
+import { deduplicateEpisodeRawScripts, normalizeScriptBundle } from "@/lib/script/episode-normalizer";
 
 export type ParseStatus = "idle" | "parsing" | "ready" | "error";
 export type ShotListStatus = "idle" | "generating" | "ready" | "error";
@@ -18,6 +19,32 @@ export interface BatchProgress {
 export interface ScriptInputDraft {
   mode: "import" | "create";
   idea: string;
+  updatedAt: number;
+}
+
+export interface NovelScriptDraft {
+  id: string;
+  generationId?: string;
+  variantIndex?: number;
+  title: string;
+  sourceName: string;
+  content: string;
+  createdAt: number;
+  episodeCount?: number;
+  totalEpisodeCount?: number;
+  resumeContext?: {
+    brief: string;
+    episodeCount: number;
+    novelSource: string;
+    storyLock: string;
+  };
+}
+
+export interface NovelScriptInput {
+  sourceName: string;
+  novel: string;
+  episodeCount: string;
+  variantCount: string;
   updatedAt: number;
 }
 
@@ -84,6 +111,8 @@ export interface ScriptProjectData {
   lastFilteredCharacters: FilteredCharacterRecord[];  // 涓婃鏍″噯琚繃婊ょ殑瑙掕壊锛堢敤浜庢仮澶嶏級
   calibrationState: ScriptCalibrationState;           // 鏍″噯浠诲姟鐘舵€侊紙鎸佷箙鍖栵紝鏀寔鍒囨崲鏉垮潡鎭㈠锛?
   seriesMeta: SeriesMeta | null;                      // 鍓х骇鍏冩暟鎹紙璺ㄩ泦鍏变韩锛?
+  novelScriptDrafts: NovelScriptDraft[];
+  novelScriptInput: NovelScriptInput;
 }
 
 interface ScriptStoreState {
@@ -141,6 +170,9 @@ interface ScriptStoreActions {
   setLastFilteredCharacters: (projectId: string, filtered: FilteredCharacterRecord[]) => void;
   setSeriesMeta: (projectId: string, meta: SeriesMeta) => void;
   updateSeriesMeta: (projectId: string, updates: Partial<SeriesMeta>) => void;
+  addNovelScriptDraft: (projectId: string, draft: NovelScriptDraft) => void;
+  deleteNovelScriptDraft: (projectId: string, draftId: string) => void;
+  setNovelScriptInput: (projectId: string, input: Partial<NovelScriptInput>) => void;
 }
 
 type ScriptStore = ScriptStoreState & ScriptStoreActions;
@@ -179,9 +211,18 @@ const defaultProjectData = (): ScriptProjectData => ({
   lastFilteredCharacters: [],
   calibrationState: defaultCalibrationState(),
   seriesMeta: null,
+  novelScriptDrafts: [],
+  novelScriptInput: {
+    sourceName: '未命名小说',
+    novel: '',
+    episodeCount: 'auto',
+    variantCount: '2',
+    updatedAt: 0,
+  },
 });
 
 const pendingCharacterRecoveryProjectIds = new Set<string>();
+const pendingScriptBundleRecoveryProjectIds = new Set<string>();
 
 const cloneScriptCharacters = (characters: ScriptCharacter[] | undefined): ScriptCharacter[] => {
   if (!Array.isArray(characters) || characters.length === 0) {
@@ -224,7 +265,47 @@ const normalizeScriptProjectData = (projectId: string, projectData: any): Script
         ? projectData.calibrationState.pendingFilteredCharacters
         : [],
     },
+    novelScriptDrafts: Array.isArray(projectData?.novelScriptDrafts)
+      ? projectData.novelScriptDrafts.filter((draft: NovelScriptDraft) => draft?.id && draft?.content)
+      : [],
+    novelScriptInput: {
+      ...defaults.novelScriptInput,
+      ...(projectData?.novelScriptInput || {}),
+    },
   };
+
+  // 应用重启后不可能继续执行上一次页面中的异步校准请求。
+  // 将遗留的 calibrating 状态恢复为 idle，避免界面永久显示转圈且无法重试。
+  const recoveredCalibration = normalizedProject.calibrationState;
+  if (
+    recoveredCalibration.titleCalibrationStatus === 'calibrating' ||
+    recoveredCalibration.characterCalibrationStatus === 'calibrating' ||
+    recoveredCalibration.sceneCalibrationStatus === 'calibrating' ||
+    recoveredCalibration.viewpointAnalysisStatus === 'analyzing' ||
+    recoveredCalibration.structureCompletionStatus === 'processing'
+  ) {
+    normalizedProject.calibrationState = {
+      ...recoveredCalibration,
+      titleCalibrationStatus: recoveredCalibration.titleCalibrationStatus === 'calibrating' ? 'idle' : recoveredCalibration.titleCalibrationStatus,
+      characterCalibrationStatus: recoveredCalibration.characterCalibrationStatus === 'calibrating' ? 'idle' : recoveredCalibration.characterCalibrationStatus,
+      sceneCalibrationStatus: recoveredCalibration.sceneCalibrationStatus === 'calibrating' ? 'idle' : recoveredCalibration.sceneCalibrationStatus,
+      viewpointAnalysisStatus: recoveredCalibration.viewpointAnalysisStatus === 'analyzing' ? 'idle' : recoveredCalibration.viewpointAnalysisStatus,
+      structureCompletionStatus: recoveredCalibration.structureCompletionStatus === 'processing' ? 'idle' : recoveredCalibration.structureCompletionStatus,
+    };
+  }
+
+  // 兼容历史数据：早期导入可能把同一集写入多次，并产生只属于残缺分集的分镜。
+  const normalizedBundle = normalizeScriptBundle(
+    normalizedProject.scriptData,
+    normalizedProject.episodeRawScripts,
+    normalizedProject.shots,
+  );
+  normalizedProject.scriptData = normalizedBundle.scriptData;
+  normalizedProject.episodeRawScripts = normalizedBundle.episodeRawScripts;
+  normalizedProject.shots = normalizedBundle.shots;
+  if (normalizedBundle.changed) {
+    pendingScriptBundleRecoveryProjectIds.add(projectId);
+  }
 
   const recoveredCharacters = cloneScriptCharacters(normalizedProject.seriesMeta?.characters);
   if (
@@ -260,6 +341,22 @@ const flushRecoveredCharactersToDisk = (state: ScriptStore | undefined) => {
       characters,
     });
     pendingCharacterRecoveryProjectIds.delete(projectId);
+  }
+};
+
+const flushNormalizedScriptBundlesToDisk = (state: ScriptStore | undefined) => {
+  if (!state || pendingScriptBundleRecoveryProjectIds.size === 0) return;
+
+  for (const projectId of Array.from(pendingScriptBundleRecoveryProjectIds)) {
+    const project = state.projects[projectId];
+    if (!project) {
+      pendingScriptBundleRecoveryProjectIds.delete(projectId);
+      continue;
+    }
+    state.setEpisodeRawScripts(projectId, project.episodeRawScripts || []);
+    if (project.scriptData) state.setScriptData(projectId, project.scriptData);
+    state.setShots(projectId, project.shots || []);
+    pendingScriptBundleRecoveryProjectIds.delete(projectId);
   }
 };
 
@@ -906,7 +1003,7 @@ export const useScriptStore = create<ScriptStore>()(
             ...state.projects,
             [projectId]: {
               ...state.projects[projectId],
-              episodeRawScripts: scripts,
+              episodeRawScripts: deduplicateEpisodeRawScripts(scripts),
               updatedAt: Date.now(),
             },
           },
@@ -1093,6 +1190,64 @@ export const useScriptStore = create<ScriptStore>()(
           };
         });
       },
+
+      addNovelScriptDraft: (projectId, draft) => {
+        get().ensureProject(projectId);
+        set((state) => {
+          const project = state.projects[projectId];
+          return {
+            projects: {
+              ...state.projects,
+              [projectId]: {
+                ...project,
+                novelScriptDrafts: [
+                  draft,
+                  ...(project.novelScriptDrafts || []).filter((item) => item.id !== draft.id),
+                ].slice(0, 12),
+                updatedAt: Date.now(),
+              },
+            },
+          };
+        });
+      },
+
+      deleteNovelScriptDraft: (projectId, draftId) => {
+        get().ensureProject(projectId);
+        set((state) => {
+          const project = state.projects[projectId];
+          return {
+            projects: {
+              ...state.projects,
+              [projectId]: {
+                ...project,
+                novelScriptDrafts: (project.novelScriptDrafts || []).filter((draft) => draft.id !== draftId),
+                updatedAt: Date.now(),
+              },
+            },
+          };
+        });
+      },
+
+      setNovelScriptInput: (projectId, input) => {
+        get().ensureProject(projectId);
+        set((state) => {
+          const project = state.projects[projectId];
+          return {
+            projects: {
+              ...state.projects,
+              [projectId]: {
+                ...project,
+                novelScriptInput: {
+                  ...(project.novelScriptInput || defaultProjectData().novelScriptInput),
+                  ...input,
+                  updatedAt: Date.now(),
+                },
+                updatedAt: Date.now(),
+              },
+            },
+          };
+        });
+      },
     }),
     {
       name: "moyin-script-store",
@@ -1132,12 +1287,13 @@ export const useScriptStore = create<ScriptStore>()(
         };
       },
       onRehydrateStorage: () => (state, error) => {
-        if (error || pendingCharacterRecoveryProjectIds.size === 0) {
+        if (error || (pendingCharacterRecoveryProjectIds.size === 0 && pendingScriptBundleRecoveryProjectIds.size === 0)) {
           return;
         }
 
         queueMicrotask(() => {
           flushRecoveredCharactersToDisk(state as ScriptStore | undefined);
+          flushNormalizedScriptBundlesToDisk(state as ScriptStore | undefined);
         });
       },
     }

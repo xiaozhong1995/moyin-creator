@@ -19,6 +19,7 @@ out/
 release/
 
 # Local workspace artifacts
+.claude/worktrees/
 .changes/
 .codex-backups/
 .oz-backups/

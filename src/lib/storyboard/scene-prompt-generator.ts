@@ -22,9 +22,6 @@
  * - Scene transitions
  */
 
-import { type SplitScene } from '@/stores/director-store';
-
-
 export interface ScenePromptRequest {
   storyboardImage: string; // Base64 or URL
   storyPrompt: string;
@@ -36,8 +33,34 @@ export interface ScenePromptRequest {
     actionSummary?: string;
     cameraMovement?: string;
     dialogue?: string;
+    duration?: number;
+    shotSize?: string | null;
+    visualDescription?: string;
+    characterBlocking?: string;
+    cameraPosition?: string;
+    visualFocus?: string;
+    rhythm?: string;
+    ambientSound?: string;
+    soundEffectText?: string;
+    soundEffects?: string[];
+    emotionTags?: string[];
+    lightingStyle?: string;
+    lightingDirection?: string;
+    colorTemperature?: string;
+    lightingNotes?: string;
+    depthOfField?: string;
+    focusTarget?: string;
+    focusTransition?: string;
+    cameraRig?: string;
+    movementSpeed?: string;
+    backgroundMusic?: string;
+    audioAmbientEnabled?: boolean;
+    audioSfxEnabled?: boolean;
+    audioDialogueEnabled?: boolean;
+    audioBgmEnabled?: boolean;
     // Additional scene description fields
     sceneName?: string;
+    sceneLocation?: string;
     sceneDescription?: string;
   }>;
   apiKey: string;
@@ -84,9 +107,64 @@ function sceneHasTextDescription(scene: ScenePromptRequest['scenes'][0]): boolea
   const hasCamera = !!(scene.cameraMovement && scene.cameraMovement.trim().length > 0);
   const hasDialogue = !!(scene.dialogue && scene.dialogue.trim().length > 0);
   const hasSceneDesc = !!(scene.sceneDescription && scene.sceneDescription.trim().length > 5);
+  const hasDirectorDetail = [
+    scene.visualDescription,
+    scene.characterBlocking,
+    scene.cameraPosition,
+    scene.visualFocus,
+    scene.ambientSound,
+    scene.soundEffectText,
+  ].some((value) => Boolean(value?.trim()));
   
   // Treat any meaningful script text as valid context for prompt generation.
-  return hasAction || hasSceneDesc || hasCamera || hasDialogue;
+  return hasAction || hasSceneDesc || hasCamera || hasDialogue || hasDirectorDetail;
+}
+
+function cleanText(value: string | undefined): string {
+  return value?.replace(/\s+/g, ' ').trim() || '';
+}
+
+function joinParts(parts: Array<string | undefined>, separator = '；'): string {
+  return parts.map(cleanText).filter(Boolean).join(separator);
+}
+
+function splitActionBeats(action: string, count: number): string[] {
+  const clauses = action
+    .split(/[。！？；\n，]+/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (!clauses.length) return Array.from({ length: count }, () => '保持画面中的人物和环境状态自然发展');
+  if (clauses.length === 1) {
+    return [clauses[0], ...Array.from({ length: count - 1 }, () => `动作延续：${clauses[0]}之后的自然反应`)].slice(0, count);
+  }
+  const groups = Array.from({ length: count }, () => [] as string[]);
+  clauses.forEach((clause, index) => groups[Math.min(count - 1, Math.floor(index * count / clauses.length))].push(clause));
+  return groups.map((group, index) => group.join('，') || `动作延续：${clauses[Math.min(index, clauses.length - 1)]}`);
+}
+
+function timelineRanges(duration: number): Array<[number, number]> {
+  const beatCount = duration >= 10 ? 4 : duration >= 7 ? 3 : 2;
+  return Array.from({ length: beatCount }, (_, index) => {
+    const start = Number((duration * index / beatCount).toFixed(2));
+    const end = Number((duration * (index + 1) / beatCount).toFixed(2));
+    return [start, end];
+  });
+}
+
+function formatRange(start: number, end: number): string {
+  return `${start.toFixed(2)}-${end.toFixed(2)}秒`;
+}
+
+function formatPreset(value: string | undefined): string {
+  return cleanText(value).replace(/[-_]/g, ' ');
+}
+
+function placeholderPrompt(scene: ScenePromptRequest['scenes'][0], storyContext: string): GeneratedPrompt {
+  return generatePromptFromText({
+    ...scene,
+    actionSummary: scene.actionSummary || `场景 ${scene.id} 中的动作自然展开`,
+    sceneDescription: scene.sceneDescription || scene.sceneLocation || `场景 ${scene.id}`,
+  }, storyContext);
 }
 
 /**
@@ -125,34 +203,86 @@ function inferNeedsEndFrame(scene: ScenePromptRequest['scenes'][0]): { needs: bo
 /**
  * Generate prompt from text description (no API call)
  */
-function generatePromptFromText(scene: ScenePromptRequest['scenes'][0], storyContext: string): GeneratedPrompt {
-  const action = scene.actionSummary || '';
-  const camera = scene.cameraMovement || '';
-  const dialogue = scene.dialogue || '';
-  const sceneDesc = scene.sceneDescription || '';
-  const sceneName = scene.sceneName || `场景 ${scene.id}`;
+export function generatePromptFromText(scene: ScenePromptRequest['scenes'][0], storyContext: string): GeneratedPrompt {
+  // Kept in the public signature for callers that still pass the storyboard
+  // story text. It is planning-only and must never enter a shot prompt.
+  void storyContext;
+  const action = cleanText(scene.actionSummary);
+  const camera = cleanText(scene.cameraMovement);
+  const dialogue = cleanText(scene.dialogue);
+  const sceneDesc = cleanText(scene.sceneDescription);
+  const visualDescription = cleanText(scene.visualDescription);
+  const blocking = cleanText(scene.characterBlocking);
+  const sceneName = cleanText(scene.sceneName) || `场景 ${scene.id}`;
+  const location = cleanText(scene.sceneLocation) || sceneName;
+  const duration = Math.max(4, Math.min(15, Number(scene.duration) || 5));
+  const ranges = timelineRanges(duration);
+  const actionBeats = splitActionBeats(action, ranges.length);
+  const cameraPlan = joinParts([
+    camera && `运镜：${camera}`,
+    scene.cameraPosition && `机位：${scene.cameraPosition}`,
+    scene.shotSize ? `景别：${formatPreset(scene.shotSize)}` : undefined,
+    scene.cameraRig && `器材：${formatPreset(scene.cameraRig)}`,
+    scene.movementSpeed && `速度：${formatPreset(scene.movementSpeed)}`,
+    scene.focusTransition && `转焦：${formatPreset(scene.focusTransition)}`,
+    scene.focusTarget && `焦点：${scene.focusTarget}`,
+  ]);
+  const lookPlan = joinParts([
+    scene.lightingStyle && `灯光风格：${formatPreset(scene.lightingStyle)}`,
+    scene.lightingDirection && `主光方向：${formatPreset(scene.lightingDirection)}`,
+    scene.colorTemperature && `色温：${formatPreset(scene.colorTemperature)}`,
+    scene.lightingNotes,
+    scene.depthOfField && `景深：${formatPreset(scene.depthOfField)}`,
+  ]);
+  const audioPlan = joinParts([
+    scene.audioAmbientEnabled !== false && scene.ambientSound ? `环境声：${scene.ambientSound}` : undefined,
+    scene.audioSfxEnabled !== false && scene.soundEffectText ? `音效：${scene.soundEffectText}` : undefined,
+    scene.audioSfxEnabled !== false && scene.soundEffects?.length ? `动作音效：${scene.soundEffects.join('、')}` : undefined,
+    scene.audioBgmEnabled && scene.backgroundMusic ? `非剧情音乐：${scene.backgroundMusic}` : undefined,
+  ]);
   
   // Build image prompt (static first frame description)
   const imagePromptParts: string[] = [];
-  if (sceneDesc) imagePromptParts.push(sceneDesc);
-  if (action) imagePromptParts.push(action);
-  const imagePromptZh = imagePromptParts.join('。') || `${sceneName} 的画面`;
+  if (location) imagePromptParts.push(`${location}，${sceneDesc || visualDescription || '空间关系清晰的电影感场景'}`);
+  if (visualDescription && visualDescription !== sceneDesc) imagePromptParts.push(visualDescription);
+  if (blocking) imagePromptParts.push(`人物初始站位：${blocking}`);
+  if (scene.visualFocus) imagePromptParts.push(`视觉焦点：${scene.visualFocus}`);
+  if (lookPlan) imagePromptParts.push(lookPlan);
+  const imagePromptZh = imagePromptParts.join('。') || `${sceneName} 的起始画面`;
   
   // Build video prompt (dynamic action)
-  const videoPromptParts: string[] = [];
-  if (action) videoPromptParts.push(action);
-  if (camera) videoPromptParts.push(`镜头: ${camera}`);
-  if (dialogue) videoPromptParts.push(`对白: "${dialogue.substring(0, 50)}"`);
-  const videoPromptZh = videoPromptParts.join('。') || `${sceneName} 的动态画面`;
+  const videoPromptParts: string[] = [
+    `${duration}秒单一连续镜头。本镜头只表现以下分镜动作，不扩写前后剧情；地点保持为${location}，人物身份、服装、发型、道具和空间关系全程连续，不跳切、不突然改变场景。`,
+  ];
+  if (scene.emotionTags?.length) videoPromptParts.push(`整体情绪：${scene.emotionTags.join('、')}。`);
+  if (scene.rhythm) videoPromptParts.push(`节奏：${scene.rhythm}。`);
+  ranges.forEach(([start, end], index) => {
+    const beat = actionBeats[index];
+    const cameraInstruction = index === 0
+      ? cameraPlan || '镜头从稳定构图开始，动作发生后再平滑跟随'
+      : cameraPlan || '镜头保持连续运动，跟随上一阶段动作的结果';
+    videoPromptParts.push(`${formatRange(start, end)}：${beat}。${cameraInstruction}。动作必须有清晰的起因、过程和反应，上一阶段的结束状态作为下一阶段的起点。`);
+  });
+  if (dialogue && scene.audioDialogueEnabled !== false) {
+    videoPromptParts.push(`对白：仅使用原文“${dialogue}”，保持说话人、语言和标点完全不变，不增加或改写台词。`);
+  } else if (scene.audioDialogueEnabled !== false && /说|开口|喊|叫|回答|问|沉声|低声|电话/.test(action)) {
+    videoPromptParts.push('画面可表现人物开口或说话动作，但没有提供具体台词；不得生成可辨识的新对白、字幕或旁白。');
+  } else {
+    videoPromptParts.push('没有对白、旁白或可辨识人声。');
+  }
+  if (audioPlan) videoPromptParts.push(audioPlan + '，声音须与对应动作同步。');
+  if (lookPlan) videoPromptParts.push(`全程保持光线逻辑：${lookPlan}。`);
+  videoPromptParts.push('避免多余人物、肢体变形、手指错误、服装闪变、道具消失、空间穿插、突然加速和无依据的剧情动作。');
+  const videoPromptZh = videoPromptParts.join('\n');
   
   // Determine end frame need
   const endFrameInfo = inferNeedsEndFrame(scene);
   
   // Build end frame prompt if needed
   let endFramePromptZh = '';
-  if (endFrameInfo.needs && action) {
-    // Try to infer ending state from action description
-    endFramePromptZh = `${action} 之后的画面`;
+  if (endFrameInfo.needs) {
+    const finalBeat = actionBeats[actionBeats.length - 1];
+    endFramePromptZh = `${location}的动作结束状态。保持${visualDescription || sceneDesc || '原有场景'}、人物身份、服装、发型和道具一致；${blocking ? `人物关系延续为：${blocking}；` : ''}人物完成“${finalBeat}”后的最终位置和姿态清晰稳定，表情停留在动作造成的最终情绪上，画面构图与视频最后一刻一致。`;
   }
   
   return {
@@ -220,35 +350,13 @@ export async function generateScenePrompts(
     if (!normalizedBaseUrl) {
       // If no API configured but some scenes need it, generate placeholder prompts
       console.warn('[ScenePromptGenerator] No Vision API configured, using placeholder for scenes without text');
-      const placeholderResults = scenesWithoutText.map(s => ({
-        id: s.id,
-        imagePrompt: `场景 ${s.id}`,
-        imagePromptZh: `场景 ${s.id}`,
-        needsEndFrame: false,
-        endFramePrompt: '',
-        endFramePromptZh: '',
-        videoPrompt: `场景 ${s.id} 的动态画面`,
-        videoPromptZh: `场景 ${s.id} 的动态画面`,
-        prompt: `场景 ${s.id} 的动态画面`,
-        promptZh: `场景 ${s.id} 的动态画面`,
-      }));
+      const placeholderResults = scenesWithoutText.map(s => placeholderPrompt(s, storyPrompt));
       return [...textResults, ...placeholderResults].sort((a, b) => a.id - b.id);
     }
     
     if (!model) {
       console.warn('[ScenePromptGenerator] No Vision model configured, using placeholder for scenes without text');
-      const placeholderResults = scenesWithoutText.map(s => ({
-        id: s.id,
-        imagePrompt: `场景 ${s.id}`,
-        imagePromptZh: `场景 ${s.id}`,
-        needsEndFrame: false,
-        endFramePrompt: '',
-        endFramePromptZh: '',
-        videoPrompt: `场景 ${s.id} 的动态画面`,
-        videoPromptZh: `场景 ${s.id} 的动态画面`,
-        prompt: `场景 ${s.id} 的动态画面`,
-        promptZh: `场景 ${s.id} 的动态画面`,
-      }));
+      const placeholderResults = scenesWithoutText.map(s => placeholderPrompt(s, storyPrompt));
       return [...textResults, ...placeholderResults].sort((a, b) => a.id - b.id);
     }
     
@@ -266,18 +374,7 @@ export async function generateScenePrompts(
       return [...textResults, ...visionResults].sort((a, b) => a.id - b.id);
     } catch (error) {
       console.error('[ScenePromptGenerator] Vision API failed, using placeholders:', error);
-      const placeholderResults = scenesWithoutText.map(s => ({
-        id: s.id,
-        imagePrompt: `场景 ${s.id}`,
-        imagePromptZh: `场景 ${s.id}`,
-        needsEndFrame: false,
-        endFramePrompt: '',
-        endFramePromptZh: '',
-        videoPrompt: `场景 ${s.id} 的动态画面`,
-        videoPromptZh: `场景 ${s.id} 的动态画面`,
-        prompt: `场景 ${s.id} 的动态画面`,
-        promptZh: `场景 ${s.id} 的动态画面`,
-      }));
+      const placeholderResults = scenesWithoutText.map(s => placeholderPrompt(s, storyPrompt));
       return [...textResults, ...placeholderResults].sort((a, b) => a.id - b.id);
     }
   }
@@ -304,12 +401,22 @@ async function generatePromptsViaVisionAPI(
     return /\/v\d+$/.test(normalized) ? `${normalized}/${path}` : `${normalized}/v1/${path}`;
   };
 
-  // Build the scene list with optional context
+  // Build the scene list with shot-local inputs only. The story context below
+  // is planning guidance and must never become output content.
   const sceneList = scenes.map(s => {
     let desc = `- Frame #${s.id}: Position Row ${s.row}, Column ${s.col}`;
+    if (s.sceneLocation) desc += `\n  Location: ${s.sceneLocation}`;
     if (s.actionSummary) desc += `\n  Action hint: ${s.actionSummary}`;
+    if (s.visualDescription) desc += `\n  Visual description: ${s.visualDescription}`;
+    if (s.characterBlocking) desc += `\n  Character blocking: ${s.characterBlocking}`;
     if (s.cameraMovement) desc += `\n  Camera hint: ${s.cameraMovement}`;
-    if (s.dialogue) desc += `\n  Dialogue: "${s.dialogue.substring(0, 50)}..."`;
+    if (s.cameraPosition) desc += `\n  Camera position: ${s.cameraPosition}`;
+    if (s.visualFocus) desc += `\n  Visual focus: ${s.visualFocus}`;
+    if (s.dialogue) desc += `\n  Exact dialogue: "${s.dialogue}"`;
+    if (s.duration) desc += `\n  Duration context: ${s.duration} seconds`;
+    if (s.ambientSound) desc += `\n  Ambient sound: ${s.ambientSound}`;
+    if (s.soundEffectText) desc += `\n  Sound effects: ${s.soundEffectText}`;
+    if (s.lightingStyle || s.lightingNotes) desc += `\n  Lighting: ${[s.lightingStyle, s.lightingDirection, s.colorTemperature, s.lightingNotes].filter(Boolean).join(', ')}`;
     return desc;
   }).join('\n');
 
@@ -330,7 +437,7 @@ You understand the THREE-TIER PROMPT SYSTEM for video generation:
 
 # Context
 - Input: A storyboard contact sheet containing multiple frames arranged in a grid.
-- Story Context: "${storyPrompt}"
+- Story context is planning-only: "${cleanText(storyPrompt).slice(0, 800)}"
 - Task: For each frame, generate THREE types of prompts.
 
 # When Does a Scene NEED an End Frame?
@@ -349,6 +456,21 @@ Set "needsEndFrame": false if:
 - Open-ended scene where AI can determine natural ending
 
 # Prompt Writing Guidelines
+
+## Director-level timeline requirements
+- Never reduce a shot to a keyword list or simply concatenate action + camera + dialogue.
+- The current frame's supplied shot-local fields are the only authoritative plot content.
+- Use Story Context only to resolve identity, setting, or tone. Never copy, summarize, quote, or continue it in any generated prompt.
+- Never add events, dialogue, characters, props, or actions that belong to another frame or happen after the current frame.
+- If Story Context conflicts with the current frame, follow the current frame.
+- Use the supplied duration as planning context and divide the shot into 2 beats for 4-6 seconds, 3 beats for 7-9 seconds, and 4 beats for 10-15 seconds.
+- For every beat, state the observable action, the character reaction, and how the camera preserves or changes the composition.
+- Establish the location, initial spatial blocking, visual focus, lighting logic, and props before the action begins.
+- Preserve cause and effect: an action in one beat must create the starting state of the next beat.
+- Use the supplied shot size, camera position, focus target, camera rig, movement speed, rhythm, atmosphere, and sound fields when present.
+- If exact dialogue is supplied, copy it verbatim. If no exact dialogue is supplied, never invent dialogue, subtitles, narration, or lyrics; describe only a silent speaking action or an indistinct voice.
+- Separate ambience, foley, dialogue, and music. Synchronize each sound with the action that produces it.
+- End-frame prompts must describe a stable final pose, position, expression, lighting, and composition, not repeat the whole action list.
 
 ## First Frame Prompt (imagePrompt)
 - Describe the STATIC visual: composition, lighting, character appearance, pose
@@ -406,19 +528,19 @@ Return a RAW JSON array (no markdown code block). BILINGUAL output required.
       return {
         id: s.id,
         // First frame (static)
-        imagePrompt: `(Mock) A character in scene ${s.id}, composition based on "${storyPrompt}".`,
-        imagePromptZh: `(测试) 场景 ${s.id} 的角色，基于“${storyPrompt}”的构图。`,
+        imagePrompt: `(Mock) A character in scene ${s.id}, based on the current shot description.`,
+        imagePromptZh: `(测试) 场景 ${s.id} 的角色，基于当前分镜内容构图。`,
         // End frame (static, only if needed)
         needsEndFrame,
         endFramePrompt: needsEndFrame ? `(Mock) Same character after action, new position in scene ${s.id}.` : '',
         endFramePromptZh: needsEndFrame ? `(测试) 动作后的同一角色，场景 ${s.id} 中的新位置。` : '',
         endFrameReason: needsEndFrame ? 'Mock: position change' : undefined,
         // Video action (dynamic)
-        videoPrompt: `(Mock) Slow zoom in. Scene ${s.id} action based on "${storyPrompt}".`,
-        videoPromptZh: `(测试) 缓慢推进。场景 ${s.id} 基于“${storyPrompt}”的动作。`,
+        videoPrompt: `(Mock) Slow zoom in. Perform only the action described in shot ${s.id}.`,
+        videoPromptZh: `(测试) 缓慢推进。只执行第 ${s.id} 个分镜中明确描述的动作。`,
         // Legacy compatibility
-        prompt: `(Mock) Slow zoom in. Scene ${s.id} action based on "${storyPrompt}".`,
-        promptZh: `(测试) 缓慢推进。场景 ${s.id} 基于“${storyPrompt}”的动作。`,
+        prompt: `(Mock) Slow zoom in. Perform only the action described in shot ${s.id}.`,
+        promptZh: `(测试) 缓慢推进。只执行第 ${s.id} 个分镜中明确描述的动作。`,
         action: 'Mock action',
         camera: 'Zoom In'
       };
