@@ -58,6 +58,16 @@ const FEATURE_DEFAULT_MODEL: Partial<Record<AIFeature, Record<string, string>>> 
   },
 };
 
+export function resolveTextGenerationFeature(
+  feature: AIFeature,
+  availability: { chat: boolean; scriptAnalysis: boolean },
+): AIFeature {
+  if (feature !== 'chat') return feature;
+  if (availability.chat) return 'chat';
+  if (availability.scriptAnalysis) return 'script_analysis';
+  return 'chat';
+}
+
 
 /**
  * 解析 platform:model 格式
@@ -272,10 +282,24 @@ export async function callFeatureAPI(
   const directApiKey = options?.apiKey?.trim();
   const directBaseUrl = options?.baseUrl?.trim();
   const directModel = options?.modelOverride?.trim();
-  const config = options?.configOverride || getFeatureConfig(feature);
+  let configuredFeature = feature;
+  let config = options?.configOverride;
+  if (!config) {
+    if (feature === 'chat') {
+      const chatConfig = getFeatureConfig('chat');
+      const scriptAnalysisConfig = chatConfig ? null : getFeatureConfig('script_analysis');
+      configuredFeature = resolveTextGenerationFeature(feature, {
+        chat: Boolean(chatConfig),
+        scriptAnalysis: Boolean(scriptAnalysisConfig),
+      });
+      config = chatConfig || scriptAnalysisConfig || undefined;
+    } else {
+      config = getFeatureConfig(feature);
+    }
+  }
 
   if (directApiKey && directBaseUrl && directModel) {
-    console.log(`[callFeatureAPI] 使用调用方配置快照: ${feature}`);
+    console.log(`[callFeatureAPI] 使用调用方配置快照: ${configuredFeature}`);
     return await callChatAPI(systemPrompt, userPrompt, {
       apiKey: directApiKey,
       provider: options?.provider || 'openai',
@@ -292,7 +316,7 @@ export async function callFeatureAPI(
   }
   
   if (!config) {
-    throw new Error(getFeatureNotConfiguredMessage(feature));
+    throw new Error(getFeatureNotConfiguredMessage(configuredFeature));
   }
   
   // 从服务映射获取模型
@@ -305,7 +329,7 @@ export async function callFeatureAPI(
     throw new Error('请先在设置中配置模型');
   }
   
-  console.log(`[callFeatureAPI] 功能: ${feature}`);
+  console.log(`[callFeatureAPI] 功能: ${configuredFeature}`);
   console.log(`[callFeatureAPI] 供应商: ${config.provider.name} (${config.platform})`);
   console.log(`[callFeatureAPI] 模型: ${model}`);
   console.log(`[callFeatureAPI] BaseURL: ${baseUrl}`);

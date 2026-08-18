@@ -111,7 +111,7 @@ Dialogue and speech rules:
 - If the Chinese brief contains no explicit dialogue, add an explicit instruction in the detailed_description or overall_soundscape that there is no dialogue, no speech, and no vocal sound. Do not turn a phone conversation or other visual action into spoken audio.
 - Keep environmental sounds and sound effects separate from dialogue. Do not describe ambient sound as speech.` ,
     `Chinese shot brief:\n${shotPrompt}\n\nReference media descriptions:\n${mediaContext || 'None'}\n\nMANDATORY H3 MEDIA MAPPING:\n${promptReferences.length ? promptReferences.map((reference) => `${reference.tag} = ${reference.description || reference.purpose || 'the supplied reference media slot'}`).join('\n') : 'There are no reference media tags.'}`,
-    { maxTokens: 8000, temperature: 0.1 },
+    { maxTokens: 8000, temperature: 0.1, requestLabel: 'render-prompt-translation' },
   );
   const promptWithDialogue = preserveH3SourceDialogue(shotPrompt, result);
   const fidelity = validateH3TranslationFidelity(shotPrompt, promptWithDialogue);
