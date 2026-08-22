@@ -22,6 +22,18 @@ export function isRateLimitError(error: unknown): boolean {
 
   const err = error as any;
 
+  // Some OpenAI-compatible gateways report invalid payloads as HTTP 429.
+  // Those requests cannot succeed through backoff and must surface directly.
+  const message = err.message?.toLowerCase() || "";
+  if (
+    err.errorType === 'invalid_request_error' ||
+    message.includes('invalid_request_error') ||
+    message.includes('unrecognized request argument') ||
+    message.includes('invalid request')
+  ) {
+    return false;
+  }
+
   // Client-side timeouts are not evidence that retrying the same request will
   // succeed. Retrying them multiplies the configured timeout and obscures the
   // actual failure point.
@@ -31,7 +43,6 @@ export function isRateLimitError(error: unknown): boolean {
   if (err.status === 408 || err.status === 429 || err.status === 500 || err.status === 502 || err.status === 503 || err.status === 504 || err.status === 529) return true;
   if (err.code === 408 || err.code === 429 || err.code === 500 || err.code === 502 || err.code === 503 || err.code === 504 || err.code === 529) return true;
 
-  const message = err.message?.toLowerCase() || "";
   if (
     message.includes("408") ||    message.includes("429") ||    message.includes("500") ||    message.includes("502") ||    message.includes("503") ||    message.includes("504") ||
     message.includes("529") ||

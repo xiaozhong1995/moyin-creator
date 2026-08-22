@@ -398,6 +398,14 @@ export async function callChatAPI(
       
       const error = new Error(`API request failed: ${response.status} - ${errorText}`);
       (error as any).status = response.status;
+      try {
+        const responseError = JSON.parse(errorText)?.error;
+        if (typeof responseError?.type === 'string') {
+          (error as any).errorType = responseError.type;
+        }
+      } catch {
+        // Non-JSON gateway errors are classified from their status/message.
+      }
       throw error;
     }
 
