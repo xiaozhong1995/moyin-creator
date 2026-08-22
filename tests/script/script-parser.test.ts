@@ -3,6 +3,30 @@ import test from 'node:test';
 import { callChatAPI } from '../../src/lib/script/script-parser.ts';
 import { injectDiscoveryCache } from '../../src/lib/ai/model-registry.ts';
 
+test('callChatAPI omits unsupported reasoning controls for gateway GPT-5 models', async () => {
+  let requestBody: Record<string, unknown> | undefined;
+  const fakeFetch = async (_url: string, init?: RequestInit): Promise<Response> => {
+    requestBody = JSON.parse(String(init?.body));
+    return new Response(JSON.stringify({ choices: [{ message: { content: 'translated prompt' } }] }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+
+  const result = await callChatAPI('sys', 'user', {
+    apiKey: 'k',
+    provider: 'openai',
+    baseUrl: 'https://example.com/v1',
+    model: 'gpt-5.6-luna',
+    disableThinking: true,
+    fetchImpl: fakeFetch,
+  });
+
+  assert.equal(result, 'translated prompt');
+  assert.equal(requestBody?.thinking, undefined);
+  assert.equal(requestBody?.reasoning_effort, undefined);
+});
+
 test('callChatAPI throws a typed truncation error with budget/model metadata on empty length responses', async () => {
   // 模拟一次 400 错误学到的模型限制：maxOutput=7000（正是用户遇到的 capped 模型）。
   injectDiscoveryCache(() => ({ maxOutput: 7000, discoveredAt: Date.now() }), () => {});

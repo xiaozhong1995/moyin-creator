@@ -300,17 +300,17 @@ export async function callChatAPI(
     };
 
     // GPT-5/o 系列使用 reasoning_effort；thinking.type 对这类模型无效。
-    // 其他兼容智谱的模型继续使用 thinking.type，避免把不兼容参数发给普通模型。
-    // gpt-5.6-luna 是兼容网关模型，沿用 thinking.disabled；不要把
-    // OpenAI 原生 reasoning_effort 参数发给它。
-    const isOpenAIReasoningModel = /^(?:gpt-5|o[1-4])(?:[.-]|$)/i.test(modelName) && !/luna/i.test(modelName);
+    // gpt-5.6-luna is exposed through an OpenAI-compatible gateway that
+    // accepts neither reasoning_effort nor thinking.type.
+    const isGatewayGptModel = /^(?:gpt-5|o[1-4])(?:[.-]|$)/i.test(modelName) && /luna/i.test(modelName);
+    const isOpenAIReasoningModel = /^(?:gpt-5|o[1-4])(?:[.-]|$)/i.test(modelName) && !isGatewayGptModel;
     const reasoningEffort = options.reasoningEffort ?? (
       options.disableThinking && isOpenAIReasoningModel ? 'none' : undefined
     );
     if (reasoningEffort) {
       body.reasoning_effort = reasoningEffort;
       console.log(`[callChatAPI] 已设置 OpenAI 推理强度: ${reasoningEffort}`);
-    } else if (options.disableThinking) {
+    } else if (options.disableThinking && !isGatewayGptModel) {
       body.thinking = { type: 'disabled' };
       console.log('[callChatAPI] 已关闭深度思考 (thinking: disabled)');
     }
