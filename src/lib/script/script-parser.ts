@@ -299,9 +299,9 @@ export async function callChatAPI(
       max_tokens: effectiveMaxTokens,
     };
 
-    // GPT-5/o 系列使用 reasoning_effort；thinking.type 对这类模型无效。
-    // gpt-5.6-luna is exposed through an OpenAI-compatible gateway that
-    // accepts neither reasoning_effort nor thinking.type.
+    // Only OpenAI reasoning models receive their documented control field.
+    // Omitting gateway-specific thinking fields is the portable way to keep
+    // reasoning disabled across OpenAI-compatible providers.
     const isGatewayGptModel = /^(?:gpt-5|o[1-4])(?:[.-]|$)/i.test(modelName) && /luna/i.test(modelName);
     const isOpenAIReasoningModel = /^(?:gpt-5|o[1-4])(?:[.-]|$)/i.test(modelName) && !isGatewayGptModel;
     const reasoningEffort = options.reasoningEffort ?? (
@@ -310,9 +310,6 @@ export async function callChatAPI(
     if (reasoningEffort) {
       body.reasoning_effort = reasoningEffort;
       console.log(`[callChatAPI] 已设置 OpenAI 推理强度: ${reasoningEffort}`);
-    } else if (options.disableThinking && !isGatewayGptModel) {
-      body.thinking = { type: 'disabled' };
-      console.log('[callChatAPI] 已关闭深度思考 (thinking: disabled)');
     }
 
     const controller = new AbortController();

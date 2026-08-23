@@ -27,6 +27,29 @@ test('callChatAPI omits unsupported reasoning controls for gateway GPT-5 models'
   assert.equal(requestBody?.reasoning_effort, undefined);
 });
 
+test('callChatAPI omits gateway-specific thinking controls for generic compatible models', async () => {
+  let requestBody: Record<string, unknown> | undefined;
+  const fakeFetch = async (_url: string, init?: RequestInit): Promise<Response> => {
+    requestBody = JSON.parse(String(init?.body));
+    return new Response(JSON.stringify({ choices: [{ message: { content: 'translated prompt' } }] }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+
+  await callChatAPI('sys', 'user', {
+    apiKey: 'k',
+    provider: 'openai',
+    baseUrl: 'https://example.com/v1',
+    model: 'deepseek-v4-flash',
+    disableThinking: true,
+    fetchImpl: fakeFetch,
+  });
+
+  assert.equal(requestBody?.thinking, undefined);
+  assert.equal(requestBody?.reasoning_effort, undefined);
+});
+
 test('callChatAPI does not retry 429 invalid request errors', async () => {
   let attempts = 0;
   const startedAt = Date.now();
