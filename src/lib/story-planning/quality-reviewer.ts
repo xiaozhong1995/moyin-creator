@@ -1,7 +1,13 @@
 import type { PromptBundleSet, QualityReview, ShotPlan } from './contracts';
 
-const TIME_RANGE_PATTERN = /^(\d+(?:\.\d+)?)\s*(?:-|–|—|至|到|to)\s*(\d+(?:\.\d+)?)\s*(?:s|秒)$/i;
-const INLINE_TIME_RANGE_PATTERN = /\d+(?:\.\d+)?\s*(?:-|–|—|至|到|to)\s*\d+(?:\.\d+)?\s*(?:s|秒)/gi;
+const TIME_RANGE_PATTERNS = [
+  /^(\d+(?:\.\d+)?)\s*(?:s|秒)?\s*(?:-|–|—|至|到|to)\s*(\d+(?:\.\d+)?)\s*(?:s|秒)$/i,
+  /^从\s*(\d+(?:\.\d+)?)\s*秒\s*(?:到|至)\s*(\d+(?:\.\d+)?)\s*秒$/,
+  /^from\s*(\d+(?:\.\d+)?)\s*s\s*to\s*(\d+(?:\.\d+)?)\s*s$/i,
+];
+const INLINE_TIME_RANGE_PATTERNS = [
+  /\d+(?:\.\d+)?\s*(?:s|秒)?\s*(?:-|–|—|至|到|to)\s*\d+(?:\.\d+)?\s*(?:s|秒)/gi,
+];
 
 interface TimelineRange {
   start: number;
@@ -9,7 +15,9 @@ interface TimelineRange {
 }
 
 function parseTimelineRange(range: string): TimelineRange | undefined {
-  const match = range.trim().match(TIME_RANGE_PATTERN);
+  const match = TIME_RANGE_PATTERNS
+    .map(pattern => range.trim().match(pattern))
+    .find((candidate): candidate is RegExpMatchArray => Boolean(candidate));
   if (!match) return undefined;
   const start = Number(match[1]);
   const end = Number(match[2]);
@@ -17,9 +25,14 @@ function parseTimelineRange(range: string): TimelineRange | undefined {
 }
 
 function parseInlineTimelineRanges(prompt: string): TimelineRange[] {
-  return [...prompt.matchAll(INLINE_TIME_RANGE_PATTERN)]
-    .map(match => parseTimelineRange(match[0]))
-    .filter((range): range is TimelineRange => Boolean(range));
+  return INLINE_TIME_RANGE_PATTERNS
+    .flatMap(pattern => [...prompt.matchAll(pattern)].map(match => ({
+      index: match.index ?? Number.MAX_SAFE_INTEGER,
+      range: parseTimelineRange(match[0]),
+    })))
+    .filter((match): match is { index: number; range: TimelineRange } => Boolean(match.range))
+    .sort((left, right) => left.index - right.index)
+    .map(match => match.range);
 }
 
 function coversWholeShot(ranges: TimelineRange[], duration: number): boolean {

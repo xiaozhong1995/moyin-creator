@@ -8,7 +8,7 @@ import { buildEpisodePlanningContext, getEpisodePlanningSource } from './context
 import { understandScene } from './scene-understanding-service';
 import { planSceneBeats } from './beat-planner';
 import { planSceneShots } from './shot-planner';
-import { planScenePrompts } from './prompt-planner';
+import { planScenePrompts, repairScenePromptTimelines } from './prompt-planner';
 import { reviewScenePlan } from './quality-reviewer';
 import { mergeQualityReviews, reviewPromptSemantics } from './semantic-reviewer';
 import { mapPlanToShots } from './mapper';
@@ -118,7 +118,7 @@ export async function planEpisodeShots(projectId: string, episodeIndex: number, 
 
       run.stage = 'prompts';
       taskStore.setProgress(run.taskId, { current: 3, total: 5, message: '生成动态提示词' }, 'prompts');
-      const prompts = await planScenePrompts(context, shots, run.runId, run.taskId, options.signal);
+      let prompts = await planScenePrompts(context, shots, run.runId, run.taskId, options.signal);
       await storyArtifactRepository.save(projectId, { meta: prompts.meta, status: 'validated', data: prompts.data, warnings: [] }, prompts.rawResponse);
       taskStore.addArtifacts(run.taskId, [prompts.meta.artifactId]);
       taskStore.setCheckpoint(run.taskId, { stage: 'prompts', artifactIds: [prompts.meta.artifactId], itemIds: [context.scene.id] });
@@ -126,6 +126,28 @@ export async function planEpisodeShots(projectId: string, episodeIndex: number, 
 
       run.stage = 'review';
       taskStore.setProgress(run.taskId, { current: 4, total: 5, message: '质量检查' }, 'review');
+      let structuralReview = reviewScenePlan(shots.data, prompts.data);
+      const repairedPrompts = await repairScenePromptTimelines(
+        context,
+        shots,
+        prompts,
+        structuralReview,
+        run.runId,
+        run.taskId,
+        options.signal,
+      );
+      if (repairedPrompts) {
+        await storyArtifactRepository.save(projectId, {
+          meta: repairedPrompts.meta,
+          status: 'validated',
+          data: repairedPrompts.data,
+          warnings: [],
+        }, repairedPrompts.rawResponse);
+        taskStore.addArtifacts(run.taskId, [repairedPrompts.meta.artifactId]);
+        prompts = repairedPrompts;
+        run.artifacts[context.scene.id].prompts = { meta: prompts.meta, data: prompts.data };
+        structuralReview = reviewScenePlan(shots.data, prompts.data);
+      }
       const reviewMeta = {
         ...prompts.meta,
         artifactId: 'art_' + nanoid(),
@@ -134,7 +156,6 @@ export async function planEpisodeShots(projectId: string, episodeIndex: number, 
         sourceHash: await canonicalHash({ shots: shots.data, prompts: prompts.data }),
         createdAt: Date.now(),
       };
-      const structuralReview = reviewScenePlan(shots.data, prompts.data);
       const semanticReview = await reviewPromptSemantics({
         projectId,
         shots: shots.data,

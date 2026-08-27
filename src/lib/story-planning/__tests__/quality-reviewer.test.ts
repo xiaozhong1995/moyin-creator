@@ -60,6 +60,61 @@ describe('quality review', () => {
     ]));
   });
 
+  it('accepts complete Chinese and English natural-language time ranges', () => {
+    const review = reviewScenePlan({ totalDuration: 12, shots: [{ ...shot, duration: 12, needsEndFrame: false }] }, {
+      bundles: [{
+        plannedShotId: 'shot_1', imagePrompt: 'start', imagePromptZh: '首帧',
+        videoPrompt: 'From 0s to 12s, she walks toward the doorway as the camera follows.',
+        videoPromptZh: '从 0 秒到 12 秒，她朝门口走去，镜头跟随。',
+        promptSections: {
+          actionTimeline: [{ range: '从0秒到12秒', action: '她朝门口走去。' }],
+          characterPerformance: '她迟疑迈步。', objectChanges: '门帘被风吹动。', camera: '镜头持续跟随。', audio: '风声与脚步声。',
+        },
+        promptQuality: { dynamicVerbCount: 3, hasCameraMotion: true, hasStateTransition: true, hasAudio: true },
+      }],
+    });
+
+    expect(review.passed).toBe(true);
+  });
+
+  it('keeps mixed timeline formats in the order they appear in the delivered prompt', () => {
+    const review = reviewScenePlan({ totalDuration: 12, shots: [{ ...shot, duration: 12, needsEndFrame: false }] }, {
+      bundles: [{
+        plannedShotId: 'shot_1', imagePrompt: 'start', imagePromptZh: '首帧',
+        videoPrompt: '0-4s she approaches; From 4s to 8s she reaches the doorway; 8-12s she pauses as the camera settles.',
+        videoPromptZh: '0-4 秒她走近；从 4 秒到 8 秒她抵达门口；8-12 秒她停下，镜头随之稳定。',
+        promptSections: {
+          actionTimeline: [{ range: '0-12s', action: '她走近门口后停下。' }],
+          characterPerformance: '她走近后停下。', objectChanges: '门帘微动。', camera: '镜头持续跟随。', audio: '脚步与风声。',
+        },
+        promptQuality: { dynamicVerbCount: 3, hasCameraMotion: true, hasStateTransition: true, hasAudio: true },
+      }],
+    });
+
+    expect(review.passed).toBe(true);
+  });
+
+  it('accepts ranges that repeat the time unit at both endpoints', () => {
+    const review = reviewScenePlan({ totalDuration: 12, shots: [{ ...shot, duration: 12, needsEndFrame: false }] }, {
+      bundles: [{
+        plannedShotId: 'shot_1', imagePrompt: 'start', imagePromptZh: '首帧',
+        videoPrompt: '0s-4s she approaches; 4s-8s she reaches the doorway; 8s-12s she pauses.',
+        videoPromptZh: '0秒-4秒她走近；4秒-8秒她抵达门口；8秒-12秒她停下。',
+        promptSections: {
+          actionTimeline: [
+            { range: '0s-4s', action: '她走近。' },
+            { range: '4s-8s', action: '她抵达门口。' },
+            { range: '8s-12s', action: '她停下。' },
+          ],
+          characterPerformance: '她走近后停下。', objectChanges: '门帘微动。', camera: '镜头持续跟随。', audio: '脚步与风声。',
+        },
+        promptQuality: { dynamicVerbCount: 3, hasCameraMotion: true, hasStateTransition: true, hasAudio: true },
+      }],
+    });
+
+    expect(review.passed).toBe(true);
+  });
+
   it('blocks delivered prompts whose displayed time ranges do not continuously cover the shot', () => {
     const review = reviewScenePlan({ totalDuration: 12, shots: [{ ...shot, duration: 12, needsEndFrame: false }] }, {
       bundles: [{

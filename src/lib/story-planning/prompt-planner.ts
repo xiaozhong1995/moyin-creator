@@ -3,7 +3,14 @@ import { canonicalHash } from './hash';
 import { createArtifactMeta } from './metadata';
 import { getPlanningSkill } from '@/lib/skills/builtin';
 import { callStructured } from './structured-call';
-import { PromptBundleSetSchema, assertNonEmptyPlanningItems, type PromptBundleSet, type ShotPlan } from './contracts';
+import {
+  PromptBundleSetSchema,
+  assertNonEmptyPlanningItems,
+  type ArtifactMeta,
+  type PromptBundleSet,
+  type QualityReview,
+  type ShotPlan,
+} from './contracts';
 import type { PlanningSceneInput } from './types';
 
 const MAX_SHOTS_PER_PROMPT_REQUEST = 2;
@@ -12,6 +19,19 @@ const VIDEO_PROMPT_QUALITY_INSTRUCTIONS = `
 videoPromptZh 和 videoPrompt 必须直接写出从 0 秒连续覆盖到镜头结束的时间线。由你根据动作复杂度决定使用一个持续时间段还是多个自然演进阶段；长镜头绝不能为了凑段数机械均分。多个阶段必须是同一动作的自然发展，不能跳切、换地点或新增剧情。
 直接交付的 videoPromptZh 和 videoPrompt 都必须清楚写入与镜头相称的可见动态（人物、道具/环境、镜头/焦点按创作需要选择）和声音设计；不存在人物或可辨识声音时，要明确写“无人”或“无可辨识声音”。promptSections 仅用于说明，不能替代成片提示词。音频需要与画面节奏匹配。
 promptQuality 只能如实汇总上面的内容，不能替代实际提示词。`;
+
+const TIMELINE_REPAIR_ISSUE_CODES = new Set([
+  'VIDEO_PROMPT_TIMELINE_INVALID',
+  'VIDEO_PROMPT_TIMELINE_INCOMPLETE',
+  'VIDEO_PROMPT_RENDERED_TIMELINE_INVALID',
+  'VIDEO_PROMPT_RENDERED_TIMELINE_INCOMPLETE',
+]);
+
+export interface PromptPlanningResult {
+  meta: ArtifactMeta;
+  data: PromptBundleSet;
+  rawResponse: string;
+}
 
 export function splitShotsForPromptPlanning<T>(shots: T[], maxShots = MAX_SHOTS_PER_PROMPT_REQUEST): T[][] {
   if (!Number.isInteger(maxShots) || maxShots < 1) {
@@ -106,4 +126,93 @@ export async function planScenePrompts(
   }
 
   return { meta, data: { bundles }, rawResponse: rawResponses.join('\n\n') };
+}
+
+export async function repairScenePromptTimelines(
+  input: PlanningSceneInput,
+  shots: { meta: { artifactId: string }; data: ShotPlan },
+  prompts: { meta: { artifactId: string }; data: PromptBundleSet },
+  review: QualityReview,
+  runId: string,
+  taskId: string,
+  signal?: AbortSignal,
+): Promise<PromptPlanningResult | undefined> {
+  const affectedShotIds = [...new Set(review.issues
+    .filter(issue => issue.severity === 'error'
+      && TIMELINE_REPAIR_ISSUE_CODES.has(issue.code)
+      && typeof issue.plannedShotId === 'string')
+    .map(issue => issue.plannedShotId!))];
+  if (affectedShotIds.length === 0) return undefined;
+
+  const affectedShots = shots.data.shots.filter(shot => affectedShotIds.includes(shot.id));
+  if (affectedShots.length !== affectedShotIds.length) return undefined;
+
+  const skill = await getPlanningSkill('video_prompt_writing', input.projectId);
+  const payload = {
+    scene: input.scene,
+    rawContent: input.rawScene.content,
+    shots: { ...shots.data, shots: affectedShots },
+    currentPromptBundles: prompts.data.bundles.filter(bundle => affectedShotIds.includes(bundle.plannedShotId)),
+    timelineIssues: review.issues.filter(issue => affectedShotIds.includes(issue.plannedShotId || '')),
+    timelineRequirements: affectedShots.map(shot => ({
+      plannedShotId: shot.id,
+      requiredStart: 0,
+      requiredEnd: shot.duration,
+      requiredFormat: `0s-${shot.duration}s`,
+    })),
+    memory: input.memory.text,
+  };
+  const meta = createArtifactMeta({
+    artifactId: 'art_' + nanoid(),
+    artifactType: 'prompt-bundle',
+    runId,
+    taskId,
+    projectId: input.projectId,
+    episodeIndex: input.episodeIndex,
+    sceneId: input.scene.id,
+    sourceHash: await canonicalHash(payload),
+    parentArtifactIds: [shots.meta.artifactId, prompts.meta.artifactId],
+    skillRefs: [{ id: skill.id, version: skill.version, contentHash: skill.contentHash }],
+  });
+  const replacements: PromptBundleSet['bundles'] = [];
+  const rawResponses: string[] = [];
+  const batches = splitShotsForPromptPlanning(affectedShots);
+
+  for (let batchIndex = 0; batchIndex < batches.length; batchIndex += 1) {
+    if (signal?.aborted) throw new DOMException('任务已取消', 'AbortError');
+    const batchShots = batches[batchIndex];
+    const batchPayload = {
+      ...payload,
+      shots: { ...shots.data, shots: batchShots },
+      currentPromptBundles: payload.currentPromptBundles.filter(bundle => batchShots.some(shot => shot.id === bundle.plannedShotId)),
+      timelineIssues: payload.timelineIssues.filter(issue => batchShots.some(shot => shot.id === issue.plannedShotId)),
+      timelineRequirements: payload.timelineRequirements.filter(requirement => batchShots.some(shot => shot.id === requirement.plannedShotId)),
+      batch: { index: batchIndex + 1, total: batches.length },
+    };
+    const batchMeta = createArtifactMeta({
+      ...meta,
+      artifactId: `${meta.artifactId}_b${batchIndex + 1}`,
+      sourceHash: await canonicalHash(batchPayload),
+    });
+    const result = await callStructured<PromptBundleSet>({
+      systemPrompt: `${skill.content}\n${VIDEO_PROMPT_QUALITY_INSTRUCTIONS}\n当前候选 videoPromptZh/videoPrompt 未通过时间线质量检查。仅为本批指定镜头重写完整 PromptBundle；timelineRequirements 是逐镜不可变约束：每个镜头的 promptSections.actionTimeline、videoPromptZh 和 videoPrompt 都必须从 requiredStart 连续覆盖到 requiredEnd，最后一个时间段必须精确结束于 requiredEnd。使用 requiredFormat 的简明格式（需要多段时确保相邻段首尾相接），并修正 timelineIssues 指出的缺陷。不要更改未请求镜头，也不要省略任何 PromptBundle 字段。Return an ArtifactEnvelope with data matching prompt-bundle.`,
+      userPrompt: JSON.stringify({ meta: batchMeta, payload: batchPayload }),
+      schema: PromptBundleSetSchema,
+      metadata: batchMeta,
+      options: { maxTokens: 10000 },
+      signal,
+    });
+    assertPromptBundleCoverage(batchShots.map(shot => shot.id), result.data.bundles, batchIndex + 1);
+    replacements.push(...result.data.bundles);
+    rawResponses.push(result.rawResponse);
+  }
+
+  const replacementByShotId = new Map(replacements.map(bundle => [bundle.plannedShotId, bundle]));
+  return {
+    meta,
+    data: {
+      bundles: prompts.data.bundles.map(bundle => replacementByShotId.get(bundle.plannedShotId) || bundle),
+    },
+    rawResponse: rawResponses.join('\n\n'),
+  };
 }
