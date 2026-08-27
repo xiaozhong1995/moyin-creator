@@ -20,6 +20,30 @@ export interface StructuredCallResult<T> {
 
 export const DEFAULT_STRUCTURED_MAX_TOKENS = 10000;
 
+interface StructuredValidationIssue {
+  path: PropertyKey[];
+  code: string;
+  message: string;
+  expected?: unknown;
+  received?: unknown;
+}
+
+export class StructuredOutputError extends Error {
+  constructor(
+    readonly artifactType: ArtifactType,
+    readonly initialIssues: StructuredValidationIssue[],
+    readonly repairIssues: StructuredValidationIssue[],
+  ) {
+    const issue = repairIssues[0] || initialIssues[0];
+    const field = issue?.path.at(-1);
+    const artifactName = artifactType === 'prompt-bundle' ? '动态提示词' : 'AI 规划结果';
+    const fieldName = typeof field === 'string' ? field : '返回数据';
+    const requirement = issue?.expected === 'string' ? '必须为文本' : '格式不正确';
+    super(`${artifactName}格式无效：${fieldName} ${requirement}。系统已自动修复一次，请重试。`);
+    this.name = 'StructuredOutputError';
+  }
+}
+
 function metadataMismatches(actual: ArtifactMeta, expected: ArtifactMeta): string[] {
   const fields: Array<keyof ArtifactMeta> = [
     'schemaVersion', 'artifactId', 'artifactType', 'runId', 'taskId', 'projectId', 'sourceHash',
@@ -27,10 +51,44 @@ function metadataMismatches(actual: ArtifactMeta, expected: ArtifactMeta): strin
   return fields.filter(field => JSON.stringify(actual[field]) !== JSON.stringify(expected[field]));
 }
 
-function buildRepairPrompt(raw: string): string {
+function validationIssues(error: unknown): StructuredValidationIssue[] {
+  if (error instanceof z.ZodError) {
+    return error.issues.map(issue => ({
+      path: issue.path,
+      code: issue.code,
+      message: issue.message,
+      ...('expected' in issue ? { expected: issue.expected } : {}),
+      ...('received' in issue ? { received: issue.received } : {}),
+    }));
+  }
+  return [{
+    path: [],
+    code: 'invalid_response',
+    message: error instanceof Error ? error.message : 'Invalid response',
+  }];
+}
+
+function formatIssuePath(path: PropertyKey[]): string {
+  return path.reduce<string>((result, segment) => (
+    typeof segment === 'number' ? `${result}[${segment}]` : result ? `${result}.${segment}` : String(segment)
+  ), 'data');
+}
+
+function formatValidationIssues(error: unknown): string {
+  return validationIssues(error).map(issue => {
+    const expected = issue.expected === undefined ? '' : `; expected ${String(issue.expected)}`;
+    const received = issue.received === undefined ? '' : `; received ${String(issue.received)}`;
+    return `- ${formatIssuePath(issue.path)}: ${issue.message}${expected}${received}`;
+  }).join('\n');
+}
+
+function buildRepairPrompt(raw: string, error: unknown): string {
   return [
-    'Repair the following model output into one valid JSON object.',
-    'Do not add facts. Do not change values. Return JSON only.',
+    'Repair the following model output into one valid JSON object matching the requested artifact contract.',
+    'Do not invent story facts. You may change a value representation when needed to meet the schema, including flattening a structured text value into a plain string.',
+    'Validation problems:',
+    formatValidationIssues(error),
+    'Return JSON only.',
     raw,
   ].join('\n\n');
 }
@@ -96,19 +154,29 @@ export async function callStructured<T>(input: StructuredCallInput<T>): Promise<
   let parsed: ArtifactEnvelope;
   let repaired = false;
   let data: T;
+  let initialError: unknown;
   try {
     parsed = parseArtifactResponse(rawResponse);
     data = input.schema.parse(parsed.data);
-  } catch {
+  } catch (error) {
+    initialError = error;
     repaired = true;
     const repairedResponse = await withAbort(callFeatureAPI(
       'script_analysis',
       buildStructuredSystemPrompt('You are a strict JSON repair utility. Return only the requested JSON object.', input.metadata.artifactType),
-      buildRepairPrompt(rawResponse),
+      buildRepairPrompt(rawResponse, initialError),
       { ...input.options, temperature: 0, disableThinking: true, jsonMode: true },
     ));
-    parsed = parseArtifactResponse(repairedResponse);
-    data = input.schema.parse(parsed.data);
+    try {
+      parsed = parseArtifactResponse(repairedResponse);
+      data = input.schema.parse(parsed.data);
+    } catch (repairError) {
+      throw new StructuredOutputError(
+        input.metadata.artifactType,
+        validationIssues(initialError),
+        validationIssues(repairError),
+      );
+    }
   }
 
   const mismatches = metadataMismatches(parsed.meta, input.metadata);
