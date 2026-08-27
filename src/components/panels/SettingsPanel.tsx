@@ -76,6 +76,7 @@ import {
   RefreshCw,
   Upload,
   ExternalLink,
+  FileCode2,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { toast } from "sonner";
@@ -83,6 +84,7 @@ import { uploadToImageHost } from "@/lib/image-host";
 import { UpdateDialog } from "@/components/UpdateDialog";
 import type { AvailableUpdateInfo } from "@/types/update";
 import packageJson from "../../../package.json";
+import { SkillManager } from "@/components/SkillManager";
 
 // Platform icon mapping
 const PLATFORM_ICONS: Record<string, React.ReactNode> = {
@@ -688,6 +690,13 @@ export function SettingsPanel() {
             >
               <HardDrive className="h-4 w-4 mr-2" />
               存储
+            </TabsTrigger>
+            <TabsTrigger 
+              value="skills" 
+              className="data-[state=active]:bg-transparent data-[state=active]:shadow-none data-[state=active]:border-b-2 data-[state=active]:border-primary rounded-none px-4 h-12"
+            >
+              <FileCode2 className="h-4 w-4 mr-2" />
+              Skills
             </TabsTrigger>
           </TabsList>
         </div>
@@ -1588,6 +1597,9 @@ export function SettingsPanel() {
               </div>
             </div>
           </ScrollArea>
+        </TabsContent>
+        <TabsContent value="skills" className="flex-1 overflow-hidden mt-0">
+          <SkillManager />
         </TabsContent>
       </Tabs>
 

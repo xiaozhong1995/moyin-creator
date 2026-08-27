@@ -22,6 +22,7 @@ import {
 import { useProjectStore } from "@/stores/project-store";
 import { useAPIConfigStore } from "@/stores/api-config-store";
 import { getFeatureConfig, getFeatureNotConfiguredMessage } from "@/lib/ai/feature-router";
+import type { BatchDiagnostic } from "@/lib/ai/batch-processor";
 import { useCharacterLibraryStore } from "@/stores/character-library-store";
 import { useMediaPanelStore } from "@/stores/media-panel-store";
 import { parseScript, generateShotList, generateScriptFromIdea } from "@/lib/script/script-parser";
@@ -37,6 +38,10 @@ import {
   generateEpisodeSynopses,
   getMissingSynopsisEpisodes,
 } from "@/lib/script/full-script-service";
+import { applyEpisodeShotPlan, planEpisodeShots } from "@/lib/story-planning/orchestration";
+import type { ShotPlanningRun } from "@/lib/story-planning/types";
+import { analyzeApprovedEpisodeViewpoints } from "@/lib/script/approved-shot-viewpoints";
+import { repairEpisodeSceneAssignments } from "@/lib/script/scene-episode-assignment";
 import {
   analyzeCharacterStages,
   convertStagesToVariations,
@@ -70,7 +75,34 @@ import { DEFAULT_CINEMATOGRAPHY_PROFILE_ID } from "@/lib/constants/cinematograph
 import { ScriptInput } from "./script-input";
 import { EpisodeTree } from "./episode-tree";
 import { PropertyPanel } from "./property-panel";
-import { FileText } from "lucide-react";
+import { BookOpen, Brain, FileText } from "lucide-react";
+import { NovelWorkspace } from "./novel-workspace";
+import { MemoryWorkspace } from "./memory-workspace";
+import { ShotPlanPreviewDialog } from "./shot-plan-preview-dialog";
+import { useStoryPlanningStore } from "@/stores/story-planning-store";
+
+function formatSynopsisDiagnostics(diagnostics?: BatchDiagnostic[]): string {
+  if (!diagnostics || diagnostics.length === 0) return '';
+
+  const stageLabels: Record<BatchDiagnostic['stage'], string> = {
+    'provider-call': '供应商调用失败',
+    'response-parse': '响应解析失败',
+    'empty-result': '模型未返回可用结果',
+    'token-budget': 'Token 预算不足',
+  };
+
+  return diagnostics.slice(0, 2).map(diagnostic => {
+    const items = diagnostic.itemLabels.length > 0
+      ? diagnostic.itemLabels.join('、')
+      : `第 ${diagnostic.batchIndex + 1} 批`;
+    const preview = diagnostic.responsePreview
+      ?.replace(/\s+/g, ' ')
+      .slice(0, 240);
+    return `${items}：${stageLabels[diagnostic.stage]}（${diagnostic.code}，重试${Math.max(0, diagnostic.attempts - 1)}次）` +
+      `${diagnostic.message ? `，${diagnostic.message}` : ''}` +
+      `${preview ? `；响应摘要：${preview}` : ''}`;
+  }).join(' | ');
+}
 import { toast } from "sonner";
 import { getStyleTokens, DEFAULT_STYLE_ID } from "@/lib/constants/visual-styles";
 import {
@@ -89,6 +121,14 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
+import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "@/components/ui/dialog";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 
 export function ScriptView() {
   const { activeProjectId } = useProjectStore();
@@ -145,6 +185,10 @@ export function ScriptView() {
   const [selectedItemType, setSelectedItemType] = useState<
     "character" | "scene" | "shot" | "episode" | null
   >(null);
+  const [previewRun, setPreviewRun] = useState<ShotPlanningRun | null>(null);
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const planningMode = useStoryPlanningStore(state => state.mode);
+  const setPlanningMode = useStoryPlanningStore(state => state.setMode);
   
   // 完整剧本导入状态
   const [importError, setImportError] = useState<string | undefined>();
@@ -439,20 +483,37 @@ export function ScriptView() {
     }
     
     try {
+      if (featureConfig && planningMode !== 'legacy') {
+        toast.info(`正在规划第 ${episodeIndex} 集的节拍、分镜和动态提示词...`);
+        const run = await planEpisodeShots(projectId, episodeIndex, message => console.log(`[StoryPlanning] ${message}`));
+        const reviewSummary = run.review
+          ? `质量评分 ${run.review.score}，${run.review.issues.length} 项问题。`
+          : '未取得质量检查结果。';
+        if (!run.canApply) {
+          toast.error(`AI 分镜未通过质量检查：${reviewSummary}`);
+          return { shots: [], viewpointAnalyzed: false, viewpointSkippedReason: 'AI 分镜质量检查未通过', pendingApproval: false };
+        }
+        setPreviewRun(run);
+        setPreviewOpen(true);
+        toast.info(`第 ${episodeIndex} 集 AI 分镜预览已就绪：${reviewSummary}`);
+        return { shots: [], viewpointAnalyzed: false, viewpointSkippedReason: '等待用户审批 AI 分镜', pendingApproval: true };
+      }
+
       toast.info(`正在为第 ${episodeIndex} 集生成分镜...`);
       setViewpointAnalysisStatus('analyzing');
       
-      const apiKey = featureConfig?.allApiKeys?.join(',') || '';
+      const legacyFeatureConfig = getFeatureConfig('script_analysis');
+      const apiKey = legacyFeatureConfig?.allApiKeys?.join(',') || '';
       // 使用配置的 provider，不再硬编码
-      const provider = (featureConfig?.platform === 'zhipu' ? 'zhipu' : 'openai') as string;
+      const provider = (legacyFeatureConfig?.platform === 'zhipu' ? 'zhipu' : 'openai') as string;
       
       console.log('[handleGenerateEpisodeShots] apiKey length:', apiKey.length);
-      console.log('[handleGenerateEpisodeShots] provider:', provider, '(from config:', featureConfig?.platform, ')');
+      console.log('[handleGenerateEpisodeShots] provider:', provider, '(from config:', legacyFeatureConfig?.platform, ')');
       
       const options = {
         apiKey,
         provider,
-        baseUrl: featureConfig?.baseUrl,
+        baseUrl: legacyFeatureConfig?.baseUrl,
         styleId,
         targetDuration,
         promptLanguage,
@@ -479,9 +540,39 @@ export function ScriptView() {
       console.error("[ScriptView] Episode shot generation failed:", err);
       toast.error(`分镜生成失败: ${err.message}`);
       setViewpointAnalysisStatus('error');
-      return { shots: [], viewpointAnalyzed: false, viewpointSkippedReason: err.message };
+      return { shots: [], viewpointAnalyzed: false, viewpointSkippedReason: err.message, pendingApproval: false };
     }
-  }, [projectId, styleId, targetDuration, promptLanguage]);
+  }, [projectId, styleId, targetDuration, promptLanguage, planningMode]);
+
+  const handleApproveShotPlan = useCallback(async (note: string) => {
+    if (!previewRun) return;
+    try {
+      const applied = applyEpisodeShotPlan(projectId, previewRun.runId, {
+        runId: previewRun.runId,
+        approvedBy: 'user',
+        approvedAt: Date.now(),
+        projectVersion: previewRun.projectVersion,
+        sourceHash: previewRun.sourceHash,
+        note: note || undefined,
+      });
+      setViewpointAnalysisStatus('analyzing');
+      try {
+        await analyzeApprovedEpisodeViewpoints(projectId, applied.episodeIndex);
+        setViewpointAnalysisStatus('completed');
+      } catch (viewpointError) {
+        const message = viewpointError instanceof Error ? viewpointError.message : '场景视角分析失败';
+        setViewpointAnalysisStatus('error');
+        toast.warning(`分镜已应用，但场景视角分析失败：${message}`);
+      }
+      setPreviewOpen(false);
+      setPreviewRun(applied);
+      toast.success(`第 ${applied.episodeIndex} 集 AI 分镜已应用，共 ${applied.previewShots.length} 个镜头`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '应用 AI 分镜失败';
+      toast.error(message);
+      throw error;
+    }
+  }, [previewRun, projectId, setViewpointAnalysisStatus]);
 
   // 完整剧本导入
   const handleImportFullScript = useCallback(async (text: string) => {
@@ -561,6 +652,10 @@ export function ScriptView() {
             setSynopsisStatus('completed');
             setMissingSynopsisCount(0);
             toast.success(`已为 ${synopsisResult.generatedCount} 集生成大纲`);
+          } else {
+            setSynopsisStatus('error');
+            const diagnosticText = formatSynopsisDiagnostics(synopsisResult.diagnostics);
+            toast.error(`大纲生成失败: ${synopsisResult.error || '未生成任何结果'}${diagnosticText ? `；${diagnosticText}` : ''}`);
           }
         } catch (e) {
           console.error('[ScriptView] Auto synopsis generation failed:', e);
@@ -569,7 +664,7 @@ export function ScriptView() {
       }
       
       // 4. 生成（第1集分镜）——此时元数据与大纲已就绪
-      let viewpointResult: { viewpointAnalyzed: boolean; viewpointSkippedReason?: string } | null = null;
+      let viewpointResult: { viewpointAnalyzed: boolean; viewpointSkippedReason?: string; pendingApproval?: boolean } | null = null;
       if (result.episodes.length > 0) {
         toast.info("正在自动生成第1集分镜...");
         await new Promise(resolve => setTimeout(resolve, 500));
@@ -579,6 +674,10 @@ export function ScriptView() {
       // 5. 校准（角色）
       if (hasAI && rawCharacterCount > 0 && result.scriptData && result.projectBackground) {
         // 强制工作流：AI 视角分析未执行，不进入角色校准
+        if (viewpointResult?.pendingApproval) {
+          toast.info('第 1 集 AI 分镜正在等待审批，后续自动校准将在审批后由用户手动启动。');
+          return;
+        }
         if (!viewpointResult?.viewpointAnalyzed) {
           toast.error(`AI 视角分析未执行，已阻止角色校准：${viewpointResult?.viewpointSkippedReason || '未知原因'}`);
           return;
@@ -666,11 +765,23 @@ export function ScriptView() {
     }
     
     try {
+      if (featureConfig) {
+        toast.info(`正在为全部 ${episodeRawScripts.length} 集创建 AI 分镜预览...`);
+        let ready = 0;
+        for (const episode of episodeRawScripts) {
+          const run = await planEpisodeShots(projectId, episode.episodeIndex);
+          if (run.canApply) ready++;
+        }
+        toast.success(`已完成 ${episodeRawScripts.length} 集 AI 分镜预览，其中 ${ready} 集通过质量检查。请逐集确认后再写入。`);
+        return;
+      }
+
       toast.info(`正在为全部 ${episodeRawScripts.length} 集生成分镜...（可能需要较长时间）`);
+      const legacyFeatureConfig = getFeatureConfig('script_analysis');
       
       const options = {
-        apiKey: featureConfig?.allApiKeys.join(',') || '',
-        provider: (featureConfig?.platform === 'zhipu' ? 'zhipu' : 'openai') as string,
+        apiKey: legacyFeatureConfig?.allApiKeys.join(',') || '',
+        provider: (legacyFeatureConfig?.platform === 'zhipu' ? 'zhipu' : 'openai') as string,
         styleId,
         targetDuration,
         promptLanguage,
@@ -690,7 +801,7 @@ export function ScriptView() {
       console.error("[ScriptView] All episodes shot generation failed:", err);
       toast.error(`分镜生成失败: ${err.message}`);
     }
-  }, [projectId, styleId, targetDuration, promptLanguage, episodeRawScripts.length]);
+  }, [projectId, styleId, targetDuration, promptLanguage, episodeRawScripts]);
 
   // 计算缺失标题和大纲的集数
   useEffect(() => {
@@ -951,7 +1062,9 @@ export function ScriptView() {
         setMissingSynopsisCount(0);
         toast.success(`大纲生成完成！已为 ${result.generatedCount} 集生成大纲`);
       } else {
-        throw new Error(result.error || '大纲生成失败');
+        setSynopsisStatus('error');
+        const diagnosticText = formatSynopsisDiagnostics(result.diagnostics);
+        toast.error(`大纲生成失败: ${result.error || '未生成任何结果'}${diagnosticText ? `；${diagnosticText}` : ''}`);
       }
     } catch (error) {
       const err = error as Error;
@@ -1430,7 +1543,7 @@ export function ScriptView() {
         }];
       }
 
-      setScriptData(projectId, result);
+      setScriptData(projectId, repairEpisodeSceneAssignments(result));
       setParseStatus(projectId, "ready");
       toast.success(
         `解析完成: ${result.characters.length} 角色, ${result.scenes.length} 场景`
@@ -2040,6 +2153,9 @@ export function ScriptView() {
           provider: featureConfig.platform as string,
           baseUrl: featureConfig.baseUrl,
           promptLanguage,
+          onProgress: (current, total, message) => {
+            console.log(`[ScriptView] 场景校准 ${current}/${total}: ${message}`);
+          },
         }
       );
       
@@ -2079,10 +2195,11 @@ export function ScriptView() {
       
       // 更新 scriptData（不需要更新 episodes 和 shots，因为 sceneId 不变）
       if (scriptData) {
-        setScriptData(projectId, {
+        const repairedScriptData = repairEpisodeSceneAssignments({
           ...scriptData,
           scenes: newScenes,
         });
+        setScriptData(projectId, repairedScriptData);
       }
       
       setSceneCalibrationStatus('completed');
@@ -2151,6 +2268,9 @@ export function ScriptView() {
           provider: featureConfig.platform as string,
           baseUrl: featureConfig.baseUrl,
           promptLanguage,
+          onProgress: (current, total, message) => {
+            console.log(`[ScriptView] 第${episodeIndex}集场景校准 ${current}/${total}: ${message}`);
+          },
         }
       );
       
@@ -2163,10 +2283,11 @@ export function ScriptView() {
       const mergedScenes = [...otherScenes, ...newCalibratedScenes];
       
       if (scriptData) {
-        setScriptData(projectId, {
+        const repairedScriptData = repairEpisodeSceneAssignments({
           ...scriptData,
           scenes: mergedScenes,
         });
+        setScriptData(projectId, repairedScriptData);
       }
       
       setSceneCalibrationStatus('completed');
@@ -2359,6 +2480,36 @@ export function ScriptView() {
               ? `${scriptData.title}`
               : ""}
           </span>
+          <Select value={planningMode} onValueChange={value => setPlanningMode(value as typeof planningMode)}>
+            <SelectTrigger className="h-7 w-28 text-xs"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="ai-plan-with-review">AI 规划</SelectItem>
+              <SelectItem value="ai-plan">AI 草案</SelectItem>
+              <SelectItem value="legacy">规则 fallback</SelectItem>
+            </SelectContent>
+          </Select>
+          <Dialog>
+            <DialogTrigger asChild>
+              <button className="inline-flex h-7 items-center gap-1 border px-2 text-xs hover:bg-muted" title="小说与章节">
+                <BookOpen className="h-3.5 w-3.5" />小说
+              </button>
+            </DialogTrigger>
+            <DialogContent className="flex h-[78vh] max-w-3xl flex-col">
+              <DialogHeader><DialogTitle>小说、章节与事件</DialogTitle></DialogHeader>
+              <NovelWorkspace projectId={projectId} />
+            </DialogContent>
+          </Dialog>
+          <Dialog>
+            <DialogTrigger asChild>
+              <button className="inline-flex h-7 items-center gap-1 border px-2 text-xs hover:bg-muted" title="项目 AI 记忆">
+                <Brain className="h-3.5 w-3.5" />记忆
+              </button>
+            </DialogTrigger>
+            <DialogContent className="flex h-[72vh] max-w-2xl flex-col">
+              <DialogHeader><DialogTitle>项目结构化记忆</DialogTitle></DialogHeader>
+              <MemoryWorkspace projectId={projectId} />
+            </DialogContent>
+          </Dialog>
         </div>
       </div>
 
@@ -2497,6 +2648,14 @@ export function ScriptView() {
           />
         </ResizablePanel>
       </ResizablePanelGroup>
+
+      <ShotPlanPreviewDialog
+        open={previewOpen}
+        run={previewRun}
+        existingShotCount={previewRun ? shots.filter(shot => shot.episodeId === scriptData?.episodes.find(episode => episode.index === previewRun.episodeIndex)?.id).length : 0}
+        onOpenChange={setPreviewOpen}
+        onApprove={handleApproveShotPlan}
+      />
 
       {/* 结构补全覆盖确认弹窗 */}
       <AlertDialog open={structureOverwriteConfirmOpen} onOpenChange={setStructureOverwriteConfirmOpen}>

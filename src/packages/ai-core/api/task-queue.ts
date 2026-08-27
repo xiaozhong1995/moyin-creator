@@ -12,10 +12,12 @@ export interface TaskItem<T = unknown> {
   sceneId?: number;
   priority: number;  // Higher = execute first
   payload: T;
-  status: 'queued' | 'running' | 'completed' | 'failed';
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
   retryCount: number;
   maxRetries: number;
   onProgress?: (progress: number) => void;
+  signal?: AbortSignal;
+  onStatusChange?: (event: { taskId: string; type: TaskItem['type']; status: TaskItem['status']; error?: Error }) => void;
   resolve: (result: unknown) => void;
   reject: (error: Error) => void;
   createdAt: number;
@@ -32,6 +34,11 @@ export class TaskQueue {
 
   constructor(getConcurrency: () => number) {
     this.getMaxConcurrency = getConcurrency;
+  }
+
+  private updateStatus(task: TaskItem, status: TaskItem['status'], error?: Error): void {
+    task.status = status;
+    task.onStatusChange?.({ taskId: task.id, type: task.type, status, error });
   }
 
   /**
@@ -56,6 +63,7 @@ export class TaskQueue {
         resolve: resolve as (result: unknown) => void,
         reject,
       };
+      fullTask.onStatusChange?.({ taskId: fullTask.id, type: fullTask.type, status: 'queued' });
 
       // Insert by priority (higher priority first)
       const idx = this.queue.findIndex(t => t.priority < fullTask.priority);
@@ -81,27 +89,43 @@ export class TaskQueue {
 
     const handler = this.handlers.get(task.type);
     if (!handler) {
-      task.status = 'failed';
-      task.reject(new Error(`No handler registered for task type: ${task.type}`));
+      const error = new Error(`No handler registered for task type: ${task.type}`);
+      this.updateStatus(task, 'failed', error);
+      task.reject(error);
+      this.tryExecuteNext();
+      return;
+    }
+
+    if (task.signal?.aborted) {
+      const error = new Error('Task cancelled');
+      this.updateStatus(task, 'cancelled', error);
+      task.reject(error);
+      this.queue = this.queue.filter(item => item !== task);
       this.tryExecuteNext();
       return;
     }
 
     this.running++;
-    task.status = 'running';
+    this.updateStatus(task, 'running');
 
     try {
       const result = await handler(task);
-      task.status = 'completed';
-      task.resolve(result);
+      if (task.signal?.aborted) {
+        const error = new Error('Task cancelled');
+        this.updateStatus(task, 'cancelled', error);
+        task.reject(error);
+      } else {
+        this.updateStatus(task, 'completed');
+        task.resolve(result);
+      }
     } catch (e) {
       const error = e as Error;
       if (task.retryCount < task.maxRetries) {
         task.retryCount++;
-        task.status = 'queued';
+        this.updateStatus(task, 'queued');
         console.warn(`[TaskQueue] Task ${task.id} failed, retrying (${task.retryCount}/${task.maxRetries}):`, error.message);
       } else {
-        task.status = 'failed';
+        this.updateStatus(task, 'failed', error);
         task.reject(error);
       }
     } finally {
@@ -119,8 +143,9 @@ export class TaskQueue {
     this.cancelled = true;
     const pending = this.queue.filter(t => t.status === 'queued');
     for (const task of pending) {
-      task.status = 'failed';
-      task.reject(new Error('Task cancelled'));
+      const error = new Error('Task cancelled');
+      this.updateStatus(task, 'cancelled', error);
+      task.reject(error);
     }
     this.queue = this.queue.filter(t => t.status === 'running');
   }

@@ -14,6 +14,8 @@ import { useScriptStore } from "@/stores/script-store";
 import { useMediaPanelStore, stages } from "@/stores/media-panel-store";
 import { Cloud, CloudOff, Loader2, Check, ChevronRight } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { TaskCenterDialog } from "@/components/TaskCenterDialog";
+import { useTaskCenterStore } from "@/stores/task-center-store";
 
 export type SaveStatus = "saved" | "saving" | "unsaved";
 
@@ -21,6 +23,7 @@ export function ProjectHeader() {
   const { activeProject } = useProjectStore();
   const { activeStage, activeEpisodeIndex, backToSeries } = useMediaPanelStore();
   const scriptStore = useScriptStore();
+  const recoverInterrupted = useTaskCenterStore(state => state.recoverInterrupted);
   
   const [saveStatus, setSaveStatus] = useState<SaveStatus>("saved");
   const saveTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -64,6 +67,10 @@ export function ProjectHeader() {
     };
   }, [projectId, currentUpdatedAt]);
 
+  useEffect(() => {
+    recoverInterrupted();
+  }, [recoverInterrupted]);
+
   // Get current stage info
   const currentStageConfig = stages.find(s => s.id === activeStage);
 
@@ -101,6 +108,7 @@ export function ProjectHeader() {
 
       {/* Right: Save Status */}
       <div className="flex items-center gap-2">
+        <TaskCenterDialog />
         <SaveStatusIndicator status={saveStatus} />
       </div>
     </div>

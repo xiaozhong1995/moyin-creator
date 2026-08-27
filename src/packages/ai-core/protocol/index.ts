@@ -104,6 +104,7 @@ export type WorkerEvent =
   | ScreenplayReadyEvent
   | ScreenplayErrorEvent
   | SceneProgressEvent
+  | MediaTaskSubmittedEvent
   | SceneImageCompletedEvent
   | AllImagesCompletedEvent
   | SceneCompletedEvent
@@ -154,6 +155,17 @@ export interface SceneCompletedEvent {
       height: number;
       mimeType: string;
     };
+  };
+}
+
+export interface MediaTaskSubmittedEvent {
+  type: 'MEDIA_TASK_SUBMITTED';
+  payload: {
+    screenplayId: string;
+    sceneId: number;
+    kind: 'image' | 'video';
+    providerId: string;
+    remoteTaskId: string;
   };
 }
 

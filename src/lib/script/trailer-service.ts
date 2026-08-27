@@ -296,8 +296,8 @@ export function convertShotsToSplitScenes(
     characterIds: [],
     emotionTags: (shot.emotionTags || []) as any,
     shotSize: shot.shotSize as any || null,
-    // Seedance 1.5 Pro 要求 4-12 秒，强制限制范围
-    duration: Math.max(4, Math.min(12, shot.duration || 5)),
+    // Preserve the approved narrative duration. Provider-specific limits belong in the adapter at submission time.
+    duration: shot.duration || 5,
     ambientSound: shot.ambientSound || '',
     soundEffects: [],
     soundEffectText: shot.soundEffect || '',

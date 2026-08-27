@@ -27,7 +27,7 @@ import {
 import { normalizeScriptFormat, analyzeScriptStructureWithAI, applyAIAnalysis, preprocessLineBreaks } from "./script-normalizer";
 import { populateSeriesMetaFromImport } from "./series-meta-sync";
 import { callFeatureAPI } from "@/lib/ai/feature-router";
-import { processBatched } from "@/lib/ai/batch-processor";
+import { processBatched, type BatchDiagnostic } from "@/lib/ai/batch-processor";
 import { useScriptStore } from "@/stores/script-store";
 import { useCharacterLibraryStore } from "@/stores/character-library-store";
 import { useAPIConfigStore } from "@/stores/api-config-store";
@@ -40,7 +40,11 @@ import { getVariationForEpisode } from "./character-stage-analyzer";
 import { analyzeSceneViewpoints, type ViewpointAnalysisOptions } from "./viewpoint-analyzer";
 import { runStaggered } from "@/lib/utils/concurrency";
 import { calibrateShotsMultiStage } from "./shot-calibration-stages";
+import { analyzeSceneSemantics } from "./scene-semantics";
 import { buildSeriesContextSummary } from "./series-meta-sync";
+import { canonicalHash } from "@/lib/story-planning/hash";
+import { planEpisodeShots } from "@/lib/story-planning/orchestration";
+import { getMemoryContext } from "@/lib/memory/memory-context";
 
 export interface ImportResult {
   success: boolean;
@@ -58,12 +62,15 @@ export interface GenerateShotsOptions {
   styleId: string;
   targetDuration: string;
   promptLanguage?: import('@/types/script').PromptLanguage;
+  mode?: 'ai-plan' | 'fallback';
 }
 
 export interface GenerateEpisodeShotsResult {
   shots: Shot[];
   viewpointAnalyzed: boolean;
   viewpointSkippedReason?: string;
+  pendingApproval?: boolean;
+  planningRunId?: string;
 }
 
 /**
@@ -225,19 +232,22 @@ export async function importSingleEpisodeContent(
       const locStart = hasInterior ? 3 : 2;
       let loc = headerParts.slice(locStart).join(' ') || headerParts[headerParts.length - 1] || '未知';
       loc = loc.replace(/\s*(?:人物|角色)[：:].*/g, '').trim();
-
-      let atmosphere = '平静';
-      if (/紧张|危险|冲突|打斗|怒/.test(scene.content)) atmosphere = '紧张';
-      else if (/温馨|幸福|笑|欢/.test(scene.content)) atmosphere = '温馨';
-      else if (/悲伤|哭|痛|泪/.test(scene.content)) atmosphere = '悲伤';
-      else if (/神秘|阴森|黑暗/.test(scene.content)) atmosphere = '神秘';
+      const semantics = analyzeSceneSemantics({
+        header: scene.sceneHeader,
+        location: loc,
+        content: scene.content,
+      });
 
       return {
         id: sceneId,
+        episodeIndex,
         name: `${episodeIndex}-${idx + 1} ${loc}`,
         location: loc,
         time: timeMap[timeOfDay] || 'day',
-        atmosphere,
+        atmosphere: semantics.atmosphere,
+        sourceHeader: scene.sceneHeader,
+        sourceContent: scene.content,
+        semanticTags: semantics.tags,
       };
     });
     const newSceneIds = newScenes.map(s => s.id);
@@ -379,6 +389,16 @@ export async function generateEpisodeShots(
   options: GenerateShotsOptions,
   onProgress?: (message: string) => void
 ): Promise<GenerateEpisodeShotsResult> {
+  if (options.mode === 'ai-plan') {
+    const run = await planEpisodeShots(projectId, episodeIndex, onProgress);
+    return {
+      shots: run.previewShots,
+      viewpointAnalyzed: false,
+      viewpointSkippedReason: 'AI 分镜等待用户审批后才会写入项目',
+      pendingApproval: true,
+      planningRunId: run.runId,
+    };
+  }
   const store = useScriptStore.getState();
   const project = store.projects[projectId];
   
@@ -430,7 +450,7 @@ export async function generateEpisodeShots(
     });
     
     // 生成分镜
-    const newShots = await generateShotsForEpisode(
+    const legacyShots = await generateShotsForEpisode(
       scenesWithContent,
       episodeIndex,
       episode.id,
@@ -439,6 +459,23 @@ export async function generateEpisodeShots(
       onProgress
     );
     
+    // The compatibility generator is only reached by the explicit legacy fallback path.
+    // Preserve that provenance so downstream prompt generation and users can distinguish it.
+    const sourceHash = await canonicalHash(episodeScript.rawContent);
+    const newShots = legacyShots.map((shot, index) => ({
+      ...shot,
+      planning: {
+        runId: `legacy_${Date.now()}`,
+        plannedShotId: `legacy_plan_${episodeIndex}_${index + 1}`,
+        promptArtifactId: 'legacy-fallback',
+        reviewArtifactId: 'legacy-unreviewed',
+        sourceHash,
+        generationMode: 'fallback' as const,
+        reviewStatus: 'unreviewed' as const,
+        appliedAt: Date.now(),
+      },
+    }));
+
     // 更新现有分镜（移除该集旧分镜，添加新分镜）
     const existingShots = project.shots.filter(
       (shot) => shot.episodeId !== episode.id
@@ -1392,6 +1429,7 @@ export async function calibrateEpisodeShots(
     totalEpisodes: project.episodeRawScripts.length,
     currentEpisode: episodeIndex,
     seriesContextSummary,  // 剧级上下文
+    confirmedMemory: getMemoryContext({ projectId, taskType: 'prompt', episodeIndex, tokenBudget: 800 }).text,
   };
   
   // 构建原始场景天气映射（从原始解析的场景中获取 weather）
@@ -2252,6 +2290,88 @@ export interface SynopsisGenerationResult {
   generatedCount: number;
   totalEpisodes: number;
   error?: string;
+  diagnostics?: BatchDiagnostic[];
+}
+
+export interface SynopsisBatchItem {
+  index: number;
+  title: string;
+  contentSummary: string;
+}
+
+export interface SynopsisBatchResult {
+  synopsis: string;
+  keyEvents: string[];
+}
+
+/**
+ * Parse model output without assuming one exact JSON presentation. Models may
+ * add a code fence, a short preamble, or return an episode array instead of
+ * the requested numeric-key object. Only requested batch indices are kept.
+ */
+export function parseSynopsisBatchResponse(
+  raw: string,
+  batch: SynopsisBatchItem[],
+): Map<string, SynopsisBatchResult> {
+  const result = new Map<string, SynopsisBatchResult>();
+  const trimmed = raw.trim();
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
+  const candidate = (fenced?.[1] || trimmed).trim();
+  const objectStart = candidate.indexOf('{');
+  const arrayStart = candidate.indexOf('[');
+  const start = objectStart < 0 ? arrayStart : arrayStart < 0 ? objectStart : Math.min(objectStart, arrayStart);
+  if (start < 0) return result;
+
+  const objectEnd = candidate.lastIndexOf('}');
+  const arrayEnd = candidate.lastIndexOf(']');
+  const end = candidate[start] === '[' ? arrayEnd : objectEnd;
+  if (end < start) return result;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(candidate.slice(start, end + 1));
+  } catch {
+    return result;
+  }
+
+  const requested = new Set(batch.map(item => String(item.index)));
+  const source = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+    ? ((parsed as Record<string, unknown>).synopses ?? (parsed as Record<string, unknown>).episodes ?? parsed)
+    : parsed;
+
+  const normalizeEpisodeKey = (value: string): string => {
+    const match = value.match(/\d+/);
+    return match?.[0] || value.trim();
+  };
+
+  const add = (key: string, value: unknown) => {
+    const normalizedKey = normalizeEpisodeKey(key);
+    if (!requested.has(normalizedKey) || !value || typeof value !== 'object') return;
+    const item = value as Record<string, unknown>;
+    const synopsis = typeof item.synopsis === 'string' ? item.synopsis.trim() : '';
+    if (!synopsis) return;
+    const keyEvents = Array.isArray(item.keyEvents)
+      ? item.keyEvents.filter((event): event is string => typeof event === 'string' && event.trim().length > 0).map(event => event.trim())
+      : [];
+    result.set(normalizedKey, { synopsis, keyEvents });
+  };
+
+  if (Array.isArray(source)) {
+    for (const item of source) {
+      if (!item || typeof item !== 'object') continue;
+      const value = item as Record<string, unknown>;
+      const index = value.episodeIndex ?? value.index ?? value.episode;
+      if (typeof index === 'number' || typeof index === 'string') add(String(index), value);
+    }
+  } else if (source && typeof source === 'object') {
+    const direct = source as Record<string, unknown>;
+    if (typeof direct.synopsis === 'string' && batch.length === 1) {
+      add(String(batch[0].index), direct);
+    } else {
+      for (const [key, value] of Object.entries(direct)) add(key, value);
+    }
+  }
+  return result;
 }
 
 /**
@@ -2294,18 +2414,17 @@ export async function generateEpisodeSynopses(
   const seriesCtx = buildSeriesContextSummary(project.seriesMeta || null);
   
   onProgress?.(0, totalEpisodes, `开始为 ${totalEpisodes} 集生成大纲...`);
-  
+  let diagnostics: BatchDiagnostic[] = [];
+
   try {
     // 准备 batch items
-    type SynopsisItem = { index: number; title: string; contentSummary: string };
-    type SynopsisResult = { synopsis: string; keyEvents: string[] };
-    const items: SynopsisItem[] = episodes.map(ep => ({
+    const items: SynopsisBatchItem[] = episodes.map(ep => ({
       index: ep.episodeIndex,
       title: ep.title,
       contentSummary: extractEpisodeSummary(ep),
     }));
     
-    const { results, failedBatches, totalBatches } = await processBatched<SynopsisItem, SynopsisResult>({
+    const batchResult = await processBatched<SynopsisBatchItem, SynopsisBatchResult>({
       items,
       feature: 'script_analysis',
       buildPrompts: (batch) => {
@@ -2358,26 +2477,26 @@ ${characterBios.slice(0, 800)}
         const user = `请为以下集数生成大纲和关键事件：\n\n${episodeContents}`;
         return { system, user };
       },
-      parseResult: (raw) => {
-        let cleaned = raw.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim();
-        const parsed = JSON.parse(cleaned);
-        const result = new Map<string, SynopsisResult>();
-        if (parsed.synopses) {
-          for (const [key, value] of Object.entries(parsed.synopses)) {
-            const v = value as SynopsisResult;
-            result.set(key, {
-              synopsis: v.synopsis || '',
-              keyEvents: v.keyEvents || [],
-            });
-          }
-        }
-        return result;
+      parseResult: (raw, batch) => parseSynopsisBatchResponse(raw, batch),
+      // 单集实际输出约 600 tokens。理论 maxOutput 很高的模型也不能把整季塞进一批，
+      // 因为 callChatAPI 默认的单次 max_tokens 是有限的。
+      estimateItemOutputTokens: () => 650,
+      maxItemsPerBatch: 4,
+      apiOptions: {
+        temperature: 0.2,
+        maxTokens: 8192,
+        disableThinking: true,
       },
-      estimateItemOutputTokens: () => 200, // 大纲 + keyEvents 约 200 tokens
+      describeItem: item => `第${item.index}集`,
+      onBatchError: diagnostic => {
+        console.warn('[集大纲生成] 批次诊断:', diagnostic);
+      },
       onProgress: (completed, total, message) => {
         onProgress?.(completed, total, `[大纲生成] ${message}`);
       },
     });
+    const { results, failedBatches, totalBatches } = batchResult;
+    diagnostics = batchResult.diagnostics;
     
     // 处理结果
     let generatedCount = 0;
@@ -2396,6 +2515,20 @@ ${characterBios.slice(0, 800)}
     if (failedBatches > 0) {
       console.warn(`[集大纲生成] ${failedBatches}/${totalBatches} 批次失败`);
     }
+
+    if (generatedCount === 0) {
+      const error = failedBatches > 0
+        ? `所有大纲批次均失败（${failedBatches}/${totalBatches}）`
+        : 'AI 未返回任何可用的大纲结果';
+      console.error(`[集大纲生成] ${error}，目标集数=${totalEpisodes}`);
+      return {
+        success: false,
+        generatedCount: 0,
+        totalEpisodes,
+        error,
+        diagnostics,
+      };
+    }
     
     onProgress?.(generatedCount, totalEpisodes, `已生成 ${generatedCount}/${totalEpisodes} 集大纲`);
     
@@ -2408,6 +2541,7 @@ ${characterBios.slice(0, 800)}
       success: true,
       generatedCount,
       totalEpisodes,
+      diagnostics,
     };
   } catch (error) {
     console.error('[generateSynopses] Error:', error);
@@ -2416,6 +2550,7 @@ ${characterBios.slice(0, 800)}
       generatedCount: 0,
       totalEpisodes,
       error: error instanceof Error ? error.message : '大纲生成失败',
+      diagnostics,
     };
   }
 }

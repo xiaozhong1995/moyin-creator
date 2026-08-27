@@ -75,8 +75,11 @@ contextBridge.exposeInMainWorld('storageManager', {
 
 // Electron API for native features
 contextBridge.exposeInMainWorld('electronAPI', {
+  request: (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) =>
+    ipcRenderer.invoke('ai-http-request', { url, init }),
   saveFileDialog: (options: { localPath: string, defaultPath: string, filters: { name: string, extensions: string[] }[] }) =>
     ipcRenderer.invoke('save-file-dialog', options),
+  selectNovelFile: () => ipcRenderer.invoke('novel-select-file'),
 })
 
 contextBridge.exposeInMainWorld('appUpdater', {

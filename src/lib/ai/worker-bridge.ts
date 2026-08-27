@@ -21,6 +21,8 @@ import type {
 import { useMediaStore } from '@/stores/media-store';
 import { useProjectStore } from '@/stores/project-store';
 import { useDirectorStore } from '@/stores/director-store';
+import { createMediaTaskLifecycle, type MediaTaskLifecycle } from '@/lib/tasks/media-task-lifecycle';
+import { registerExternalTaskCancellation } from '@/lib/tasks/task-executor';
 
 type PromiseCallbacks = {
   resolve: (value: unknown) => void;
@@ -34,6 +36,8 @@ export class AIWorkerBridge {
   private isReady = false;
   private readyPromise: Promise<void>;
   private readyResolve: (() => void) | null = null;
+  private mediaTasks: Map<string, Partial<Record<'image' | 'video', Promise<MediaTaskLifecycle>>>> = new Map();
+  private mediaTaskCleanups: Map<string, () => void> = new Map();
 
   constructor() {
     this.readyPromise = new Promise((resolve) => {
@@ -161,6 +165,7 @@ export class AIWorkerBridge {
     characterBible?: string,
     characterReferenceImages?: string[]
   ): void {
+    this.prepareMediaTasks(screenplayId, [scene], ['image', 'video']);
     this.sendCommand({
       type: 'EXECUTE_SCENE',
       payload: {
@@ -177,6 +182,7 @@ export class AIWorkerBridge {
    * Execute entire screenplay (images + videos)
    */
   executeScreenplay(screenplay: AIScreenplay, config: GenerationConfig): void {
+    this.prepareMediaTasks(screenplay.id, screenplay.scenes, ['image', 'video']);
     this.sendCommand({
       type: 'EXECUTE_SCREENPLAY',
       payload: { screenplay, config },
@@ -188,6 +194,7 @@ export class AIWorkerBridge {
    * Generates images for all scenes without videos
    */
   executeScreenplayImages(screenplay: AIScreenplay, config: GenerationConfig): void {
+    this.prepareMediaTasks(screenplay.id, screenplay.scenes, ['image']);
     this.sendCommand({
       type: 'EXECUTE_SCREENPLAY_IMAGES',
       payload: { screenplay, config },
@@ -199,6 +206,7 @@ export class AIWorkerBridge {
    * Generates videos from existing scene images
    */
   executeScreenplayVideos(screenplay: AIScreenplay, config: GenerationConfig): void {
+    this.prepareMediaTasks(screenplay.id, screenplay.scenes, ['video']);
     this.sendCommand({
       type: 'EXECUTE_SCREENPLAY_VIDEOS',
       payload: { screenplay, config },
@@ -280,11 +288,17 @@ export class AIWorkerBridge {
         break;
 
       case 'SCENE_PROGRESS':
+        void this.handleMediaProgress(event.payload);
         this.eventHandlers.SCENE_PROGRESS?.(event.payload);
+        break;
+
+      case 'MEDIA_TASK_SUBMITTED':
+        void this.handleMediaSubmitted(event.payload);
         break;
 
       case 'SCENE_IMAGE_COMPLETED':
         // Image-only completion (Step 1 of two-step flow)
+        void this.completeMediaTask(event.payload.screenplayId, event.payload.sceneId, 'image');
         this.eventHandlers.SCENE_IMAGE_COMPLETED?.(event.payload);
         break;
 
@@ -295,12 +309,14 @@ export class AIWorkerBridge {
 
       case 'SCENE_COMPLETED':
         // Inject completed scene into media store and replace ghost
+        void this.completeMediaTask(event.payload.screenplayId, event.payload.sceneId, 'video');
         this.handleSceneCompleted(event.payload);
         this.eventHandlers.SCENE_COMPLETED?.(event.payload);
         break;
 
       case 'SCENE_FAILED':
         // Update ghost status to failed
+        void this.failMediaTasks(event.payload.screenplayId, event.payload.sceneId, event.payload.error);
         this.handleSceneFailed(event.payload);
         this.eventHandlers.SCENE_FAILED?.(event.payload);
         break;
@@ -317,6 +333,71 @@ export class AIWorkerBridge {
       default:
         console.warn('[WorkerBridge] Unhandled event type:', (event as WorkerEvent).type);
     }
+  }
+
+  private mediaTaskKey(screenplayId: string, sceneId: number): string {
+    return `${screenplayId}:${sceneId}`;
+  }
+
+  private prepareMediaTasks(screenplayId: string, scenes: AIScene[], kinds: Array<'image' | 'video'>): void {
+    const projectId = useProjectStore.getState().activeProjectId;
+    if (!projectId) return;
+    for (const scene of scenes) {
+      const key = this.mediaTaskKey(screenplayId, scene.sceneId);
+      const tasks = this.mediaTasks.get(key) || {};
+      for (const kind of kinds) {
+        if (tasks[kind]) continue;
+        const lifecyclePromise = createMediaTaskLifecycle({
+          projectId,
+          kind,
+          input: { operation: 'worker-screenplay', screenplayId, sceneId: scene.sceneId },
+          scope: { sceneId: key },
+          providerId: kind === 'image' ? 'image-provider' : 'video-provider',
+        });
+        tasks[kind] = lifecyclePromise;
+        void lifecyclePromise.then(lifecycle => {
+          const cleanup = registerExternalTaskCancellation(lifecycle.taskId, () => this.cancel(screenplayId, scene.sceneId));
+          this.mediaTaskCleanups.set(`${key}:${kind}`, cleanup);
+        });
+      }
+      this.mediaTasks.set(key, tasks);
+    }
+  }
+
+  private async getMediaTask(screenplayId: string, sceneId: number, kind: 'image' | 'video'): Promise<MediaTaskLifecycle | undefined> {
+    return this.mediaTasks.get(this.mediaTaskKey(screenplayId, sceneId))?.[kind];
+  }
+
+  private async handleMediaSubmitted(payload: Extract<WorkerEvent, { type: 'MEDIA_TASK_SUBMITTED' }>['payload']): Promise<void> {
+    const lifecycle = await this.getMediaTask(payload.screenplayId, payload.sceneId, payload.kind);
+    lifecycle?.submitted(payload.remoteTaskId);
+  }
+
+  private async handleMediaProgress(payload: Extract<WorkerEvent, { type: 'SCENE_PROGRESS' }>['payload']): Promise<void> {
+    const kind = payload.progress.stage === 'video' ? 'video' : payload.progress.stage === 'image' ? 'image' : undefined;
+    if (!kind) return;
+    const lifecycle = await this.getMediaTask(payload.screenplayId, payload.sceneId, kind);
+    lifecycle?.progress(payload.progress.progress, `${payload.progress.stage} ${payload.progress.status}`);
+  }
+
+  private async completeMediaTask(screenplayId: string, sceneId: number, kind: 'image' | 'video'): Promise<void> {
+    const lifecycle = await this.getMediaTask(screenplayId, sceneId, kind);
+    lifecycle?.completed();
+    this.cleanupMediaTask(screenplayId, sceneId, kind);
+  }
+
+  private async failMediaTasks(screenplayId: string, sceneId: number, error: string): Promise<void> {
+    for (const kind of ['image', 'video'] as const) {
+      const lifecycle = await this.getMediaTask(screenplayId, sceneId, kind);
+      lifecycle?.failed(error);
+      this.cleanupMediaTask(screenplayId, sceneId, kind);
+    }
+  }
+
+  private cleanupMediaTask(screenplayId: string, sceneId: number, kind: 'image' | 'video'): void {
+    const key = `${this.mediaTaskKey(screenplayId, sceneId)}:${kind}`;
+    this.mediaTaskCleanups.get(key)?.();
+    this.mediaTaskCleanups.delete(key);
   }
 
   private handleWorkerError(error: ErrorEvent): void {

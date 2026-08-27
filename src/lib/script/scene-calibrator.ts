@@ -15,11 +15,11 @@
  */
 
 import type { ScriptScene, ProjectBackground, EpisodeRawScript, SceneRawContent, PromptLanguage } from '@/types/script';
-import { callFeatureAPI } from '@/lib/ai/feature-router';
 import { processBatched } from '@/lib/ai/batch-processor';
 import { estimateTokens, safeTruncate } from '@/lib/ai/model-registry';
 import { useScriptStore } from '@/stores/script-store';
 import { buildSeriesContextSummary } from './series-meta-sync';
+import { analyzeSceneSemantics, isAtmosphereConflict } from './scene-semantics';
 
 // ==================== 类型定义 ====================
 
@@ -98,6 +98,64 @@ export interface CalibrationOptions {
   provider?: string;
   baseUrl?: string;
   promptLanguage?: PromptLanguage;
+  onProgress?: (current: number, total: number, message: string) => void;
+}
+
+export interface SceneCalibrationItem {
+  sceneId: string;
+  name: string;
+  location: string;
+  sourceHeader: string;
+  sourceContent: string;
+  semanticTags: string[];
+  semanticEvidence: string[];
+  forbiddenAtmospheres: string[];
+  characters: string;
+  appearCount: number;
+  episodes: string;
+  actionSamples: string[];
+  dialogueSamples: string[];
+}
+
+export function buildSceneCalibrationItem(
+  scene: ScriptScene,
+  sceneStat?: SceneStats,
+): SceneCalibrationItem {
+  const profile = analyzeSceneSemantics({
+    header: scene.sourceHeader,
+    location: scene.location,
+    content: scene.sourceContent || sceneStat?.contentSamples.join('\n'),
+  });
+  return {
+    sceneId: scene.id,
+    name: scene.name || scene.location,
+    location: scene.location,
+    sourceHeader: scene.sourceHeader || sceneStat?.name || scene.location,
+    sourceContent: (scene.sourceContent || sceneStat?.contentSamples.join('\n') || '').slice(0, 3000),
+    semanticTags: [...new Set([...(scene.semanticTags || []), ...profile.tags])],
+    semanticEvidence: profile.evidence,
+    forbiddenAtmospheres: profile.forbiddenAtmospheres,
+    characters: sceneStat?.characters?.slice(0, 5).join(', ') || '未知',
+    appearCount: sceneStat?.appearanceCount || scene.appearanceCount || 1,
+    episodes: sceneStat?.episodeNumbers?.join(',') || scene.episodeNumbers?.join(',') || '1',
+    actionSamples: sceneStat?.actionSamples?.slice(0, 5) || [],
+    dialogueSamples: sceneStat?.dialogueSamples?.slice(0, 3) || [],
+  };
+}
+
+export function resolveSceneAtmosphere(
+  source: Pick<ScriptScene, 'location' | 'sourceHeader' | 'sourceContent'>,
+  aiAtmosphere?: string,
+  fallbackAtmosphere?: string,
+): string {
+  const profile = analyzeSceneSemantics({
+    header: source.sourceHeader,
+    location: source.location,
+    content: source.sourceContent,
+  });
+  if (isAtmosphereConflict(aiAtmosphere, profile)) return profile.atmosphere;
+  if (profile.protected) return aiAtmosphere?.trim() || profile.atmosphere;
+  return aiAtmosphere?.trim() || fallbackAtmosphere || profile.atmosphere;
 }
 
 // ==================== 统计函数 ====================
@@ -149,7 +207,7 @@ export function collectSceneStats(
       
       // 收集内容样本
       if (stat.contentSamples.length < 5) {
-        const sample = scene.content?.slice(0, 150) || scene.sceneHeader;
+        const sample = scene.content?.slice(0, 800) || scene.sceneHeader;
         stat.contentSamples.push(`第${epIndex}集: ${sample}`);
       }
       
@@ -158,12 +216,12 @@ export function collectSceneStats(
         // 使用解析出的动作描写（△开头）
         for (const action of scene.actions.slice(0, 3)) {
           if (action && stat.actionSamples.length < 8) {
-            stat.actionSamples.push(`第${epIndex}集: ${action.slice(0, 100)}`);
+            stat.actionSamples.push(`第${epIndex}集: ${action.slice(0, 300)}`);
           }
         }
       } else if (scene.content && stat.actionSamples.length < 8) {
         // 如果没有△动作，使用场景内容的前200字作为动作样本
-        const contentSample = scene.content.slice(0, 200).replace(/\n/g, ' ');
+        const contentSample = scene.content.slice(0, 500).replace(/\n/g, ' ');
         stat.actionSamples.push(`第${epIndex}集: ${contentSample}`);
       }
       
@@ -277,7 +335,7 @@ export async function calibrateScenes(
   const stats = collectSceneStats(episodeScripts);
   
   // 2. 准备场景批处理 items（每个场景带上统计信息）
-  const batchItems = currentScenes.map((scene) => {
+  const batchItems: SceneCalibrationItem[] = currentScenes.map((scene) => {
     const normalizedLoc = scene.location?.replace(/\s+/g, '').toLowerCase() || '';
     let sceneStat: SceneStats | undefined;
     for (const [key, stat] of stats) {
@@ -287,16 +345,7 @@ export async function calibrateScenes(
         break;
       }
     }
-    return {
-      sceneId: scene.id,
-      name: scene.name || scene.location,
-      location: scene.location,
-      characters: sceneStat?.characters?.slice(0, 5).join(', ') || '未知',
-      appearCount: sceneStat?.appearanceCount || 1,
-      episodes: sceneStat?.episodeNumbers?.join(',') || '1',
-      actionSamples: sceneStat?.actionSamples?.slice(0, 3) || [],
-      dialogueSamples: sceneStat?.dialogueSamples?.slice(0, 2) || [],
-    };
+    return buildSceneCalibrationItem(scene, sceneStat);
   });
   
   // 2.5 注入剧级上下文
@@ -318,11 +367,18 @@ export async function calibrateScenes(
 3. **不合并场景** - 只记录“合并建议”，不自行合并
 4. **保持原始 sceneId** - 必须原样返回
 
-【场景设计要素 - 必须基于动作描写推断】
+【场景设计要素 - 必须基于原始场景内容和语义锚点生成】
 为每个场景补充：
-- 建筑风格、光影设计、色彩基调
-- **关键道具**：必须根据「动作描写」推断
+- 具体地点、建筑风格、光影设计、色彩基调
+- **关键道具**：必须根据「原始场景内容」和动作描写提取
 - 空间布局、时代特征、importance 分类
+- 中文详细视觉描述和英文视觉提示词
+
+【语义一致性硬约束】
+- semanticTags 和 semanticEvidence 是原文证据，不得忽略。
+- forbiddenAtmospheres 中的词禁止出现在最终 atmosphere 中。
+- 例如灵堂、葬礼、守灵、遗像、棺材必须保持肃穆/哀伤/压抑，不得写成温馨、欢乐或喜庆。
+- 不得因为对白中出现“笑容”等 incidental 词，改变场景的主要语义。
 
 请以JSON格式返回分析结果。`;
 
@@ -341,14 +397,17 @@ export async function calibrateScenes(
       items: batchItems,
       feature: 'script_analysis',
       buildPrompts: (batch) => {
-        const sceneList = batch.map((s, i) => {
+      const sceneList = batch.map((s, i) => {
           const actionInfo = s.actionSamples.length
             ? `\n   动作描写: ${s.actionSamples.join('; ')}`
             : '';
           const dialogueInfo = s.dialogueSamples.length
             ? `\n   对白样本: ${s.dialogueSamples.join('; ')}`
             : '';
-          return `${i + 1}. [sceneId: ${s.sceneId}] ${s.name}\n   地点: ${s.location} [出场${s.appearCount}次, 集数${s.episodes}]\n   角色: ${s.characters}${actionInfo}${dialogueInfo}`;
+          const semanticInfo = s.semanticTags.length
+            ? `\n   语义锚点: ${s.semanticTags.join('、')}\n   原文证据: ${s.semanticEvidence.join('、') || '无'}\n   禁止氛围: ${s.forbiddenAtmospheres.join('、') || '无'}`
+            : '';
+          return `${i + 1}. [sceneId: ${s.sceneId}] ${s.name}\n   地点: ${s.location} [出场${s.appearCount}次, 集数${s.episodes}]\n   场景头: ${s.sourceHeader}\n   原始场景内容: ${s.sourceContent || '无'}\n   角色: ${s.characters}${semanticInfo}${actionInfo}${dialogueInfo}`;
         }).join('\n\n');
         
         const user = `【剧本信息】
@@ -368,8 +427,11 @@ ${sceneList}
 
 【输出规则】
 1. 必须返回每个场景的 sceneId（与输入完全一致）
-2. keyProps 必须从动作描写中提取
-3. 合并建议放在 mergeRecords
+2. 必须返回 name、location、atmosphere、architectureStyle、lightingDesign、colorPalette、keyProps、spatialLayout、eraDetails、visualPromptZh、visualPromptEn
+3. atmosphere 必须服从语义锚点和禁止氛围约束
+4. keyProps 必须从原始场景内容和动作描写中提取
+5. visualPromptZh 必须是100-180字的空间化中文视觉描述；visualPromptEn 必须是50-80词的英文生图提示词
+6. 合并建议放在 mergeRecords
 
 请返回JSON格式：
 {
@@ -385,7 +447,9 @@ ${sceneList}
       "keyProps": ["道具1", "道具2"],
       "spatialLayout": "空间布局",
       "eraDetails": "时代特征",
-      "atmosphere": "氛围"
+      "atmosphere": "氛围",
+      "visualPromptZh": "包含空间结构、材质、光线、色彩和构图的详细中文视觉描述",
+      "visualPromptEn": "Detailed English scene prompt with setting, architecture, lighting, props, mood and composition"
     }
   ],
   "mergeRecords": [],
@@ -440,10 +504,24 @@ ${sceneList}
         return map;
       },
       estimateItemTokens: (item) => estimateTokens(
-        `${item.name} ${item.location} ${item.characters} ` +
+        `${item.name} ${item.location} ${item.sourceHeader} ${item.sourceContent} ` +
+        `${item.semanticTags.join(' ')} ${item.semanticEvidence.join(' ')} ${item.characters} ` +
         item.actionSamples.join(' ') + ' ' + item.dialogueSamples.join(' ')
       ),
-      estimateItemOutputTokens: () => 300,
+      estimateItemOutputTokens: () => 700,
+      maxItemsPerBatch: 4,
+      apiOptions: {
+        temperature: 0.2,
+        maxTokens: 8192,
+        disableThinking: true,
+      },
+      onBatchError: diagnostic => {
+        console.warn('[SceneCalibrator] 批次诊断:', diagnostic);
+      },
+      onProgress: (completed, total, message) => {
+        _options?.onProgress?.(completed, total, `[场景校准] ${message}`);
+      },
+      staggerMs: 1000,
     });
     
     if (failedBatches > 0) {
@@ -466,7 +544,11 @@ ${sceneList}
         name: orig.name || orig.location,
         location: orig.location,
         time: orig.time || 'day',
-        atmosphere: aiData?.atmosphere || orig.atmosphere || '平静',
+        atmosphere: resolveSceneAtmosphere(
+          orig,
+          aiData?.atmosphere,
+          orig.atmosphere,
+        ),
         importance: aiData?.importance || (orig as any).importance || 'secondary',
         episodeNumbers: (orig as any).episodeNumbers || [],
         appearanceCount: (orig as any).appearanceCount || 1,
@@ -476,19 +558,14 @@ ${sceneList}
         keyProps: aiData?.keyProps || (orig as any).keyProps,
         spatialLayout: aiData?.spatialLayout || (orig as any).spatialLayout,
         eraDetails: aiData?.eraDetails || (orig as any).eraDetails,
+        visualPromptZh: aiData?.visualPromptZh || orig.visualPrompt,
+        visualPromptEn: aiData?.visualPromptEn || orig.visualPromptEn,
         nameVariants: [orig.name || orig.location],
       };
     });
     
-    // 为主要场景生成专业视觉提示词
-    const enrichedScenes = await enrichScenesWithVisualPrompts(
-      scenes,
-      background,
-      _options?.promptLanguage || 'zh+en'
-    );
-    
     return {
-      scenes: enrichedScenes,
+      scenes,
       mergeRecords: allMergeRecords,
       analysisNotes: allAnalysisNotes.join('; ') || '',
     };
@@ -501,7 +578,7 @@ ${sceneList}
         name: s.name,
         location: s.location,
         time: s.times[0] || 'day',
-        atmosphere: '平静',
+        atmosphere: analyzeSceneSemantics({ location: s.location }).atmosphere,
         importance: (s.appearanceCount >= 5 ? 'main' : 
                     s.appearanceCount >= 2 ? 'secondary' : 'transition') as any,
         episodeNumbers: s.episodeNumbers,
@@ -533,109 +610,14 @@ export async function calibrateEpisodeScenes(
     throw new Error(`找不到第 ${episodeIndex} 集的剧本`);
   }
   
-  // 只校准该集的场景
+  // 只校准该集的场景。初始解析时场景名称带有“集号-场景号”前缀，优先用它精确筛选。
+  const episodePrefix = new RegExp(`^${episodeIndex}-\\d+\\b`);
+  const scopedScenes = currentScenes.filter(scene => episodePrefix.test(scene.name || ''));
+  const scenesToCalibrate = scopedScenes.length > 0 ? scopedScenes : currentScenes;
   const singleEpisodeScripts = [episodeScript];
-  
+
   // 复用全局校准逻辑，但只传入单集数据
-  return calibrateScenes(currentScenes, background, singleEpisodeScripts, options);
-}
-
-// ==================== 专业视觉设计 ====================
-
-/**
- * 为主要场景生成专业的视觉提示词
- */
-async function enrichScenesWithVisualPrompts(
-  scenes: CalibratedScene[],
-  background: ProjectBackground,
-  promptLanguage: PromptLanguage = 'zh+en'
-): Promise<CalibratedScene[]> {
-  // 只为主要场景和次要场景生成详细提示词
-  const keyScenes = scenes.filter(s => 
-    s.importance === 'main' || s.importance === 'secondary'
-  );
-  
-  if (keyScenes.length === 0) {
-    return scenes;
-  }
-  
-  console.log(`[enrichScenesWithVisualPrompts] 为 ${keyScenes.length} 个关键场景生成专业提示词...`);
-  
-  const systemPrompt = `你是好莱坞顶级美术指导，曾为《盗梦空间》《布达佩斯大饭店》等电影设计场景。
-
-你的专业能力：
-- **空间美学**：懂得如何用构图、光影、色彩传达情绪
-- **时代还原**：准确把握不同年代的建筑和室内装饰特征
-- **AI图像生成**：深谙 Midjourney、DALL-E 等 AI 绘图模型的最佳提示词写法
-- **电影语言**：理解场景如何为叙事服务
-
-【剧本信息】
-剧名：《${background.title}》
-类型：${background.genre || '未知类型'}
-时代：${background.era || '未知'}
-
-【故事大纲】
-${background.outline?.slice(0, 1000) || '无'}
-
-【任务】
-为以下场景生成专业的视觉提示词：
-
-${keyScenes.map((s, i) => `${i+1}. ${s.name}
-   - 重要性：${s.importance === 'main' ? '主场景' : '次要场景'}
-   - 建筑风格：${s.architectureStyle || '未知'}
-   - 光影：${s.lightingDesign || '未知'}
-   - 色彩：${s.colorPalette || '未知'}
-   - 道具：${s.keyProps?.join(', ') || '未知'}
-   - 时代：${s.eraDetails || '未知'}`).join('\n\n')}
-
-【输出要求】
-为每个场景生成：
-${promptLanguage !== 'en' ? '- 中文视觉描述（100-150字，包含空间感、氛围、细节）' : ''}
-${promptLanguage !== 'zh' ? '- 英文视觉提示词（50-80词，适合AI图像生成，包含风格、光影、构图）' : ''}
-
-请返回JSON格式：
-{
-  "scenes": [
-    {
-      "name": "场景名"${promptLanguage !== 'en' ? ',\n      "visualPromptZh": "中文视觉描述"' : ''}${promptLanguage !== 'zh' ? ',\n      "visualPromptEn": "English visual prompt for AI image generation"' : ''}
-    }
-  ]
-}`;
-
-  try {
-    // 统一从服务映射获取配置
-    const result = await callFeatureAPI('script_analysis', systemPrompt, '请为以上场景生成专业视觉提示词');
-    
-    // 解析结果
-    let cleaned = result.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim();
-    const jsonStart = cleaned.indexOf('{');
-    const jsonEnd = cleaned.lastIndexOf('}');
-    if (jsonStart !== -1 && jsonEnd !== -1) {
-      cleaned = cleaned.slice(jsonStart, jsonEnd + 1);
-    }
-    
-    const parsed = JSON.parse(cleaned);
-    const designMap = new Map<string, any>();
-    for (const s of (parsed.scenes || [])) {
-      designMap.set(s.name, s);
-    }
-    
-    // 合并到场景数据
-    return scenes.map(s => {
-      const design = designMap.get(s.name);
-      if (design) {
-        return {
-          ...s,
-          visualPromptZh: design.visualPromptZh,
-          visualPromptEn: design.visualPromptEn,
-        };
-      }
-      return s;
-    });
-  } catch (error) {
-    console.error('[enrichScenesWithVisualPrompts] 生成失败:', error);
-    return scenes;
-  }
+  return calibrateScenes(scenesToCalibrate, background, singleEpisodeScripts, options);
 }
 
 // ==================== 转换函数 ====================
@@ -650,7 +632,8 @@ export function convertToScriptScenes(
 ): ScriptScene[] {
   return calibrated.map(c => {
     // 查找原始场景数据
-    const original = originalScenes?.find(orig => 
+    const original = originalScenes?.find(orig =>
+      orig.id === c.id ||
       orig.name === c.name || 
       orig.location === c.location ||
       normalizeLocation(orig.location) === normalizeLocation(c.location)

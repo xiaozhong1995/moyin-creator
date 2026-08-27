@@ -192,6 +192,16 @@ interface ParseOptions {
   maxTokens?: number; // 自定义最大输出 token 数，默认 4096
   /** 关闭推理模型深度思考（智谱 GLM-4.7/4.5 等），避免 reasoning 耗尽 token */
   disableThinking?: boolean;
+  /** 使用 OpenAI 兼容 JSON Mode 约束模型只返回一个 JSON 对象 */
+  jsonMode?: boolean;
+}
+
+function isJsonModeUnsupportedError(status: number, errorText: string): boolean {
+  if (status !== 400) return false;
+  const message = errorText.toLowerCase();
+  const mentionsJsonMode = message.includes('response_format') || message.includes('json_object') || message.includes('json mode');
+  const indicatesUnsupported = /not supported|does not support|unsupported|invalid|unknown|not available|not enabled|不支持|无效|未知/.test(message);
+  return mentionsJsonMode && indicatesUnsupported;
 }
 
 interface ShotGenerationOptions extends ParseOptions {
@@ -320,14 +330,39 @@ export async function callChatAPI(
       console.log('[callChatAPI] 已关闭深度思考 (thinking: disabled)');
     }
 
-    const response = await corsFetch(url, {
+    if (options.jsonMode) {
+      body.response_format = { type: 'json_object' };
+      console.log('[callChatAPI] 已启用 JSON Mode (response_format: json_object)');
+    }
+
+    let response = await corsFetch(url, {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
     });
 
     if (!response.ok) {
-      const errorText = await response.text();
+      let errorText = await response.text();
+
+      // A few OpenAI-compatible gateways do not implement JSON Mode. Retry once
+      // without the optional constraint while retaining the existing prompt-based contract.
+      if (options.jsonMode && isJsonModeUnsupportedError(response.status, errorText)) {
+        const fallbackBody = { ...body };
+        delete fallbackBody.response_format;
+        console.warn('[callChatAPI] 当前供应商不支持 JSON Mode，已降级为提示词约束输出');
+        response = await corsFetch(url, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(fallbackBody),
+        });
+        if (response.ok) {
+          const fallbackData = await response.json();
+          const fallbackContent = fallbackData.choices?.[0]?.message?.content;
+          if (fallbackContent) return fallbackContent;
+          throw new Error('API request succeeded but did not return content');
+        }
+        errorText = await response.text();
+      }
       
       // Handle rate limit or auth error with key rotation
       if (keyManager.handleError(response.status, errorText)) {
@@ -452,7 +487,11 @@ export async function callChatAPI(
         }
       }
       
-      throw new Error(`Empty response from API (finish_reason: ${finishReason || 'unknown'})`);
+      const error = new Error(`Empty response from API (finish_reason: ${finishReason || 'unknown'})`);
+      if (finishReason === 'length') {
+        (error as Error & { code?: string }).code = 'OUTPUT_TRUNCATED';
+      }
+      throw error;
     }
 
     // Rotate key after successful request to distribute load
@@ -491,6 +530,9 @@ ${rawScript}
     // Validate and transform scenes with detailed visual design
     const scenes = (parsed.scenes || []).map((s: any, i: number) => ({
       id: s.id || `scene_${i + 1}`,
+      episodeIndex: typeof s.episodeId === 'string'
+        ? Number(s.episodeId.match(/\d+/)?.[0]) || undefined
+        : undefined,
       name: s.name || s.location || `场景${i + 1}`,
       location: s.location || '未知地点',
       time: normalizeTimeValue(s.time),

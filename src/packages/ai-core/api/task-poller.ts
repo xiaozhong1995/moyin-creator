@@ -8,11 +8,22 @@
 
 import type { AsyncTaskResult } from '../types';
 
+export interface TaskPollLifecycleEvent {
+  type: 'polling' | 'progress' | 'completed' | 'failed' | 'cancelled';
+  remoteTaskId: string;
+  mediaType: 'image' | 'video';
+  progress?: number;
+  status?: string;
+  error?: string;
+}
+
 export interface PollOptions {
   /** Function to fetch current task status */
   fetchStatus: () => Promise<AsyncTaskResult>;
   /** Progress callback */
   onProgress?: (progress: number, status: string) => void;
+  /** Lifecycle callback for persistent task adapters. */
+  onLifecycle?: (event: TaskPollLifecycleEvent) => void;
   /** Check if operation was cancelled */
   isCancelled?: () => boolean;
   /** Custom polling interval in ms (default: 3000) */
@@ -38,6 +49,7 @@ export class TaskPoller {
     const {
       fetchStatus,
       onProgress,
+      onLifecycle,
       isCancelled,
       interval = this.defaultInterval,
       timeout = this.defaultTimeout,
@@ -48,6 +60,7 @@ export class TaskPoller {
     let pollCount = 0;
 
     console.log(`[TaskPoller] Starting poll for ${type} task: ${taskId}`);
+    onLifecycle?.({ type: 'polling', remoteTaskId: taskId, mediaType: type });
 
     while (true) {
       pollCount++;
@@ -55,6 +68,7 @@ export class TaskPoller {
       // Check cancellation
       if (isCancelled?.()) {
         console.log(`[TaskPoller] Task ${taskId} cancelled by user`);
+        onLifecycle?.({ type: 'cancelled', remoteTaskId: taskId, mediaType: type });
         throw new Error('Task cancelled');
       }
 
@@ -63,6 +77,7 @@ export class TaskPoller {
       if (elapsed > effectiveTimeout) {
         const minutes = Math.floor(effectiveTimeout / 60000);
         console.error(`[TaskPoller] Task ${taskId} timed out after ${minutes} minutes`);
+        onLifecycle?.({ type: 'failed', remoteTaskId: taskId, mediaType: type, error: `${type} generation timeout after ${minutes} minutes` });
         throw new Error(`${type} generation timeout after ${minutes} minutes`);
       }
 
@@ -71,6 +86,7 @@ export class TaskPoller {
         
         // Report progress
         onProgress?.(result.progress ?? 0, result.status);
+        onLifecycle?.({ type: 'progress', remoteTaskId: taskId, mediaType: type, progress: result.progress, status: result.status });
 
         // Dynamic timeout adjustment based on server estimate
         if (result.estimatedTime && result.estimatedTime > 0) {
@@ -86,13 +102,15 @@ export class TaskPoller {
         // Check completion
         if (result.status === 'completed') {
           console.log(`[TaskPoller] Task ${taskId} completed after ${pollCount} polls`);
+          onLifecycle?.({ type: 'completed', remoteTaskId: taskId, mediaType: type, progress: result.progress, status: result.status });
           return result;
         }
 
         // Check failure
         if (result.status === 'failed') {
           console.error(`[TaskPoller] Task ${taskId} failed: ${result.error}`);
-          throw new Error(result.error || 'Task failed');
+          onLifecycle?.({ type: 'failed', remoteTaskId: taskId, mediaType: type, progress: result.progress, status: result.status, error: result.error });
+          throw new Error(`Task failed: ${result.error || 'unknown provider error'}`);
         }
 
         // Log progress periodically

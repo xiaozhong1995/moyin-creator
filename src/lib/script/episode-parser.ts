@@ -26,6 +26,7 @@ import type {
   ScriptScene,
   ScriptCharacter,
 } from "@/types/script";
+import { analyzeSceneSemantics } from './scene-semantics';
 
 /**
  * 清理场景地点字符串，移除人物信息等无关内容
@@ -1036,13 +1037,22 @@ export function convertToScriptData(
       
       // 清理 location，移除人物信息等无关内容
       const location = cleanLocationString(rawLocation);
+      const semantics = analyzeSceneSemantics({
+        header: scene.sceneHeader,
+        location,
+        content: scene.content,
+      });
       
       scenes.push({
         id: sceneId,
+        episodeIndex: ep.episodeIndex,
         name: `${ep.episodeIndex}-${sceneIndex} ${location}`,
         location: location,
         time: normalizeTime(timeOfDay),
-        atmosphere: detectAtmosphere(scene.content),
+        atmosphere: semantics.atmosphere,
+        sourceHeader: scene.sceneHeader,
+        sourceContent: scene.content,
+        semanticTags: semantics.tags,
       });
       
       sceneIndex++;
@@ -1084,17 +1094,6 @@ function normalizeTime(time: string): string {
     '傍晚': 'dusk',
   };
   return timeMap[time] || 'day';
-}
-
-/**
- * 检测场景氛围
- */
-function detectAtmosphere(content: string): string {
-  if (content.match(/紧张|危险|冲突|打斗|怒/)) return '紧张';
-  if (content.match(/温馨|幸福|笑|欢/)) return '温馨';
-  if (content.match(/悲伤|哭|痛|泪/)) return '悲伤';
-  if (content.match(/神秘|阴森|黑暗/)) return '神秘';
-  return '平静';
 }
 
 // detectGenre 已移至文件顶部，支持完整的类型检测

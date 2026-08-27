@@ -5,6 +5,7 @@ import { create } from "zustand";
 import { persist, createJSONStorage } from "zustand/middleware";
 import { createProjectScopedStorage } from "@/lib/project-storage";
 import type { ScriptData, Shot, Episode, ScriptScene, ScriptCharacter, EpisodeRawScript, ProjectBackground, PromptLanguage, CalibrationStrictness, FilteredCharacterRecord, SeriesMeta } from "@/types/script";
+import { repairEpisodeSceneAssignments } from "@/lib/script/scene-episode-assignment";
 
 export type ParseStatus = "idle" | "parsing" | "ready" | "error";
 export type ShotListStatus = "idle" | "generating" | "ready" | "error";
@@ -104,6 +105,7 @@ interface ScriptStoreActions {
   setScriptData: (projectId: string, data: ScriptData | null) => void;
   setParseStatus: (projectId: string, status: ParseStatus, error?: string) => void;
   setShots: (projectId: string, shots: Shot[]) => void;
+  replaceEpisodeShots: (projectId: string, episodeId: string, expectedUpdatedAt: number, shots: Shot[]) => boolean;
   updateShot: (projectId: string, shotId: string, updates: Partial<Shot>) => void;
   setShotStatus: (projectId: string, status: ShotListStatus, error?: string) => void;
   setBatchProgress: (projectId: string, progress: BatchProgress | null) => void;
@@ -237,6 +239,10 @@ const normalizeScriptProjectData = (projectId: string, projectData: any): Script
       characters: recoveredCharacters,
     };
     pendingCharacterRecoveryProjectIds.add(projectId);
+  }
+
+  if (normalizedProject.scriptData) {
+    normalizedProject.scriptData = repairEpisodeSceneAssignments(normalizedProject.scriptData);
   }
 
   return normalizedProject;
@@ -383,12 +389,13 @@ export const useScriptStore = create<ScriptStore>()(
 
       setScriptData: (projectId, data) => {
         get().ensureProject(projectId);
+        const normalizedData = data ? repairEpisodeSceneAssignments(data) : data;
         set((state) => ({
           projects: {
             ...state.projects,
             [projectId]: {
               ...state.projects[projectId],
-              scriptData: data,
+              scriptData: normalizedData,
               updatedAt: Date.now(),
             },
           },
@@ -422,6 +429,22 @@ export const useScriptStore = create<ScriptStore>()(
             },
           },
         }));
+      },
+
+      replaceEpisodeShots: (projectId, episodeId, expectedUpdatedAt, shots) => {
+        const project = get().projects[projectId];
+        if (!project || project.updatedAt !== expectedUpdatedAt) return false;
+        set((state) => ({
+          projects: {
+            ...state.projects,
+            [projectId]: {
+              ...state.projects[projectId],
+              shots: [...state.projects[projectId].shots.filter(shot => shot.episodeId !== episodeId), ...shots],
+              updatedAt: Date.now(),
+            },
+          },
+        }));
+        return true;
       },
 
       updateShot: (projectId, shotId, updates) => {
@@ -1131,6 +1154,7 @@ export const useScriptStore = create<ScriptStore>()(
           projects: { ...current.projects, [pid]: normalizeScriptProjectData(pid, projectData) },
         };
       },
+
       onRehydrateStorage: () => (state, error) => {
         if (error || pendingCharacterRecoveryProjectIds.size === 0) {
           return;

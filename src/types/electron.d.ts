@@ -44,11 +44,18 @@ declare global {
       updateConfig: (config: { autoCleanEnabled?: boolean; autoCleanDays?: number }) => Promise<boolean>;
     };
     electronAPI?: {
+      request: (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => Promise<{
+        status: number;
+        statusText?: string;
+        headers?: Record<string, string>;
+        body: string;
+      }>;
       saveFileDialog: (options: {
         localPath: string;
         defaultPath: string;
         filters: { name: string; extensions: string[] }[];
       }) => Promise<{ success: boolean; filePath?: string; canceled?: boolean; error?: string }>;
+      selectNovelFile: () => Promise<{ canceled: boolean; name?: string; text?: string; error?: string }>;
     };
     appUpdater?: {
       getCurrentVersion: () => Promise<string>;

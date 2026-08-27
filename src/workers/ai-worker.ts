@@ -228,7 +228,8 @@ async function generateImage(
   negativePrompt: string,
   config: Partial<GenerationConfig> & { apiKey?: string },
   onProgress?: (progress: number) => void,
-  referenceImages?: string[]
+  referenceImages?: string[],
+  onSubmitted?: (submission: { remoteTaskId: string; providerId: string }) => void,
 ): Promise<string> {
   const apiKey = config.apiKey || (config as any).imageApiKey || '';
   const provider = (config as any).imageProvider || 'memefast';
@@ -268,6 +269,7 @@ async function generateImage(
   
   // If taskId is returned, poll for completion
   if (submitData.taskId) {
+    onSubmitted?.({ remoteTaskId: submitData.taskId, providerId: provider });
     return await pollTaskCompletion(submitData.taskId, 'image', apiKey, provider, onProgress);
   }
   
@@ -284,7 +286,8 @@ async function generateVideo(
   prompt: string,
   config: Partial<GenerationConfig> & { apiKey?: string },
   onProgress?: (progress: number) => void,
-  referenceImages?: string[]
+  referenceImages?: string[],
+  onSubmitted?: (submission: { remoteTaskId: string; providerId: string }) => void,
 ): Promise<string> {
   const apiKey = config.apiKey || (config as any).videoApiKey || '';
   const provider = (config as any).videoProvider || 'memefast';
@@ -323,6 +326,7 @@ async function generateVideo(
   
   // If taskId is returned, poll for completion
   if (submitData.taskId) {
+    onSubmitted?.({ remoteTaskId: submitData.taskId, providerId: provider });
     return await pollTaskCompletion(submitData.taskId, 'video', apiKey, provider, onProgress);
   }
   
@@ -339,70 +343,30 @@ async function pollTaskCompletion(
   provider: string,
   onProgress?: (progress: number) => void
 ): Promise<string> {
-  const maxAttempts = type === 'video' ? 120 : 60; // Video takes longer
-  const pollInterval = 2000; // 2 seconds
-  
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    if (cancelled) {
-      throw new Error('Cancelled');
-    }
-    
-    // API Key 通过 Header 传递，避免明文出现在 URL 中（安全风险：URL 会被日志/历史记录）
-    const statusResponse = await fetch(
-      buildApiUrl(`/api/ai/task/${taskId}?provider=${provider}&type=${type}`),
-      {
-        headers: {
-          'Authorization': `Bearer ${apiKey}`,
-        },
-      }
-    );
-    
-    if (!statusResponse.ok) {
-      console.warn(`[AI Worker] Task status check failed: ${statusResponse.status}`);
-      await sleep(pollInterval);
-      continue;
-    }
-    
-    const statusData: TaskStatusResponse = await statusResponse.json();
-    
-    console.log(`[AI Worker] Task ${taskId} status:`, statusData.status, statusData.error ? `error: ${JSON.stringify(statusData.error)}` : '');
-    
-    // Report progress if available
-    if (statusData.progress && onProgress) {
-      onProgress(statusData.progress);
-    }
-    
-    switch (statusData.status) {
-      case 'completed':
-        const url = statusData.result?.url || 
-                    statusData.result?.imageUrl || 
-                    statusData.result?.videoUrl;
-        // Also check top-level resultUrl from our API
-        const resultUrl = url || (statusData as any).resultUrl;
-        if (!resultUrl) {
-          throw new Error('Task completed but no URL in result');
-        }
-        return resultUrl;
-        
-      case 'failed':
-        // Handle error that might be an object
-        let errorMsg = 'Task failed';
-        if (statusData.error) {
-          errorMsg = typeof statusData.error === 'string' 
-            ? statusData.error 
-            : JSON.stringify(statusData.error);
-        }
-        throw new Error(errorMsg);
-        
-      case 'pending':
-      case 'processing':
-        // Continue polling
-        await sleep(pollInterval);
-        break;
-    }
+  try {
+    const result = await taskPoller.poll(taskId, type, {
+      interval: 2000,
+      timeout: type === 'video' ? 600000 : 300000,
+      isCancelled: () => cancelled,
+      onProgress,
+      fetchStatus: async () => {
+        const statusResponse = await fetch(
+          buildApiUrl(`/api/ai/task/${taskId}?provider=${provider}&type=${type}`),
+          { headers: { 'Authorization': `Bearer ${apiKey}` } },
+        );
+        if (!statusResponse.ok) throw new Error(`Task status check failed: ${statusResponse.status}`);
+        const statusData: TaskStatusResponse = await statusResponse.json();
+        const resultUrl = statusData.result?.url || statusData.result?.imageUrl || statusData.result?.videoUrl || (statusData as any).resultUrl;
+        const error = typeof statusData.error === 'string' ? statusData.error : statusData.error ? JSON.stringify(statusData.error) : undefined;
+        return { status: statusData.status, progress: statusData.progress, resultUrl, error };
+      },
+    });
+    if (!result.resultUrl) throw new Error('Task completed but no URL in result');
+    return result.resultUrl;
+  } catch (error) {
+    if (error instanceof Error && error.message.toLowerCase().includes('cancelled')) throw new Error('Cancelled');
+    throw error;
   }
-  
-  throw new Error(`Task ${taskId} timed out after ${maxAttempts * pollInterval / 1000}s`);
 }
 
 /**
@@ -461,7 +425,8 @@ async function handleExecuteScene(command: ExecuteSceneCommand): Promise<void> {
         const mappedProgress = Math.floor(progress * 0.45);
         reportSceneProgress(screenplayId, scene.sceneId, 'generating', 'image', mappedProgress);
       },
-      refImages // Character reference images
+      refImages, // Character reference images
+      ({ remoteTaskId, providerId }) => reportMediaTaskSubmitted(screenplayId, scene.sceneId, 'image', providerId, remoteTaskId),
     );
     
     reportSceneProgress(screenplayId, scene.sceneId, 'generating', 'image', 45);
@@ -484,7 +449,8 @@ async function handleExecuteScene(command: ExecuteSceneCommand): Promise<void> {
         const mappedProgress = 50 + Math.floor(progress * 0.45);
         reportSceneProgress(screenplayId, scene.sceneId, 'generating', 'video', mappedProgress);
       },
-      refImages // Character reference images
+      refImages,
+      ({ remoteTaskId, providerId }) => reportMediaTaskSubmitted(screenplayId, scene.sceneId, 'video', providerId, remoteTaskId),
     );
     
     console.log('[AI Worker] Video generated:', videoUrl);
@@ -545,6 +511,16 @@ function reportSceneProgress(
       },
     },
   });
+}
+
+function reportMediaTaskSubmitted(
+  screenplayId: string,
+  sceneId: number,
+  kind: 'image' | 'video',
+  providerId: string,
+  remoteTaskId: string,
+): void {
+  postEvent({ type: 'MEDIA_TASK_SUBMITTED', payload: { screenplayId, sceneId, kind, providerId, remoteTaskId } });
 }
 
 /**
@@ -911,7 +887,8 @@ async function generateSceneImageOnly(
       (progress) => {
         reportSceneProgress(screenplayId, scene.sceneId, 'generating', 'image', Math.floor(progress * 0.5));
       },
-      refImages
+      refImages,
+      ({ remoteTaskId, providerId }) => reportMediaTaskSubmitted(screenplayId, scene.sceneId, 'image', providerId, remoteTaskId),
     );
     
     console.log('[AI Worker] Image generated:', imageUrl);
@@ -1011,7 +988,8 @@ async function generateSceneVideoOnly(
         const mappedProgress = 50 + Math.floor(progress * 0.45);
         reportSceneProgress(screenplayId, scene.sceneId, 'generating', 'video', mappedProgress);
       },
-      refImages
+      refImages,
+      ({ remoteTaskId, providerId }) => reportMediaTaskSubmitted(screenplayId, scene.sceneId, 'video', providerId, remoteTaskId),
     );
     
     console.log('[AI Worker] Video generated:', videoUrl);
@@ -1131,7 +1109,8 @@ async function executeSceneInternal(
         const mappedProgress = Math.floor(progress * 0.45);
         reportSceneProgress(screenplayId, scene.sceneId, 'generating', 'image', mappedProgress);
       },
-      refImages
+      refImages,
+      ({ remoteTaskId, providerId }) => reportMediaTaskSubmitted(screenplayId, scene.sceneId, 'image', providerId, remoteTaskId),
     );
     
     reportSceneProgress(screenplayId, scene.sceneId, 'generating', 'image', 45);
@@ -1153,7 +1132,8 @@ async function executeSceneInternal(
         const mappedProgress = 50 + Math.floor(progress * 0.45);
         reportSceneProgress(screenplayId, scene.sceneId, 'generating', 'video', mappedProgress);
       },
-      refImages
+      refImages,
+      ({ remoteTaskId, providerId }) => reportMediaTaskSubmitted(screenplayId, scene.sceneId, 'video', providerId, remoteTaskId),
     );
     
     console.log('[AI Worker] Video generated:', videoUrl);

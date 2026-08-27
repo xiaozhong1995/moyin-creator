@@ -1,0 +1,18 @@
+{
+  "meta": {
+    "schemaVersion": "moyin.story-planning.v1",
+    "artifactId": "art_fixture_valid",
+    "artifactType": "shot-plan",
+    "runId": "run_fixture",
+    "taskId": "task_fixture",
+    "projectId": "project_fixture",
+    "parentArtifactIds": [],
+    "sourceHash": "source_fixture",
+    "skillRefs": [{ "id": "shot_planning", "version": "1.0.0", "contentHash": "skill_fixture" }],
+    "model": { "feature": "script_analysis", "providerId": "fixture", "modelId": "fixture" },
+    "createdAt": 0
+  },
+  "status": "validated",
+  "data": { "totalDuration": 0, "shots": [] },
+  "warnings": []
+}

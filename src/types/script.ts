@@ -112,10 +112,18 @@ export interface ScriptCharacter {
 
 export interface ScriptScene {
   id: string; // Script-level id
+  /** 场景所属集数；旧项目可由 name/sourceHeader 推断 */
+  episodeIndex?: number;
   name?: string;
   location: string;
   time: string;
   atmosphere: string;
+  /** 原始场景头，用于后续 AI 场景设计和问题追溯 */
+  sourceHeader?: string;
+  /** 原始场景内容，用于后续 AI 场景设计，保留完整语义证据 */
+  sourceContent?: string;
+  /** 初始解析得到的高置信语义标签 */
+  semanticTags?: string[];
   visualPrompt?: string; // 中文场景视觉描述（用于场景概念图生成）
   tags?: string[]; // 场景标签，如: #木柱 #窗棂 #古建筑
   notes?: string; // 地点备注（剧情说明）
@@ -556,4 +564,18 @@ export interface Shot {
   
   // Video interval (CineGen-AI pattern)
   interval?: VideoInterval;
+
+  /** Reference to the approved P0 structured planning artifacts. */
+  planning?: ShotPlanningRef;
+}
+
+export interface ShotPlanningRef {
+  runId: string;
+  plannedShotId: string;
+  promptArtifactId: string;
+  reviewArtifactId: string;
+  sourceHash: string;
+  generationMode: 'ai-plan' | 'fallback';
+  reviewStatus: 'unreviewed' | 'passed' | 'warning' | 'blocked';
+  appliedAt: number;
 }

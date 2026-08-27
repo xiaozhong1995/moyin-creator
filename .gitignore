@@ -45,6 +45,8 @@ docs/*
 !docs/images/
 !docs/WORKFLOW_GUIDE.md
 !docs/SCRIPT_FORMAT_EXAMPLE.md
+!docs/fusion-design/
+!docs/fusion-design/**
 
 # Next.js cache (not used)
 .next/

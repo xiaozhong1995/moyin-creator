@@ -14,8 +14,21 @@
 function isElectron(): boolean {
   return !!(
     typeof window !== 'undefined' &&
-    (window as any).electron
+    ((window as any).electronAPI?.request || (window as any).electron)
   );
+}
+
+type ElectronHttpResponse = {
+  status: number;
+  statusText?: string;
+  headers?: Record<string, string>;
+  body: string;
+};
+
+function getElectronRequest(): ((url: string, init?: RequestInit) => Promise<ElectronHttpResponse>) | null {
+  if (typeof window === 'undefined') return null;
+  const request = (window as any).electronAPI?.request;
+  return typeof request === 'function' ? request : null;
 }
 
 /** 检测是否在 Vite 开发服务器中运行 */
@@ -39,7 +52,21 @@ export async function corsFetch(
 ): Promise<Response> {
   const targetUrl = url.toString();
 
-  // Electron 或非开发环境：直连
+  // Electron: use the main process network stack so long-running provider
+  // requests are not terminated by the renderer's fetch layer.
+  const electronRequest = getElectronRequest();
+  if (isElectron() && electronRequest) {
+    const headers = Object.fromEntries(new Headers(init?.headers).entries());
+    const { signal: _signal, ...bridgeInit } = init || {};
+    const result = await electronRequest(targetUrl, { ...bridgeInit, headers });
+    return new Response(result.body, {
+      status: result.status,
+      statusText: result.statusText,
+      headers: result.headers,
+    });
+  }
+
+  // Non-browser/Electron production environments: direct request.
   if (isElectron() || !isViteDev()) {
     return fetch(targetUrl, init);
   }

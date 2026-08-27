@@ -1,0 +1,45 @@
+{
+  "meta": {
+    "schemaVersion": "moyin.story-planning.v1",
+    "artifactId": "art_fixture_invalid_duration",
+    "artifactType": "shot-plan",
+    "runId": "run_fixture",
+    "taskId": "task_fixture",
+    "projectId": "project_fixture",
+    "parentArtifactIds": [],
+    "sourceHash": "source_fixture",
+    "skillRefs": [],
+    "model": { "feature": "script_analysis", "providerId": "fixture", "modelId": "fixture" },
+    "createdAt": 0
+  },
+  "status": "validated",
+  "data": {
+    "totalDuration": 0,
+    "shots": [{
+      "id": "plan-shot_fixture_1",
+      "order": 1,
+      "beatId": "beat_fixture_1",
+      "sourceText": "人物抬头。",
+      "narrativeFunction": "turn",
+      "shotPurpose": "展示反应",
+      "action": "人物抬头。",
+      "visualDescription": "中景。",
+      "shotSize": "MS",
+      "cameraAngle": "eye-level",
+      "cameraPosition": "人物正前方",
+      "cameraMovement": "static",
+      "movementSpeed": "static",
+      "characterBlocking": "人物居中",
+      "visualFocus": "人物",
+      "rhythm": "短暂停顿",
+      "duration": 0,
+      "durationReason": "invalid fixture",
+      "durationSource": "ai",
+      "startState": "低头",
+      "endState": "抬头",
+      "needsEndFrame": false,
+      "continuity": { "axis": "视线轴", "screenSide": { "person": "center" } }
+    }]
+  },
+  "warnings": []
+}

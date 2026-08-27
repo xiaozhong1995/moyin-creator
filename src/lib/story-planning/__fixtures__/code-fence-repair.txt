@@ -1,0 +1,3 @@
+```json
+{"meta":{"schemaVersion":"moyin.story-planning.v1","artifactId":"art_repair","artifactType":"shot-plan","runId":"run_repair","taskId":"task_repair","projectId":"project_repair","parentArtifactIds":[],"sourceHash":"source_repair","skillRefs":[],"model":{"feature":"script_analysis","providerId":"fixture","modelId":"fixture"},"createdAt":0},"status":"validated","data":{"totalDuration":0,"shots":[]},"warnings":[]}
+```

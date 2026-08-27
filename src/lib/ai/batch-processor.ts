@@ -71,6 +71,11 @@ export interface ProcessBatchedOptions<TItem, TResult> {
   estimateItemOutputTokens?: (item: TItem) => number;
 
   /**
+   * 单批最多处理多少个 item。适合模型理论输出很高、但任务实际 maxTokens 较低的场景。
+   */
+  maxItemsPerBatch?: number;
+
+  /**
    * 可选：callFeatureAPI 的额外选项（temperature, maxTokens 等）
    */
   apiOptions?: CallFeatureAPIOptions;
@@ -79,6 +84,64 @@ export interface ProcessBatchedOptions<TItem, TResult> {
    * 进度回调
    */
   onProgress?: (completed: number, total: number, message: string) => void;
+
+  /** 将 item 转成诊断中可读的标签，例如“第 1 集” */
+  describeItem?: (item: TItem) => string;
+
+  /** 单个批次最终失败时回调。不会在中间重试失败时触发。 */
+  onBatchError?: (diagnostic: BatchDiagnostic) => void;
+
+  /** 多批次启动之间的间隔，默认 5000ms；低风险结构化任务可适当缩短。 */
+  staggerMs?: number;
+}
+
+export type BatchDiagnosticStage =
+  | 'provider-call'
+  | 'response-parse'
+  | 'empty-result'
+  | 'token-budget';
+
+export interface BatchDiagnostic {
+  /** 从 0 开始的批次编号 */
+  batchIndex: number;
+  /** 该批次包含的业务 item 标签 */
+  itemLabels: string[];
+  /** 实际发起的调用次数，包含重试 */
+  attempts: number;
+  stage: BatchDiagnosticStage;
+  code: string;
+  message: string;
+  /** 脱敏后的 AI 原始响应摘要，不保存完整响应 */
+  responsePreview?: string;
+}
+
+const MAX_DIAGNOSTIC_PREVIEW_LENGTH = 1200;
+const MAX_DIAGNOSTIC_MESSAGE_LENGTH = 600;
+
+function sanitizeDiagnosticText(value: string): string {
+  return value
+    .replace(/(authorization\s*:\s*bearer\s+)[^\s\r\n]+/gi, '$1[REDACTED]')
+    .replace(/(bearer\s+)[^\s\r\n]+/gi, '$1[REDACTED]')
+    .replace(/((?:api[-_ ]?key|access[-_ ]?token|secret|password)\s*[:=]\s*)[^\s,;\r\n]+/gi, '$1[REDACTED]');
+}
+
+/**
+ * 对批次诊断做边界处理，避免凭据或超长模型响应进入 UI、日志和持久化状态。
+ */
+export function sanitizeBatchDiagnosticText(diagnostic: BatchDiagnostic): BatchDiagnostic {
+  const safeMessage = sanitizeDiagnosticText(String(diagnostic.message || ''))
+    .slice(0, MAX_DIAGNOSTIC_MESSAGE_LENGTH);
+  const safePreview = diagnostic.responsePreview == null
+    ? undefined
+    : sanitizeDiagnosticText(String(diagnostic.responsePreview))
+      .slice(0, MAX_DIAGNOSTIC_PREVIEW_LENGTH);
+
+  return {
+    ...diagnostic,
+    itemLabels: diagnostic.itemLabels.map(label => sanitizeDiagnosticText(String(label))),
+    message: safeMessage,
+    ...(safePreview === undefined ? {} : { responsePreview: safePreview }),
+  };
 }
 
 export interface ProcessBatchedResult<TResult> {
@@ -88,6 +151,8 @@ export interface ProcessBatchedResult<TResult> {
   failedBatches: number;
   /** 总批次数 */
   totalBatches: number;
+  /** 失败批次的可读诊断 */
+  diagnostics: BatchDiagnostic[];
 }
 
 // ==================== Core ====================
@@ -113,13 +178,17 @@ export async function processBatched<TItem, TResult>(
     mergeResults,
     estimateItemTokens,
     estimateItemOutputTokens,
+    maxItemsPerBatch,
     apiOptions,
     onProgress,
+    describeItem,
+    onBatchError,
+    staggerMs,
   } = opts;
 
   // 空输入快速返回
   if (items.length === 0) {
-    return { results: new Map(), failedBatches: 0, totalBatches: 0 };
+    return { results: new Map(), failedBatches: 0, totalBatches: 0, diagnostics: [] };
   }
 
   // === 1. 获取模型限制 ===
@@ -148,6 +217,9 @@ export async function processBatched<TItem, TResult>(
 
   const getItemTokens = estimateItemTokens || defaultItemTokenEstimator;
   const getItemOutputTokens = estimateItemOutputTokens || defaultItemOutputEstimator;
+  const normalizedMaxItemsPerBatch = maxItemsPerBatch && maxItemsPerBatch > 0
+    ? Math.floor(maxItemsPerBatch)
+    : undefined;
 
   const batches = createBatches(
     items,
@@ -156,6 +228,7 @@ export async function processBatched<TItem, TResult>(
     inputBudget,
     outputBudget,
     systemPromptTokens,
+    normalizedMaxItemsPerBatch,
   );
 
   console.log(
@@ -171,11 +244,13 @@ export async function processBatched<TItem, TResult>(
         batches[0], feature, buildPrompts, parseResult, apiOptions,
       );
       onProgress?.(1, 1, '完成');
-      return { results: result, failedBatches: 0, totalBatches: 1 };
+      return { results: result, failedBatches: 0, totalBatches: 1, diagnostics: [] };
     } catch (err) {
       console.error('[BatchProcessor] 唯一批次失败:', err);
+      const diagnostic = createBatchDiagnostic(err, batches[0], 0, describeItem);
+      onBatchError?.(diagnostic);
       onProgress?.(1, 1, '失败');
-      return { results: new Map(), failedBatches: 1, totalBatches: 1 };
+      return { results: new Map(), failedBatches: 1, totalBatches: 1, diagnostics: [diagnostic] };
     }
   }
 
@@ -195,18 +270,27 @@ export async function processBatched<TItem, TResult>(
     };
   });
 
-  const settled = await runStaggered(batchTasks, concurrency, 5000);
+  const settled = await runStaggered(batchTasks, concurrency, staggerMs ?? 5000);
 
   // === 5. 容错合并 ===
   const successResults: Map<string, TResult>[] = [];
   let failedBatches = 0;
+  const diagnostics: BatchDiagnostic[] = [];
 
-  for (const result of settled) {
+  for (const [batchIndex, result] of settled.entries()) {
     if (result.status === 'fulfilled') {
       successResults.push(result.value);
     } else {
       failedBatches++;
       console.error('[BatchProcessor] 批次失败:', result.reason);
+      const diagnostic = createBatchDiagnostic(
+        result.reason,
+        batches[batchIndex],
+        batchIndex,
+        describeItem,
+      );
+      diagnostics.push(diagnostic);
+      onBatchError?.(diagnostic);
     }
   }
 
@@ -229,7 +313,7 @@ export async function processBatched<TItem, TResult>(
 
   onProgress?.(batches.length, batches.length, `完成 (${failedBatches > 0 ? `${failedBatches} 批失败` : '全部成功'})`);
 
-  return { results: finalResults, failedBatches, totalBatches: batches.length };
+  return { results: finalResults, failedBatches, totalBatches: batches.length, diagnostics };
 }
 
 // ==================== Batch Splitting ====================
@@ -250,6 +334,7 @@ function createBatches<TItem>(
   inputBudget: number,
   outputBudget: number,
   systemPromptTokens: number,
+  maxItemsPerBatch?: number,
 ): TItem[][] {
   const batches: TItem[][] = [];
   let currentBatch: TItem[] = [];
@@ -262,8 +347,9 @@ function createBatches<TItem>(
 
     const wouldExceedInput = currentInputTokens + itemInput > inputBudget;
     const wouldExceedOutput = currentOutputTokens + itemOutput > outputBudget;
+    const wouldExceedItemCount = maxItemsPerBatch !== undefined && currentBatch.length >= maxItemsPerBatch;
 
-    if (currentBatch.length > 0 && (wouldExceedInput || wouldExceedOutput)) {
+    if (currentBatch.length > 0 && (wouldExceedInput || wouldExceedOutput || wouldExceedItemCount)) {
       // 当前批次已满，开始新批次
       batches.push(currentBatch);
       currentBatch = [];
@@ -289,6 +375,68 @@ function createBatches<TItem>(
 /**
  * 执行单个批次，带重试（指数退避，最多 MAX_BATCH_RETRIES 次）
  */
+class BatchExecutionError extends Error {
+  constructor(
+    message: string,
+    readonly stage: BatchDiagnosticStage,
+    readonly code: string,
+    readonly attempts: number,
+    readonly responsePreview?: string,
+  ) {
+    super(message);
+    this.name = 'BatchExecutionError';
+  }
+}
+
+function createBatchDiagnostic<TItem>(
+  error: unknown,
+  batch: TItem[] | undefined,
+  batchIndex: number,
+  describeItem?: (item: TItem) => string,
+): BatchDiagnostic {
+  const source = error as Partial<BatchExecutionError> & { code?: unknown };
+  const diagnostic = sanitizeBatchDiagnosticText({
+    batchIndex,
+    itemLabels: (batch || []).map((item, itemIndex) => {
+      try {
+        return describeItem?.(item) || `项目 ${itemIndex + 1}`;
+      } catch {
+        return `项目 ${itemIndex + 1}`;
+      }
+    }),
+    attempts: typeof source.attempts === 'number' ? source.attempts : 1,
+    stage: source.stage || 'provider-call',
+    code: typeof source.code === 'string' ? source.code : 'BATCH_FAILED',
+    message: error instanceof Error ? error.message : String(error),
+    responsePreview: source.responsePreview,
+  });
+  return diagnostic;
+}
+
+function classifyBatchError(
+  error: unknown,
+  callCompleted: boolean,
+): { stage: BatchDiagnosticStage; code: string } {
+  const candidate = error as { code?: unknown };
+  const explicitCode = typeof candidate.code === 'string' ? candidate.code : '';
+  const message = error instanceof Error ? error.message : String(error);
+  if (
+    explicitCode === 'TOKEN_BUDGET_EXCEEDED' ||
+    explicitCode === 'OUTPUT_TRUNCATED' ||
+    /context length|max_tokens|token budget|token limit|too many tokens|tokens?.*(?:exceed|超过|超限)|(?:超过|超出|超限).*tokens?|令牌.*(?:超|不足)/i.test(message)
+  ) {
+    return { stage: 'token-budget', code: explicitCode || 'TOKEN_BUDGET_EXCEEDED' };
+  }
+  if (callCompleted) {
+    return { stage: 'response-parse', code: explicitCode || 'RESPONSE_PARSE_FAILED' };
+  }
+  return { stage: 'provider-call', code: explicitCode || 'PROVIDER_CALL_FAILED' };
+}
+
+/**
+ * 执行单个批次，带重试（指数退避，最多 MAX_BATCH_RETRIES 次）。
+ * 所有失败都会携带阶段和错误码，供上层显示具体原因。
+ */
 async function executeBatchWithRetry<TItem, TResult>(
   batch: TItem[],
   feature: AIFeature,
@@ -296,18 +444,42 @@ async function executeBatchWithRetry<TItem, TResult>(
   parseResult: (raw: string, batch: TItem[]) => Map<string, TResult>,
   apiOptions?: CallFeatureAPIOptions,
 ): Promise<Map<string, TResult>> {
-  let lastError: Error | null = null;
+  let lastError: BatchExecutionError | null = null;
 
   for (let attempt = 0; attempt <= MAX_BATCH_RETRIES; attempt++) {
+    let callCompleted = false;
+    let rawResponse: string | undefined;
     try {
       const { system, user } = buildPrompts(batch);
-      const raw = await callFeatureAPI(feature, system, user, apiOptions);
-      return parseResult(raw, batch);
+      rawResponse = await callFeatureAPI(feature, system, user, apiOptions);
+      callCompleted = true;
+      const result = parseResult(rawResponse, batch);
+      if (!(result instanceof Map) || result.size === 0) {
+        throw new BatchExecutionError(
+          'AI 未返回可用结果',
+          'empty-result',
+          'EMPTY_BATCH_RESULT',
+          attempt + 1,
+          rawResponse,
+        );
+      }
+      return result;
     } catch (err) {
-      lastError = err instanceof Error ? err : new Error(String(err));
+      if (err instanceof BatchExecutionError) {
+        lastError = err;
+      } else {
+        const classification = classifyBatchError(err, callCompleted);
+        lastError = new BatchExecutionError(
+          err instanceof Error ? err.message : String(err),
+          classification.stage,
+          classification.code,
+          attempt + 1,
+          rawResponse,
+        );
+      }
 
       // TOKEN_BUDGET_EXCEEDED 不重试（输入太大，重试也没用）
-      if ((lastError as any).code === 'TOKEN_BUDGET_EXCEEDED') {
+      if (lastError.stage === 'token-budget') {
         throw lastError;
       }
 

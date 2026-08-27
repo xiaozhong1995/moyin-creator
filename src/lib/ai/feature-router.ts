@@ -238,6 +238,8 @@ export interface CallFeatureAPIOptions {
   configOverride?: FeatureConfig;
   /** 关闭推理模型深度思考（智谱 GLM-4.7/4.5 等），默认 true */
   disableThinking?: boolean;
+  /** 请求 OpenAI 兼容 JSON Mode，仅用于需要结构化 JSON 响应的调用 */
+  jsonMode?: boolean;
 }
 
 /**
@@ -290,6 +292,7 @@ export async function callFeatureAPI(
     maxTokens: options?.maxTokens,
     keyManager: config.keyManager,
     disableThinking,
+    jsonMode: options?.jsonMode,
   });
 }
 

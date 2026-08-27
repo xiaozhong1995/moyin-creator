@@ -320,6 +320,24 @@ function getMediaRoot() {
   return base
 }
 
+function seedBuiltinSkills() {
+  const sourceDir = VITE_DEV_SERVER_URL
+    ? path.join(process.env.APP_ROOT!, 'skill-templates')
+    : path.join(process.resourcesPath, 'skill-templates')
+  const destinationDir = path.join(getStorageBasePath(), 'skills', 'builtin')
+  try {
+    if (!fs.existsSync(sourceDir)) return
+    ensureDir(destinationDir)
+    for (const entry of fs.readdirSync(sourceDir)) {
+      if (!entry.endsWith('.md')) continue
+      const destination = path.join(destinationDir, entry)
+      if (!fs.existsSync(destination)) fs.copyFileSync(path.join(sourceDir, entry), destination)
+    }
+  } catch (error) {
+    console.warn('Failed to seed builtin skills:', error)
+  }
+}
+
 function getCacheDirs() {
   const userData = app.getPath('userData')
   return [
@@ -942,6 +960,30 @@ ipcMain.handle('image-host-upload', async (_event, payload: ImageHostUploadReque
   return uploadImageHostFromMain(payload)
 })
 
+// Execute AI provider requests in the main process. Renderer fetch can fail
+// for long-running responses even when the provider is reachable.
+ipcMain.handle('ai-http-request', async (_event, payload: {
+  url: string
+  init?: { method?: string; headers?: Record<string, string>; body?: string }
+}) => {
+  const target = new URL(payload?.url || '')
+  if (target.protocol !== 'http:' && target.protocol !== 'https:') {
+    throw new Error('AI 请求只允许使用 HTTP 或 HTTPS')
+  }
+
+  const response = await net.fetch(target.toString(), {
+    method: payload.init?.method || 'GET',
+    headers: payload.init?.headers,
+    body: payload.init?.body,
+  })
+  return {
+    status: response.status,
+    statusText: response.statusText,
+    headers: Object.fromEntries(response.headers.entries()),
+    body: await response.text(),
+  }
+})
+
 // ==================== File Storage for App Data ====================
 const getDataDir = () => {
   const dataDir = getProjectDataRoot()
@@ -1060,6 +1102,22 @@ ipcMain.handle('storage-select-directory', async () => {
   })
   if (result.canceled || !result.filePaths[0]) return null
   return result.filePaths[0]
+})
+
+ipcMain.handle('novel-select-file', async () => {
+  const result = await dialog.showOpenDialog({
+    properties: ['openFile'],
+    filters: [{ name: 'Novel text', extensions: ['txt', 'md', 'markdown'] }],
+  })
+  if (result.canceled || !result.filePaths[0]) return { canceled: true }
+  try {
+    const filePath = result.filePaths[0]
+    const stat = await fs.promises.stat(filePath)
+    if (stat.size > 20 * 1024 * 1024) return { canceled: false, error: '小说文件不能超过 20 MB' }
+    return { canceled: false, name: path.basename(filePath), text: await fs.promises.readFile(filePath, 'utf8') }
+  } catch (error) {
+    return { canceled: false, error: error instanceof Error ? error.message : '无法读取小说文件' }
+  }
 })
 
 // Validate if a directory contains valid data (projects/ subfolder with .json files or _p/ dirs)
@@ -1671,6 +1729,7 @@ protocol.registerSchemesAsPrivileged([{
 }])
 
 app.whenReady().then(() => {
+  seedBuiltinSkills()
   // Seed demo project on first run (before window creation)
   seedDemoProject()
 

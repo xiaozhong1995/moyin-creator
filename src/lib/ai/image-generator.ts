@@ -11,6 +11,7 @@ import { getFeatureConfig, getFeatureNotConfiguredMessage } from '@/lib/ai/featu
 import { retryOperation } from '@/lib/utils/retry';
 import { resolveImageApiFormat } from '@/lib/api-key-manager';
 import { useAPIConfigStore } from '@/stores/api-config-store';
+import { extractImageResponseValue } from '@/lib/ai/image-response';
 
 export interface ImageGenerationParams {
   prompt: string;
@@ -133,7 +134,14 @@ function normalizeResolutionForGemini(resolution?: string): string {
  */
 function needsPixelSize(model: string): boolean {
   const m = model.toLowerCase();
-  return m.includes('doubao') || m.includes('seedream') || m.includes('cogview') || false /* zhipu removed */;
+  return m.includes('gpt-image') || m.includes('doubao') || m.includes('seedream') || m.includes('cogview');
+}
+
+/** Convert UI aspect ratios into sizes accepted by pixel-size image models. */
+export function getImageSizeValue(model: string | undefined, aspectRatio: string): string {
+  if (!model || !needsPixelSize(model)) return aspectRatio;
+  const dims = ASPECT_RATIO_DIMS[aspectRatio];
+  return dims ? `${dims.width}x${dims.height}` : aspectRatio;
 }
 
 /**
@@ -485,6 +493,9 @@ async function submitViaChatCompletions(
   }
   console.log('[ImageGenerator] Chat completions response received');
 
+  const extractedImage = extractImageResponseValue(data);
+  if (extractedImage) return { imageUrl: extractedImage };
+
   // Extract image from response - multiple possible formats
   const choice = data.choices?.[0];
   if (!choice) throw new Error('响应中无有效内容');
@@ -539,13 +550,7 @@ async function submitImageTask(
     throw new Error('请先在设置中配置图片生成服务映射');
   }
   // 根据模型决定 size 格式
-  let sizeValue: string = aspectRatio;
-  if (model && needsPixelSize(model)) {
-    const dims = ASPECT_RATIO_DIMS[aspectRatio];
-    if (dims) {
-      sizeValue = `${dims.width}x${dims.height}`;
-    }
-  }
+  const sizeValue = getImageSizeValue(model, aspectRatio);
 
   const requestData: Record<string, unknown> = {
     model: model,
@@ -648,6 +653,9 @@ async function submitImageTask(
     });
     console.log('[ImageGenerator] API response:', data);
 
+    const extractedImage = extractImageResponseValue(data);
+    if (extractedImage) return { imageUrl: extractedImage };
+
     // GPT Image 返回 choices 格式（MemeFast 文档确认）
     if (data.choices?.[0]?.message?.content) {
       const content = data.choices[0].message.content;
@@ -741,6 +749,8 @@ async function pollTaskStatus(
 
       if (mappedStatus === 'completed') {
         onProgress?.(100);
+        const extractedImage = extractImageResponseValue(data);
+        if (extractedImage) return extractedImage;
         const images = data.result?.images ?? data.data?.result?.images;
         let resultUrl: string | undefined;
         if (images?.[0]) {
@@ -816,8 +826,12 @@ export async function submitGridImageRequest(params: {
     model,
     prompt,
     n: 1,
-    aspect_ratio: aspectRatio,
   };
+  if (needsPixelSize(model)) {
+    requestBody.size = getImageSizeValue(model, aspectRatio);
+  } else {
+    requestBody.aspect_ratio = aspectRatio;
+  }
   if (resolution) {
     requestBody.resolution = resolution;
   }
@@ -865,6 +879,9 @@ export async function submitGridImageRequest(params: {
     retryOn429: true,
   });
   console.log('[GridImageAPI] Response received');
+
+  const extractedImage = extractImageResponseValue(data);
+  if (extractedImage) return { imageUrl: extractedImage };
 
   // GPT Image 可能通过 images/generations 返回 choices 格式
   if (data.choices?.[0]?.message?.content) {

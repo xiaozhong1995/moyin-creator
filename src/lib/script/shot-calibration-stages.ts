@@ -57,6 +57,8 @@ export interface GlobalContext {
   currentEpisode?: number;
   /** 剧级上下文摘要（由 buildSeriesContextSummary 生成） */
   seriesContextSummary?: string;
+  /** Explicit user-confirmed project decisions, never AI candidates. */
+  confirmedMemory?: string;
 }
 
 export interface CalibrationOptions {
@@ -97,6 +99,7 @@ export async function calibrateShotsMultiStage(
 
   // 叙事锚点：故事核心 + 世界观 + 核心冲突（截断避免过长）
   const narrativeAnchorParts = [
+    globalContext.confirmedMemory ? `【用户确认的项目决策，优先遵循】\n${globalContext.confirmedMemory}` : '',
     seriesCtx ? `【剧级知识】\n${seriesCtx}` : '',
     outline ? `【故事核心】\n${outline.slice(0, 600)}` : '',
     worldSetting ? `【世界观/规则】\n${worldSetting.slice(0, 400)}` : '',
