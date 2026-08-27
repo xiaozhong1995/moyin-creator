@@ -77,7 +77,7 @@ function validationIssues(error: unknown): StructuredValidationIssue[] {
 
 function formatIssuePath(path: PropertyKey[]): string {
   return path.reduce<string>((result, segment) => (
-    typeof segment === 'number' ? `${result}[${segment}]` : result ? `${result}.${segment}` : String(segment)
+    typeof segment === 'number' ? `${result}[${segment}]` : result ? `${result}.${String(segment)}` : String(segment)
   ), 'data');
 }
 
