@@ -25,6 +25,7 @@ release/
 .spec-workflow/
 .tmp/
 .tmp-*
+.worktrees/
 .backup-assets-panel/
 backups/
 
