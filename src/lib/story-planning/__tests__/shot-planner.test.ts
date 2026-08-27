@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { splitStoryBeatsForShotPlanning } from '@/lib/story-planning/shot-planner';
+import { planSceneShots, splitStoryBeatsForShotPlanning } from '@/lib/story-planning/shot-planner';
 import * as promptPlanner from '@/lib/story-planning/prompt-planner';
 
 const promptBundle = {
@@ -34,6 +34,16 @@ describe('shot planning batches', () => {
     expect(splitStoryBeatsForShotPlanning(beats, 3).flat().map(beat => beat.id)).toEqual(
       beats.map(beat => beat.id),
     );
+  });
+
+  it('rejects an empty beat plan before it can request invented shots', async () => {
+    await expect(planSceneShots(
+      {} as never,
+      {} as never,
+      { meta: { artifactId: 'art_beats' }, data: { totalDurationEstimate: 0, beats: [] } } as never,
+      'run_1',
+      'task_1',
+    )).rejects.toThrow('STORY_BEAT_PLAN_EMPTY');
   });
 });
 

@@ -1,20 +1,20 @@
 import { canonicalHash } from '@/lib/story-planning/hash';
 import {
   ArtifactTypeSchema,
-  PromptBundleSetSchema,
+  PromptBundleSetExampleSchema,
   QualityReviewSchema,
   SceneUnderstandingSchema,
-  ShotPlanSchema,
-  StoryBeatPlanSchema,
+  ShotPlanExampleSchema,
+  StoryBeatPlanExampleSchema,
 } from '@/lib/story-planning/contracts';
 import { ChapterEventPlanSchema } from '@/lib/novel/event-extractor';
 import type { ResolvedSkill, SkillFrontmatter, SkillSource, SkillValidationResult } from '@/types/skill';
 
 const schemaByArtifactType = {
   'scene-understanding': SceneUnderstandingSchema,
-  'story-beat-plan': StoryBeatPlanSchema,
-  'shot-plan': ShotPlanSchema,
-  'prompt-bundle': PromptBundleSetSchema,
+  'story-beat-plan': StoryBeatPlanExampleSchema,
+  'shot-plan': ShotPlanExampleSchema,
+  'prompt-bundle': PromptBundleSetExampleSchema,
   'quality-review': QualityReviewSchema,
   'chapter-event-plan': ChapterEventPlanSchema,
 };

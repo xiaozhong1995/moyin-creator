@@ -64,6 +64,7 @@ export async function planSceneShots(
   taskId: string,
   signal?: AbortSignal,
 ) {
+  assertNonEmptyPlanningItems(beats.data.beats, 'STORY_BEAT_PLAN_EMPTY');
   const skill = await getPlanningSkill('shot_planning', input.projectId);
   const scene = compactScene(input.scene);
   const characters = getRelevantCharacters(input);
@@ -82,8 +83,7 @@ export async function planSceneShots(
     skillRefs: [{ id: skill.id, version: skill.version, contentHash: skill.contentHash }],
   });
 
-  const beatBatches = splitStoryBeatsForShotPlanning(beats.data.beats);
-  const batches = beatBatches.length > 0 ? beatBatches : [[]];
+  const batches = splitStoryBeatsForShotPlanning(beats.data.beats);
   const plannedShots: ShotPlan['shots'] = [];
   const rawResponses: string[] = [];
 

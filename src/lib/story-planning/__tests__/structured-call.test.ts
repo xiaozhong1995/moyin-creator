@@ -141,19 +141,21 @@ describe('structured call prompts', () => {
   });
 
   it('repairs data that fails the requested schema', async () => {
+    const initialResponse = JSON.stringify({
+      meta: metadata,
+      status: 'validated',
+      data: { invalid: true },
+      warnings: [],
+    });
+    const repairedResponse = JSON.stringify({
+      meta: metadata,
+      status: 'validated',
+      data: { value: 'repaired' },
+      warnings: [],
+    });
     vi.mocked(callFeatureAPI)
-      .mockResolvedValueOnce(JSON.stringify({
-        meta: metadata,
-        status: 'validated',
-        data: { invalid: true },
-        warnings: [],
-      }))
-      .mockResolvedValueOnce(JSON.stringify({
-        meta: metadata,
-        status: 'validated',
-        data: { value: 'repaired' },
-        warnings: [],
-      }));
+      .mockResolvedValueOnce(initialResponse)
+      .mockResolvedValueOnce(repairedResponse);
 
     const result = await callStructured({
       systemPrompt: 'base prompt',
@@ -164,6 +166,7 @@ describe('structured call prompts', () => {
 
     expect(result.data).toEqual({ value: 'repaired' });
     expect(result.repaired).toBe(true);
+    expect(result.rawResponse).toBe(repairedResponse);
     expect(vi.mocked(callFeatureAPI)).toHaveBeenCalledTimes(2);
     expect(vi.mocked(callFeatureAPI).mock.calls[0]?.[3]).toEqual(expect.objectContaining({ jsonMode: true }));
     expect(vi.mocked(callFeatureAPI).mock.calls[1]?.[3]).toEqual(expect.objectContaining({ jsonMode: true }));

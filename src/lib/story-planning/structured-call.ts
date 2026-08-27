@@ -158,6 +158,7 @@ export async function callStructured<T>(input: StructuredCallInput<T>): Promise<
     jsonMode: true,
   }));
 
+  let acceptedResponse = rawResponse;
   let parsed: ArtifactEnvelope;
   let repaired = false;
   let data: T;
@@ -177,6 +178,7 @@ export async function callStructured<T>(input: StructuredCallInput<T>): Promise<
     try {
       parsed = parseArtifactResponse(repairedResponse);
       data = input.schema.parse(parsed.data);
+      acceptedResponse = repairedResponse;
     } catch (repairError) {
       throw new StructuredOutputError(
         input.metadata.artifactType,
@@ -202,7 +204,7 @@ export async function callStructured<T>(input: StructuredCallInput<T>): Promise<
     };
   }
 
-  return { artifact: parsed, data, rawResponse, repaired };
+  return { artifact: parsed, data, rawResponse: acceptedResponse, repaired };
 }
 
 export const EmptyObjectSchema = z.record(z.string(), z.unknown());
