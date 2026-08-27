@@ -214,7 +214,7 @@ describe('structured call prompts', () => {
     })).rejects.toMatchObject({
       name: 'StructuredOutputError',
       artifactType: 'prompt-bundle',
-      message: expect.stringContaining('videoPromptZh 必须为文本'),
+      message: expect.stringContaining('第 1 个提示词包的 videoPromptZh 必须为文本'),
     });
   });
 });

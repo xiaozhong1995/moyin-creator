@@ -36,10 +36,17 @@ export class StructuredOutputError extends Error {
   ) {
     const issue = repairIssues[0] || initialIssues[0];
     const field = issue?.path.at(-1);
+    const bundleIndex = issue?.path.findIndex(segment => segment === 'bundles');
+    const itemIndex = bundleIndex === undefined || bundleIndex < 0
+      ? undefined
+      : issue?.path[bundleIndex + 1];
     const artifactName = artifactType === 'prompt-bundle' ? '动态提示词' : 'AI 规划结果';
     const fieldName = typeof field === 'string' ? field : '返回数据';
+    const location = artifactType === 'prompt-bundle' && typeof itemIndex === 'number'
+      ? `第 ${itemIndex + 1} 个提示词包的 ${fieldName}`
+      : fieldName;
     const requirement = issue?.expected === 'string' ? '必须为文本' : '格式不正确';
-    super(`${artifactName}格式无效：${fieldName} ${requirement}。系统已自动修复一次，请重试。`);
+    super(`${artifactName}格式无效：${location} ${requirement}。系统已自动修复一次，请重试。`);
     this.name = 'StructuredOutputError';
   }
 }
