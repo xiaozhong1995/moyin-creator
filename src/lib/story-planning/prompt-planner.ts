@@ -9,8 +9,8 @@ import type { PlanningSceneInput } from './types';
 const MAX_SHOTS_PER_PROMPT_REQUEST = 2;
 const VIDEO_PROMPT_QUALITY_INSTRUCTIONS = `
 每个视频提示词都必须是单一连续镜头内的同一动作，不能新增剧情、切镜或未提供的场景事实。图片转视频时，重点描述镜头移动、主体动画和环境/道具变化，不要重复堆砌首帧已有的静态外观。
-videoPromptZh 和 videoPrompt 必须直接写出完整时间线。时长 8 秒及以上的镜头必须用至少 3 个连续时间段覆盖从 0 秒到结束秒数，分别表现起始、发展和落点；例如 12 秒可写 0-4s、4-8s、8-12s。较短镜头也必须从 0 秒覆盖到结束。
-每个镜头至少描述人物表演、道具或环境变化、镜头或焦点变化三类中的两类真实动态；promptSections.characterPerformance、objectChanges、camera、audio 都不能留空。不存在人物或可辨识声音时，要明确写“无人”或“无可辨识声音”，不要留空。音频需要与画面节奏匹配。
+videoPromptZh 和 videoPrompt 必须直接写出从 0 秒连续覆盖到镜头结束的时间线。由你根据动作复杂度决定使用一个持续时间段还是多个自然演进阶段；长镜头绝不能为了凑段数机械均分。多个阶段必须是同一动作的自然发展，不能跳切、换地点或新增剧情。
+直接交付的 videoPromptZh 和 videoPrompt 都必须清楚写入与镜头相称的可见动态（人物、道具/环境、镜头/焦点按创作需要选择）和声音设计；不存在人物或可辨识声音时，要明确写“无人”或“无可辨识声音”。promptSections 仅用于说明，不能替代成片提示词。音频需要与画面节奏匹配。
 promptQuality 只能如实汇总上面的内容，不能替代实际提示词。`;
 
 export function splitShotsForPromptPlanning<T>(shots: T[], maxShots = MAX_SHOTS_PER_PROMPT_REQUEST): T[][] {

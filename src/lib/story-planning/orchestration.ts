@@ -10,6 +10,7 @@ import { planSceneBeats } from './beat-planner';
 import { planSceneShots } from './shot-planner';
 import { planScenePrompts } from './prompt-planner';
 import { reviewScenePlan } from './quality-reviewer';
+import { mergeQualityReviews, reviewPromptSemantics } from './semantic-reviewer';
 import { mapPlanToShots } from './mapper';
 import { canonicalHash } from './hash';
 import { validatePlanApproval } from './approval';
@@ -125,7 +126,6 @@ export async function planEpisodeShots(projectId: string, episodeIndex: number, 
 
       run.stage = 'review';
       taskStore.setProgress(run.taskId, { current: 4, total: 5, message: '质量检查' }, 'review');
-      const review = reviewScenePlan(shots.data, prompts.data);
       const reviewMeta = {
         ...prompts.meta,
         artifactId: 'art_' + nanoid(),
@@ -134,6 +134,15 @@ export async function planEpisodeShots(projectId: string, episodeIndex: number, 
         sourceHash: await canonicalHash({ shots: shots.data, prompts: prompts.data }),
         createdAt: Date.now(),
       };
+      const structuralReview = reviewScenePlan(shots.data, prompts.data);
+      const semanticReview = await reviewPromptSemantics({
+        projectId,
+        shots: shots.data,
+        prompts: prompts.data,
+        metadata: reviewMeta,
+        signal: options.signal,
+      });
+      const review = mergeQualityReviews(structuralReview, semanticReview);
       await storyArtifactRepository.save(projectId, { meta: reviewMeta, status: review.passed ? 'validated' : 'blocked', data: review, warnings: [] });
       taskStore.addArtifacts(run.taskId, [reviewMeta.artifactId]);
       taskStore.setCheckpoint(run.taskId, { stage: 'review', artifactIds: [reviewMeta.artifactId], itemIds: [context.scene.id] });

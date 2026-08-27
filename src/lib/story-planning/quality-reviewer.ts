@@ -1,16 +1,11 @@
 import type { PromptBundleSet, QualityReview, ShotPlan } from './contracts';
 
-const LONG_SHOT_DURATION_SECONDS = 8;
 const TIME_RANGE_PATTERN = /^(\d+(?:\.\d+)?)\s*(?:-|–|—|至|到|to)\s*(\d+(?:\.\d+)?)\s*(?:s|秒)$/i;
 const INLINE_TIME_RANGE_PATTERN = /\d+(?:\.\d+)?\s*(?:-|–|—|至|到|to)\s*\d+(?:\.\d+)?\s*(?:s|秒)/gi;
 
 interface TimelineRange {
   start: number;
   end: number;
-}
-
-function requiredTimelineSegments(duration: number): number {
-  return duration >= LONG_SHOT_DURATION_SECONDS ? 3 : 1;
 }
 
 function parseTimelineRange(range: string): TimelineRange | undefined {
@@ -21,12 +16,19 @@ function parseTimelineRange(range: string): TimelineRange | undefined {
   return Number.isFinite(start) && Number.isFinite(end) && end > start ? { start, end } : undefined;
 }
 
-function timeRangeCount(prompt: string): number {
-  return [...prompt.matchAll(INLINE_TIME_RANGE_PATTERN)].length;
+function parseInlineTimelineRanges(prompt: string): TimelineRange[] {
+  return [...prompt.matchAll(INLINE_TIME_RANGE_PATTERN)]
+    .map(match => parseTimelineRange(match[0]))
+    .filter((range): range is TimelineRange => Boolean(range));
 }
 
-function hasText(value: string): boolean {
-  return value.trim().length > 0;
+function coversWholeShot(ranges: TimelineRange[], duration: number): boolean {
+  return ranges.length > 0
+    && Math.abs(ranges[0].start) < 0.1
+    && Math.abs(ranges.at(-1)!.end - duration) < 0.1
+    && ranges.every((range, rangeIndex) => (
+      rangeIndex === 0 || Math.abs(range.start - ranges[rangeIndex - 1].end) < 0.1
+    ));
 }
 
 export function reviewScenePlan(shots: ShotPlan, prompts: PromptBundleSet): QualityReview {
@@ -54,15 +56,7 @@ export function reviewScenePlan(shots: ShotPlan, prompts: PromptBundleSet): Qual
     if (shot.needsEndFrame && (!prompt.endFramePrompt || !prompt.endFramePromptZh)) {
       issues.push({ code: 'END_FRAME_PROMPT_MISSING', severity: 'error', plannedShotId: shot.id, message: '需要尾帧但缺少尾帧提示词' });
     }
-    const minimumSegments = requiredTimelineSegments(shot.duration);
     const timeline = prompt.promptSections.actionTimeline;
-    if (timeline.length < minimumSegments) {
-      issues.push({
-        code: 'VIDEO_PROMPT_TIMELINE_TOO_COARSE', severity: 'error', plannedShotId: shot.id,
-        field: 'promptSections.actionTimeline',
-        message: `${shot.duration} 秒镜头至少需要 ${minimumSegments} 个连续时间段，表现同一动作的起始、发展与落点`,
-      });
-    }
     const ranges = timeline.map(item => parseTimelineRange(item.range));
     if (ranges.some(range => !range)) {
       issues.push({
@@ -71,13 +65,7 @@ export function reviewScenePlan(shots: ShotPlan, prompts: PromptBundleSet): Qual
         message: '动作时间线必须使用如 0-4s 或 4-8 秒的连续时间范围',
       });
     } else if (ranges.length > 0) {
-      const validRanges = ranges as TimelineRange[];
-      const coversWholeShot = Math.abs(validRanges[0].start) < 0.1
-        && Math.abs(validRanges.at(-1)!.end - shot.duration) < 0.1
-        && validRanges.every((range, rangeIndex) => (
-          rangeIndex === 0 || Math.abs(range.start - validRanges[rangeIndex - 1].end) < 0.1
-        ));
-      if (!coversWholeShot) {
+      if (!coversWholeShot(ranges as TimelineRange[], shot.duration)) {
         issues.push({
           code: 'VIDEO_PROMPT_TIMELINE_INCOMPLETE', severity: 'error', plannedShotId: shot.id,
           field: 'promptSections.actionTimeline',
@@ -85,31 +73,24 @@ export function reviewScenePlan(shots: ShotPlan, prompts: PromptBundleSet): Qual
         });
       }
     }
-    if (timeRangeCount(prompt.videoPromptZh) < minimumSegments || timeRangeCount(prompt.videoPrompt) < minimumSegments) {
-      issues.push({
-        code: 'VIDEO_PROMPT_TIMELINE_NOT_RENDERED', severity: 'error', plannedShotId: shot.id,
-        field: 'videoPromptZh',
-        message: '中英文视频提示词都必须直接呈现完整的分段时间线',
-      });
-    }
-    const visualMotionTracks = [
-      prompt.promptSections.characterPerformance,
-      prompt.promptSections.objectChanges,
-      prompt.promptSections.camera,
-    ].filter(hasText).length;
-    if (visualMotionTracks < 2) {
-      issues.push({
-        code: 'VIDEO_PROMPT_MOTION_INSUFFICIENT', severity: 'error', plannedShotId: shot.id,
-        field: 'promptSections',
-        message: '视频提示词至少要描述人物、道具或环境、镜头三类中的两类真实动态变化',
-      });
-    }
-    if (!hasText(prompt.promptSections.audio)) {
-      issues.push({
-        code: 'VIDEO_PROMPT_AUDIO_MISSING', severity: 'error', plannedShotId: shot.id,
-        field: 'promptSections.audio',
-        message: '视频提示词必须明确声音设计；无声音时也要写明无可辨识声音',
-      });
+    const renderedTimelines = [
+      { field: 'videoPromptZh', label: '中文', ranges: parseInlineTimelineRanges(prompt.videoPromptZh) },
+      { field: 'videoPrompt', label: '英文', ranges: parseInlineTimelineRanges(prompt.videoPrompt) },
+    ];
+    for (const renderedTimeline of renderedTimelines) {
+      if (renderedTimeline.ranges.length === 0) {
+        issues.push({
+          code: 'VIDEO_PROMPT_RENDERED_TIMELINE_INVALID', severity: 'error', plannedShotId: shot.id,
+          field: renderedTimeline.field,
+          message: `${renderedTimeline.label}视频提示词必须直接写出动作时间线`,
+        });
+      } else if (!coversWholeShot(renderedTimeline.ranges, shot.duration)) {
+        issues.push({
+          code: 'VIDEO_PROMPT_RENDERED_TIMELINE_INCOMPLETE', severity: 'error', plannedShotId: shot.id,
+          field: renderedTimeline.field,
+          message: `${renderedTimeline.label}视频提示词的时间线必须从 0 秒连续覆盖到镜头结束，不能跳段或重叠`,
+        });
+      }
     }
     if (shot.duration < 3 && (shot.dialogue || '').length > 18) {
       issues.push({ code: 'DURATION_TOO_SHORT', severity: 'warning', plannedShotId: shot.id, field: 'duration', message: '对白长度与镜头时长可能不匹配' });

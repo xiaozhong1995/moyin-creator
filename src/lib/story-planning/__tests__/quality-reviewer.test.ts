@@ -37,7 +37,7 @@ describe('quality review', () => {
     expect(review.passed).toBe(false);
   });
 
-  it('blocks a 12-second prompt that compresses its action into one time range', () => {
+  it('allows the model to keep a 12-second shot as one sustained action', () => {
     const review = reviewScenePlan({ totalDuration: 12, shots: [{ ...shot, duration: 12, needsEndFrame: false }] }, {
       bundles: [{
         plannedShotId: 'shot_1', imagePrompt: 'start', imagePromptZh: '首帧',
@@ -54,13 +54,37 @@ describe('quality review', () => {
       }],
     });
 
-    expect(review.issues.map(issue => issue.code)).toEqual(expect.arrayContaining([
+    expect(review.issues.map(issue => issue.code)).not.toEqual(expect.arrayContaining([
       'VIDEO_PROMPT_TIMELINE_TOO_COARSE',
       'VIDEO_PROMPT_TIMELINE_NOT_RENDERED',
     ]));
   });
 
-  it('blocks a long prompt that claims quality but describes only one visual motion track', () => {
+  it('blocks delivered prompts whose displayed time ranges do not continuously cover the shot', () => {
+    const review = reviewScenePlan({ totalDuration: 12, shots: [{ ...shot, duration: 12, needsEndFrame: false }] }, {
+      bundles: [{
+        plannedShotId: 'shot_1', imagePrompt: 'start', imagePromptZh: '首帧',
+        videoPrompt: '1-4s she hesitates. 4-8s the curtain sways. 8-12s the camera settles on the doorway.',
+        videoPromptZh: '1-4 秒，她迟疑。4-8 秒，门帘摆动。8-12 秒，镜头停在门口。',
+        promptSections: {
+          actionTimeline: [
+            { range: '0-4s', action: '她迟疑迈步。' },
+            { range: '4-8s', action: '门帘摆动。' },
+            { range: '8-12s', action: '镜头落在门口。' },
+          ],
+          characterPerformance: '她迟疑迈步。',
+          objectChanges: '门帘在风中摆动。',
+          camera: '镜头跟随并停在门口。',
+          audio: '低沉风声与脚步声。',
+        },
+        promptQuality: { dynamicVerbCount: 3, hasCameraMotion: true, hasStateTransition: true, hasAudio: true },
+      }],
+    });
+
+    expect(review.issues.map(issue => issue.code)).toContain('VIDEO_PROMPT_RENDERED_TIMELINE_INCOMPLETE');
+  });
+
+  it('leaves visual-motion adequacy to the semantic model review', () => {
     const review = reviewScenePlan({ totalDuration: 12, shots: [{ ...shot, duration: 12, needsEndFrame: false }] }, {
       bundles: [{
         plannedShotId: 'shot_1', imagePrompt: 'start', imagePromptZh: '首帧',
@@ -81,7 +105,8 @@ describe('quality review', () => {
       }],
     });
 
-    expect(review.issues.map(issue => issue.code)).toContain('VIDEO_PROMPT_MOTION_INSUFFICIENT');
+    expect(review.issues.map(issue => issue.code)).not.toContain('VIDEO_PROMPT_MOTION_INSUFFICIENT');
+    expect(review.issues.map(issue => issue.code)).not.toContain('VIDEO_PROMPT_AUDIO_MISSING');
   });
 
   it('accepts a long prompt whose three continuous phases render two visual motion tracks', () => {
