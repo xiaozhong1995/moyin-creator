@@ -74,6 +74,24 @@ describe('semantic prompt review', () => {
     expect(review.passed).toBe(false);
     expect(String(vi.mocked(callFeatureAPI).mock.calls[0]?.[1])).toContain('实际交付给视频模型');
     expect(String(vi.mocked(callFeatureAPI).mock.calls[0]?.[2])).toContain(prompts.bundles[0].videoPromptZh);
+    expect(String(vi.mocked(callFeatureAPI).mock.calls[0]?.[2])).not.toContain('promptSections');
+    expect(String(vi.mocked(callFeatureAPI).mock.calls[0]?.[2])).not.toContain('promptQuality');
+  });
+
+  it('rejects a semantic finding that is outside the delivered-prompt review scope', async () => {
+    vi.mocked(callFeatureAPI).mockResolvedValue(JSON.stringify({
+      meta: metadata, status: 'validated',
+      data: {
+        passed: false,
+        score: 70,
+        issues: [{ code: 'GENERIC_ISSUE', severity: 'error', plannedShotId: 'unknown_shot', field: 'promptSections', message: '无关问题。' }],
+        autoFixes: [],
+      },
+      warnings: [],
+    }));
+
+    await expect(reviewPromptSemantics({ projectId: 'project_1', shots, prompts, metadata }))
+      .rejects.toThrow('SEMANTIC_REVIEW_INVALID');
   });
 
   it('blocks the plan when either structural or semantic review reports an error', () => {
