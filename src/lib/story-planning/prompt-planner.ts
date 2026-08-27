@@ -7,6 +7,11 @@ import { PromptBundleSetSchema, assertNonEmptyPlanningItems, type PromptBundleSe
 import type { PlanningSceneInput } from './types';
 
 const MAX_SHOTS_PER_PROMPT_REQUEST = 2;
+const VIDEO_PROMPT_QUALITY_INSTRUCTIONS = `
+每个视频提示词都必须是单一连续镜头内的同一动作，不能新增剧情、切镜或未提供的场景事实。图片转视频时，重点描述镜头移动、主体动画和环境/道具变化，不要重复堆砌首帧已有的静态外观。
+videoPromptZh 和 videoPrompt 必须直接写出完整时间线。时长 8 秒及以上的镜头必须用至少 3 个连续时间段覆盖从 0 秒到结束秒数，分别表现起始、发展和落点；例如 12 秒可写 0-4s、4-8s、8-12s。较短镜头也必须从 0 秒覆盖到结束。
+每个镜头至少描述人物表演、道具或环境变化、镜头或焦点变化三类中的两类真实动态；promptSections.characterPerformance、objectChanges、camera、audio 都不能留空。不存在人物或可辨识声音时，要明确写“无人”或“无可辨识声音”，不要留空。音频需要与画面节奏匹配。
+promptQuality 只能如实汇总上面的内容，不能替代实际提示词。`;
 
 export function splitShotsForPromptPlanning<T>(shots: T[], maxShots = MAX_SHOTS_PER_PROMPT_REQUEST): T[][] {
   if (!Number.isInteger(maxShots) || maxShots < 1) {
@@ -87,7 +92,7 @@ export async function planScenePrompts(
       sourceHash: await canonicalHash(batchPayload),
     });
     const result = await callStructured<PromptBundleSet>({
-      systemPrompt: skill.content + '\n本次只处理当前批次的镜头；每批最多 2 个镜头。Return an ArtifactEnvelope with data matching prompt-bundle.',
+      systemPrompt: `${skill.content}\n${VIDEO_PROMPT_QUALITY_INSTRUCTIONS}\n本次只处理当前批次的镜头；每批最多 2 个镜头。Return an ArtifactEnvelope with data matching prompt-bundle.`,
       userPrompt: JSON.stringify({ meta: batchMeta, payload: batchPayload }),
       schema: PromptBundleSetSchema,
       metadata: batchMeta,
