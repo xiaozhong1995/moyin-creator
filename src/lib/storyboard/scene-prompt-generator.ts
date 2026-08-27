@@ -106,6 +106,16 @@ function cleanVisionPromptJson(content: string): string {
   return content.replace(/```json\n?|\n?```/g, '').trim();
 }
 
+function formatVisionPromptSchemaError(error: z.ZodError): Error {
+  const issue = error.issues[0];
+  const path = issue?.path.reduce<string>((result, segment) => (
+    typeof segment === 'number'
+      ? `${result}[${segment}]`
+      : result ? `${result}.${String(segment)}` : String(segment)
+  ), '') || 'response';
+  return new Error(`VISION_PROMPT_RESPONSE_INVALID: AI 返回的提示词结构无效（${path}）`);
+}
+
 function textFromModelValue(value: unknown, field: string, required = true): string {
   if (typeof value === 'string' && (value.trim() || !required)) return value;
   if (Array.isArray(value) && value.every(item => typeof item === 'string')) {
@@ -179,7 +189,9 @@ export function parseVisionPromptResponse(content: string, expectedSceneIds: num
   } catch {
     throw new Error('VISION_PROMPT_JSON_INVALID: AI 响应不是有效的 JSON 格式');
   }
-  const response = VisionPromptResponseSchema.parse(parsed);
+  const validation = VisionPromptResponseSchema.safeParse(parsed);
+  if (!validation.success) throw formatVisionPromptSchemaError(validation.error);
+  const response = validation.data;
   const prompts = response.prompts.map(mapVisionPrompt);
   assertExactSceneIds(expectedSceneIds, prompts.map(prompt => prompt.id));
   return prompts;

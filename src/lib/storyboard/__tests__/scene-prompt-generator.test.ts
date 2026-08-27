@@ -39,6 +39,15 @@ describe('vision storyboard prompt response', () => {
     }), [1])).toThrow('imagePrompt');
   });
 
+  it.each([
+    ['omits the prompts array', {}],
+    ['returns an empty prompts array', { prompts: [] }],
+    ['returns a non-numeric scene id', { prompts: [{ ...validPrompt, id: '1' }] }],
+  ])('returns a domain error when the response %s', (_description, response) => {
+    expect(() => parseVisionPromptResponse(JSON.stringify(response), [1]))
+      .toThrow('VISION_PROMPT_RESPONSE_INVALID');
+  });
+
   it('rejects a response that omits a requested scene', () => {
     expect(() => parseVisionPromptResponse(JSON.stringify({ prompts: [validPrompt] }), [1, 2]))
       .toThrow('VISION_PROMPT_SCENE_MISSING');
