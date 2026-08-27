@@ -3,7 +3,7 @@ import { canonicalHash } from './hash';
 import { createArtifactMeta } from './metadata';
 import { getPlanningSkill } from '@/lib/skills/builtin';
 import { callStructured } from './structured-call';
-import { ShotPlanSchema, type SceneUnderstanding, type StoryBeatPlan, type ShotPlan } from './contracts';
+import { ShotPlanSchema, assertNonEmptyPlanningItems, type SceneUnderstanding, type StoryBeatPlan, type ShotPlan } from './contracts';
 import type { PlanningSceneInput } from './types';
 
 const MAX_BEATS_PER_SHOT_REQUEST = 3;
@@ -112,6 +112,7 @@ export async function planSceneShots(
       options: { maxTokens: 10000 },
       signal,
     });
+    assertNonEmptyPlanningItems(result.data.shots, `SHOT_PLAN_EMPTY: 第${batchIndex + 1}批`);
     rawResponses.push(result.rawResponse);
 
     const previousShotId = plannedShots.at(-1)?.id;

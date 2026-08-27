@@ -3,7 +3,7 @@ import { canonicalHash } from './hash';
 import { createArtifactMeta } from './metadata';
 import { getPlanningSkill } from '@/lib/skills/builtin';
 import { callStructured } from './structured-call';
-import { PromptBundleSetSchema, type PromptBundleSet, type ShotPlan } from './contracts';
+import { PromptBundleSetSchema, assertNonEmptyPlanningItems, type PromptBundleSet, type ShotPlan } from './contracts';
 import type { PlanningSceneInput } from './types';
 
 const MAX_SHOTS_PER_PROMPT_REQUEST = 2;
@@ -52,6 +52,7 @@ export async function planScenePrompts(
   taskId: string,
   signal?: AbortSignal,
 ) {
+  assertNonEmptyPlanningItems(shots.data.shots, 'SHOT_PLAN_EMPTY');
   const skill = await getPlanningSkill('video_prompt_writing', input.projectId);
   const payload = { scene: input.scene, rawContent: input.rawScene.content, shots: shots.data, promptLanguage: 'zh+en', memory: input.memory.text };
   const sourceHash = await canonicalHash(payload);
@@ -93,6 +94,7 @@ export async function planScenePrompts(
       options: { maxTokens: 10000 },
       signal,
     });
+    assertNonEmptyPlanningItems(result.data.bundles, `PROMPT_BUNDLE_EMPTY: 第${batchIndex + 1}批`);
     assertPromptBundleCoverage(batchShots.map(shot => shot.id), result.data.bundles, batchIndex + 1);
     bundles.push(...result.data.bundles);
     rawResponses.push(result.rawResponse);

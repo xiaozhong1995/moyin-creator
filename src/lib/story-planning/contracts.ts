@@ -119,12 +119,12 @@ export const StoryBeatSchema = z.object({
 
 export const StoryBeatPlanSchema = z.object({
   totalDurationEstimate: z.number().nonnegative(),
-  beats: z.array(StoryBeatSchema).min(1),
+  beats: z.array(StoryBeatSchema),
 });
 
 export const ShotPlanSchema = z.object({
   totalDuration: z.number().nonnegative(),
-  shots: z.array(PlannedShotSchema).min(1),
+  shots: z.array(PlannedShotSchema),
 });
 
 export const PromptBundleSchema = z.object({
@@ -150,7 +150,11 @@ export const PromptBundleSchema = z.object({
   }),
 });
 
-export const PromptBundleSetSchema = z.object({ bundles: z.array(PromptBundleSchema).min(1) });
+export const PromptBundleSetSchema = z.object({ bundles: z.array(PromptBundleSchema) });
+
+export function assertNonEmptyPlanningItems(items: readonly unknown[], code: string): void {
+  if (items.length === 0) throw new Error(`${code}: 模型未生成任何结果`);
+}
 
 export const QualityReviewSchema = z.object({
   passed: z.boolean(),

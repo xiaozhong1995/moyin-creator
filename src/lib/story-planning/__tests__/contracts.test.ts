@@ -3,6 +3,7 @@ import {
   ArtifactEnvelopeSchema,
   PlannedShotSchema,
   PromptBundleSetSchema,
+  assertNonEmptyPlanningItems,
   parseArtifactResponse,
   ShotPlanSchema,
   StoryBeatPlanSchema,
@@ -248,10 +249,10 @@ describe('story planning contracts', () => {
     expect(() => PlannedShotSchema.parse({ ...shot, duration: 16 })).toThrow();
   });
 
-  it('rejects empty beat, shot, and prompt collections', () => {
-    expect(() => StoryBeatPlanSchema.parse({ totalDurationEstimate: 0, beats: [] })).toThrow();
-    expect(() => ShotPlanSchema.parse({ totalDuration: 0, shots: [] })).toThrow();
-    expect(() => PromptBundleSetSchema.parse({ bundles: [] })).toThrow();
+  it('rejects empty generated collections at the planning boundary', () => {
+    expect(() => assertNonEmptyPlanningItems([], 'STORY_BEAT_PLAN_EMPTY')).toThrow('STORY_BEAT_PLAN_EMPTY');
+    expect(() => assertNonEmptyPlanningItems([], 'SHOT_PLAN_EMPTY')).toThrow('SHOT_PLAN_EMPTY');
+    expect(() => assertNonEmptyPlanningItems([], 'PROMPT_BUNDLE_EMPTY')).toThrow('PROMPT_BUNDLE_EMPTY');
   });
 
   it('rejects a beat whose minimum shot count exceeds its maximum', () => {
