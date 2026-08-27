@@ -78,8 +78,8 @@ describe('semantic prompt review', () => {
     expect(String(vi.mocked(callFeatureAPI).mock.calls[0]?.[2])).not.toContain('promptQuality');
   });
 
-  it('rejects a semantic finding that is outside the delivered-prompt review scope', async () => {
-    vi.mocked(callFeatureAPI).mockResolvedValue(JSON.stringify({
+  it('fails only after a repaired semantic response remains outside review scope', async () => {
+    const invalidResponse = JSON.stringify({
       meta: metadata, status: 'validated',
       data: {
         passed: false,
@@ -88,10 +88,50 @@ describe('semantic prompt review', () => {
         autoFixes: [],
       },
       warnings: [],
-    }));
+    });
+    vi.mocked(callFeatureAPI)
+      .mockResolvedValueOnce(invalidResponse)
+      .mockResolvedValueOnce(invalidResponse);
 
     await expect(reviewPromptSemantics({ projectId: 'project_1', shots, prompts, metadata }))
-      .rejects.toThrow('SEMANTIC_REVIEW_INVALID');
+      .rejects.toThrow('AI 规划结果格式无效');
+    expect(vi.mocked(callFeatureAPI)).toHaveBeenCalledTimes(2);
+  });
+
+  it('re-evaluates delivered prompts with their original context during semantic repair', async () => {
+    vi.mocked(callFeatureAPI)
+      .mockResolvedValueOnce(JSON.stringify({
+        meta: metadata, status: 'validated',
+        data: {
+          passed: false,
+          score: 70,
+          issues: [{ code: 'GENERIC_ISSUE', severity: 'error', plannedShotId: 'unknown_shot', field: 'promptSections', message: '无关问题。' }],
+          autoFixes: [],
+        },
+        warnings: [],
+      }));
+
+    const repairedResponse = JSON.stringify({
+      meta: metadata, status: 'validated',
+      data: {
+        passed: false,
+        score: 70,
+        issues: [{
+          code: 'VIDEO_PROMPT_DELIVERED_MOTION_INSUFFICIENT', severity: 'error', plannedShotId: 'shot_1',
+          field: 'videoPromptZh', message: '实际交付提示词只有泛化运镜，未写入人物或环境动态。',
+        }],
+        autoFixes: [],
+      },
+      warnings: [],
+    });
+    vi.mocked(callFeatureAPI).mockResolvedValueOnce(repairedResponse);
+
+    await expect(reviewPromptSemantics({ projectId: 'project_1', shots, prompts, metadata }))
+      .resolves.toMatchObject({ passed: false, issues: [{ plannedShotId: 'shot_1' }] });
+    expect(vi.mocked(callFeatureAPI)).toHaveBeenCalledTimes(2);
+    expect(String(vi.mocked(callFeatureAPI).mock.calls[1]?.[1])).toContain('实际交付给视频模型');
+    expect(String(vi.mocked(callFeatureAPI).mock.calls[1]?.[2])).toContain(prompts.bundles[0].videoPromptZh);
+    expect(String(vi.mocked(callFeatureAPI).mock.calls[1]?.[2])).toContain('shot_1');
   });
 
   it('blocks the plan when either structural or semantic review reports an error', () => {

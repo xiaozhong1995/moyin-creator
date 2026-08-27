@@ -5,6 +5,8 @@ import { parseArtifactResponse, type ArtifactEnvelope, type ArtifactMeta, type A
 export interface StructuredCallInput<T> {
   systemPrompt: string;
   userPrompt: string;
+  repairContext?: string;
+  repairSystemPrompt?: string;
   schema: ZodType<T>;
   metadata: ArtifactMeta;
   options?: CallFeatureAPIOptions;
@@ -89,10 +91,14 @@ function formatValidationIssues(error: unknown): string {
   }).join('\n');
 }
 
-function buildRepairPrompt(raw: string, error: unknown): string {
+function buildRepairPrompt(raw: string, error: unknown, repairContext?: string): string {
   return [
     'Repair the following model output into one valid JSON object matching the requested artifact contract.',
     'Do not invent story facts. You may change a value representation when needed to meet the schema, including flattening a structured text value into a plain string.',
+    ...(repairContext ? [
+      'Authoritative input context: use it to re-evaluate the artifact. Do not drop findings merely to satisfy the schema.',
+      repairContext,
+    ] : []),
     'Validation problems:',
     formatValidationIssues(error),
     'Return JSON only.',
@@ -121,9 +127,10 @@ The data object must contain exactly these fields:
 {"totalDurationEstimate":number,"beats":[{"id":"string","order":number,"title":"string","sourceText":"string","narrativeFunction":"setup|development|escalation|turn|climax|aftermath|transition","action":"string","emotionalChange":"string","mustShow":["string"],"optionalShow":["string"],"durationEstimate":number,"durationReason":"string (required, never null; explain action/dialogue/pause/emotional change)","shotCountEstimate":{"min":number,"max":number}}]}`,
   'shot-plan': `
 The data object must contain exactly these fields:
-{"totalDuration":number,"shots":[{"id":"string","order":number,"beatId":"string","sourceText":"string","narrativeFunction":"setup|development|escalation|turn|climax|aftermath|transition","shotPurpose":"string","action":"string","visualDescription":"string","shotSize":"string","cameraAngle":"string","cameraPosition":"string","cameraMovement":"string","movementSpeed":"static|slow|normal|fast|whip","characterBlocking":"string","visualFocus":"string","rhythm":"string","dialogue":"string (optional)","ambientSound":"string (optional)","soundEffect":"string (optional)","duration":number 1-15 (never above 15),"durationReason":"string","durationSource":"ai|user|fallback","startState":"string","endState":"string","needsEndFrame":boolean,"continuity":{"axis":"string","screenSide":{"subject":"left|center|right|foreground|background"},"previousShotId":"string (optional)"}}]}
+{"totalDuration":number,"shots":[{"beatId":"string","sourceText":"string","narrativeFunction":"setup|development|escalation|turn|climax|aftermath|transition","shotPurpose":"string","action":"string","visualDescription":"string","shotSize":"string","cameraAngle":"string","cameraPosition":"string","cameraMovement":"string","movementSpeed":"static|slow|normal|fast|whip","characterBlocking":"string","visualFocus":"string","rhythm":"string","dialogue":"string (optional)","ambientSound":"string (optional)","soundEffect":"string (optional)","duration":number 1-15 (never above 15),"durationReason":"string","startState":"string","endState":"string","needsEndFrame":boolean,"continuity":{"axis":"string","screenSide":{"subject":"left|center|right|foreground|background"}}}]}
 movementSpeed must use exactly one English enum: static (固定), slow (缓慢), normal (正常), fast (快速), or whip (急摇/甩镜). Never return Chinese text for movementSpeed.
 durationReason must always be a non-empty string and must never be null. It must explain how the action, dialogue, pause, or visual change determines the duration.
+id, order, durationSource, and continuity.previousShotId are assigned locally from the generation workflow. Do not return them.
 For any action that would take more than 15 seconds（超过 15 秒）, split it into multiple shots（拆分为多个镜头）. Each split shot must have its own action phase, startState, endState, and continuity reference; never output one shot above 15 seconds.`,
   'prompt-bundle': `
 The data object must contain exactly these fields:
@@ -171,8 +178,11 @@ export async function callStructured<T>(input: StructuredCallInput<T>): Promise<
     repaired = true;
     const repairedResponse = await withAbort(callFeatureAPI(
       'script_analysis',
-      buildStructuredSystemPrompt('You are a strict JSON repair utility. Return only the requested JSON object.', input.metadata.artifactType),
-      buildRepairPrompt(rawResponse, initialError),
+      buildStructuredSystemPrompt(
+        input.repairSystemPrompt || 'You are a strict JSON repair utility. Return only the requested JSON object.',
+        input.metadata.artifactType,
+      ),
+      buildRepairPrompt(rawResponse, initialError, input.repairContext),
       { ...input.options, temperature: 0, disableThinking: true, jsonMode: true },
     ));
     try {

@@ -470,7 +470,6 @@ function normalizeArtifactData(
     return normalizedBeats === data.beats ? data : { ...data, beats: normalizedBeats };
   }
   let durationWasSplit = false;
-  const sourceIdsToLastPart = new Map<string, string>();
   const expandedShots = data.shots.flatMap(shot => {
     if (!shot || typeof shot !== 'object' || Array.isArray(shot)) return [shot];
     const shotRecord = shot as Record<string, unknown>;
@@ -478,7 +477,6 @@ function normalizeArtifactData(
     if (parts.length > 1) {
       durationWasSplit = true;
       const sourceId = typeof shotRecord.id === 'string' ? shotRecord.id : 'unnamed-shot';
-      sourceIdsToLastPart.set(sourceId, String(parts.at(-1)?.id));
       addWarning({
         code: 'DURATION_SPLIT',
         message: `镜头 ${sourceId} 的模型时长 ${shotRecord.duration} 秒超过 15 秒，已拆分为 ${parts.length} 个镜头`,
@@ -490,22 +488,29 @@ function normalizeArtifactData(
   const shots = expandedShots.map((shot, index) => {
     if (!shot || typeof shot !== 'object' || Array.isArray(shot)) return shot;
     const shotRecord = normalizeDurationReason(shot as Record<string, unknown>, 'shot', addWarning);
+    // These fields describe the local batch and are rewritten by the planner
+    // after validation, so they must not depend on a model echo.
+    const normalizedShot = {
+      ...shotRecord,
+      id: `generated-shot-${index + 1}`,
+      order: index + 1,
+      durationSource: 'ai',
+    };
     const continuity = shotRecord.continuity;
     if (!continuity || typeof continuity !== 'object' || Array.isArray(continuity)) {
-      return durationWasSplit ? { ...shotRecord, order: index + 1 } : shotRecord;
+      return durationWasSplit ? { ...normalizedShot, order: index + 1 } : normalizedShot;
     }
     const continuityRecord = continuity as Record<string, unknown>;
+    const { previousShotId: _modelPreviousShotId, ...localContinuity } = continuityRecord;
     const screenSide = continuityRecord.screenSide;
-    const previousShotId = typeof continuityRecord.previousShotId === 'string'
-      ? sourceIdsToLastPart.get(continuityRecord.previousShotId) || continuityRecord.previousShotId
-      : continuityRecord.previousShotId;
+    const previousShotId = index > 0 ? `generated-shot-${index}` : undefined;
     return {
-      ...shotRecord,
+      ...normalizedShot,
       ...(durationWasSplit ? { order: index + 1 } : {}),
       movementSpeed: normalizeMovementSpeed(shotRecord.movementSpeed),
       continuity: {
-        ...continuityRecord,
-        ...(previousShotId !== undefined ? { previousShotId } : {}),
+        ...localContinuity,
+        ...(previousShotId ? { previousShotId } : {}),
         ...(screenSide && typeof screenSide === 'object' && !Array.isArray(screenSide)
           ? {
             screenSide: Object.fromEntries(

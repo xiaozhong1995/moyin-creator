@@ -179,6 +179,47 @@ describe('story planning contracts', () => {
       .toContain('动作');
   });
 
+  it('derives shot duration provenance locally instead of trusting model labels', () => {
+    const value = JSON.parse(JSON.stringify(validFixture));
+    value.data.shots = [
+      { ...JSON.parse(JSON.stringify(shot)), id: 'shot_missing_source', durationSource: null },
+      { ...JSON.parse(JSON.stringify(shot)), id: 'shot_model_source', order: 2, durationSource: '模型生成' },
+      { ...JSON.parse(JSON.stringify(shot)), id: 'shot_wrong_source', order: 3, durationSource: 'user' },
+    ];
+    value.data.totalDuration = 18;
+
+    const artifact = parseArtifactResponse(JSON.stringify(value));
+    const shotPlan = ShotPlanSchema.parse(artifact.data);
+
+    expect(shotPlan.shots.map(item => item.durationSource)).toEqual(['ai', 'ai', 'ai']);
+  });
+
+  it('derives batch-local shot identity, order, and continuation references', () => {
+    const value = JSON.parse(JSON.stringify(validFixture));
+    value.data.shots = [
+      {
+        ...JSON.parse(JSON.stringify(shot)),
+        id: null,
+        order: 0,
+        continuity: { ...JSON.parse(JSON.stringify(shot)).continuity, previousShotId: { stale: true } },
+      },
+      {
+        ...JSON.parse(JSON.stringify(shot)),
+        id: '',
+        order: -2,
+        continuity: { ...JSON.parse(JSON.stringify(shot)).continuity, previousShotId: 7 },
+      },
+    ];
+    value.data.totalDuration = 12;
+
+    const artifact = parseArtifactResponse(JSON.stringify(value));
+    const shotPlan = ShotPlanSchema.parse(artifact.data);
+
+    expect(shotPlan.shots.map(item => item.id)).toEqual(['generated-shot-1', 'generated-shot-2']);
+    expect(shotPlan.shots.map(item => item.order)).toEqual([1, 2]);
+    expect(shotPlan.shots.map(item => item.continuity.previousShotId)).toEqual([undefined, 'generated-shot-1']);
+  });
+
   it('splits model-generated shot durations above 15 seconds without losing total duration', () => {
     const value = JSON.parse(JSON.stringify(validFixture));
     value.data.shots = [
