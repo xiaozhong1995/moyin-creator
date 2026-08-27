@@ -113,17 +113,18 @@ export const StoryBeatSchema = z.object({
   optionalShow: z.array(z.string()),
   durationEstimate: z.number().positive(),
   durationReason: z.string().min(1),
-  shotCountEstimate: z.object({ min: z.number().int().nonnegative(), max: z.number().int().positive() }),
+  shotCountEstimate: z.object({ min: z.number().int().nonnegative(), max: z.number().int().positive() })
+    .refine(value => value.min <= value.max, 'shotCountEstimate.min 不能大于 max'),
 });
 
 export const StoryBeatPlanSchema = z.object({
   totalDurationEstimate: z.number().nonnegative(),
-  beats: z.array(StoryBeatSchema),
+  beats: z.array(StoryBeatSchema).min(1),
 });
 
 export const ShotPlanSchema = z.object({
   totalDuration: z.number().nonnegative(),
-  shots: z.array(PlannedShotSchema),
+  shots: z.array(PlannedShotSchema).min(1),
 });
 
 export const PromptBundleSchema = z.object({
@@ -149,7 +150,7 @@ export const PromptBundleSchema = z.object({
   }),
 });
 
-export const PromptBundleSetSchema = z.object({ bundles: z.array(PromptBundleSchema) });
+export const PromptBundleSetSchema = z.object({ bundles: z.array(PromptBundleSchema).min(1) });
 
 export const QualityReviewSchema = z.object({
   passed: z.boolean(),

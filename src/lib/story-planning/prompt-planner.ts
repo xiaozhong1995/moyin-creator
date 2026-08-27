@@ -19,6 +19,32 @@ export function splitShotsForPromptPlanning<T>(shots: T[], maxShots = MAX_SHOTS_
   return batches;
 }
 
+export function assertPromptBundleCoverage(
+  expectedIds: readonly string[],
+  bundles: PromptBundleSet['bundles'],
+  batchIndex: number,
+): void {
+  const expected = new Set(expectedIds);
+  const counts = new Map<string, number>();
+  for (const bundle of bundles) {
+    counts.set(bundle.plannedShotId, (counts.get(bundle.plannedShotId) || 0) + 1);
+  }
+  const duplicateIds = [...counts.entries()]
+    .filter(([, count]) => count > 1)
+    .map(([id]) => id);
+  if (duplicateIds.length > 0) {
+    throw new Error(`PROMPT_BUNDLE_SHOT_DUPLICATE: 第${batchIndex}批镜头提示词重复（${duplicateIds.join(', ')}）`);
+  }
+  const unknownIds = [...counts.keys()].filter(id => !expected.has(id));
+  if (unknownIds.length > 0) {
+    throw new Error(`PROMPT_BUNDLE_SHOT_MISMATCH: 第${batchIndex}批包含未请求的镜头（${unknownIds.join(', ')}）`);
+  }
+  const missingIds = expectedIds.filter(id => !counts.has(id));
+  if (missingIds.length > 0) {
+    throw new Error(`PROMPT_BUNDLE_SHOT_MISSING: 第${batchIndex}批缺少镜头提示词（${missingIds.join(', ')}）`);
+  }
+}
+
 export async function planScenePrompts(
   input: PlanningSceneInput,
   shots: { meta: { artifactId: string }; data: ShotPlan },
@@ -67,14 +93,7 @@ export async function planScenePrompts(
       options: { maxTokens: 10000 },
       signal,
     });
-    const expectedIds = new Set(batchShots.map(shot => shot.id));
-    const actualIds = new Set(result.data.bundles.map(bundle => bundle.plannedShotId));
-    if (result.data.bundles.some(bundle => !expectedIds.has(bundle.plannedShotId))) {
-      throw new Error(`PROMPT_BUNDLE_SHOT_MISMATCH: 第${batchIndex + 1}批包含未请求的镜头`);
-    }
-    if (batchShots.some(shot => !actualIds.has(shot.id))) {
-      throw new Error(`PROMPT_BUNDLE_SHOT_MISSING: 第${batchIndex + 1}批缺少镜头提示词`);
-    }
+    assertPromptBundleCoverage(batchShots.map(shot => shot.id), result.data.bundles, batchIndex + 1);
     bundles.push(...result.data.bundles);
     rawResponses.push(result.rawResponse);
   }

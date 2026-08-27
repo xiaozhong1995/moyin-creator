@@ -2,8 +2,11 @@ import { describe, expect, it } from 'vitest';
 import {
   ArtifactEnvelopeSchema,
   PlannedShotSchema,
+  PromptBundleSetSchema,
   parseArtifactResponse,
   ShotPlanSchema,
+  StoryBeatPlanSchema,
+  StoryBeatSchema,
   validateArtifactLineage,
 } from '@/lib/story-planning/contracts';
 import { canonicalHash } from '@/lib/story-planning/hash';
@@ -54,6 +57,21 @@ const shot = {
     axis: '人物与门口的视线轴线',
     screenSide: { protagonist: 'left', doorway: 'right' },
   },
+};
+
+const beat = {
+  id: 'beat_1',
+  order: 1,
+  title: '人物发现异常',
+  sourceText: '门外传来异响。',
+  narrativeFunction: 'turn' as const,
+  action: '人物停下动作，转头看向门口。',
+  emotionalChange: '从平静变为警觉。',
+  mustShow: ['人物转头'],
+  optionalShow: [],
+  durationEstimate: 3,
+  durationReason: '动作与停顿共同决定时长。',
+  shotCountEstimate: { min: 1, max: 2 },
 };
 
 describe('story planning contracts', () => {
@@ -228,6 +246,19 @@ describe('story planning contracts', () => {
   it('rejects a duration outside the protocol range', () => {
     expect(() => PlannedShotSchema.parse({ ...shot, duration: 0 })).toThrow();
     expect(() => PlannedShotSchema.parse({ ...shot, duration: 16 })).toThrow();
+  });
+
+  it('rejects empty beat, shot, and prompt collections', () => {
+    expect(() => StoryBeatPlanSchema.parse({ totalDurationEstimate: 0, beats: [] })).toThrow();
+    expect(() => ShotPlanSchema.parse({ totalDuration: 0, shots: [] })).toThrow();
+    expect(() => PromptBundleSetSchema.parse({ bundles: [] })).toThrow();
+  });
+
+  it('rejects a beat whose minimum shot count exceeds its maximum', () => {
+    expect(() => StoryBeatSchema.parse({
+      ...beat,
+      shotCountEstimate: { min: 3, max: 2 },
+    })).toThrow();
   });
 
   it('parses fenced JSON but rejects non-object payloads', () => {
