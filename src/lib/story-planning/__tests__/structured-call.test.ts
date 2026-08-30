@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { callFeatureAPI } from '@/lib/ai/feature-router';
+import { PromptBundleSetSchema } from '@/lib/story-planning/contracts';
 import { buildStructuredSystemPrompt, callStructured, EmptyObjectSchema } from '@/lib/story-planning/structured-call';
 
 vi.mock('@/lib/ai/feature-router', () => ({
@@ -19,6 +20,28 @@ const metadata = {
   skillRefs: [{ id: 'scene_understanding', version: '1.0.0', contentHash: 'skill_hash' }],
   model: { feature: 'script_analysis' as const, providerId: 'provider_1', modelId: 'model_1' },
   createdAt: 1,
+};
+
+const promptMetadata = { ...metadata, artifactType: 'prompt-bundle' as const };
+const promptBundle = {
+  plannedShotId: 'shot_1',
+  imagePromptZh: '人物站在门边。',
+  imagePrompt: 'A person stands by the door.',
+  videoPromptZh: '人物缓慢推开门。',
+  videoPrompt: 'The person slowly opens the door.',
+  promptSections: {
+    actionTimeline: [{ range: '0-3s', action: '人物推开门。' }],
+    characterPerformance: '动作克制。',
+    objectChanges: '门由关闭变为打开。',
+    camera: '镜头缓慢推进。',
+    audio: '门轴轻响。',
+  },
+  promptQuality: {
+    dynamicVerbCount: 2,
+    hasCameraMotion: true,
+    hasStateTransition: true,
+    hasAudio: true,
+  },
 };
 
 beforeEach(() => {
@@ -118,19 +141,21 @@ describe('structured call prompts', () => {
   });
 
   it('repairs data that fails the requested schema', async () => {
+    const initialResponse = JSON.stringify({
+      meta: metadata,
+      status: 'validated',
+      data: { invalid: true },
+      warnings: [],
+    });
+    const repairedResponse = JSON.stringify({
+      meta: metadata,
+      status: 'validated',
+      data: { value: 'repaired' },
+      warnings: [],
+    });
     vi.mocked(callFeatureAPI)
-      .mockResolvedValueOnce(JSON.stringify({
-        meta: metadata,
-        status: 'validated',
-        data: { invalid: true },
-        warnings: [],
-      }))
-      .mockResolvedValueOnce(JSON.stringify({
-        meta: metadata,
-        status: 'validated',
-        data: { value: 'repaired' },
-        warnings: [],
-      }));
+      .mockResolvedValueOnce(initialResponse)
+      .mockResolvedValueOnce(repairedResponse);
 
     const result = await callStructured({
       systemPrompt: 'base prompt',
@@ -141,8 +166,58 @@ describe('structured call prompts', () => {
 
     expect(result.data).toEqual({ value: 'repaired' });
     expect(result.repaired).toBe(true);
+    expect(result.rawResponse).toBe(repairedResponse);
     expect(vi.mocked(callFeatureAPI)).toHaveBeenCalledTimes(2);
     expect(vi.mocked(callFeatureAPI).mock.calls[0]?.[3]).toEqual(expect.objectContaining({ jsonMode: true }));
     expect(vi.mocked(callFeatureAPI).mock.calls[1]?.[3]).toEqual(expect.objectContaining({ jsonMode: true }));
+  });
+
+  it('tells the repair model the indexed prompt field that has the wrong type', async () => {
+    vi.mocked(callFeatureAPI)
+      .mockResolvedValueOnce(JSON.stringify({
+        meta: promptMetadata,
+        status: 'validated',
+        data: { bundles: [{ ...promptBundle, videoPromptZh: { text: '人物缓慢推开门。' } }] },
+        warnings: [],
+      }))
+      .mockResolvedValueOnce(JSON.stringify({
+        meta: promptMetadata,
+        status: 'validated',
+        data: { bundles: [promptBundle] },
+        warnings: [],
+      }));
+
+    await expect(callStructured({
+      systemPrompt: 'base prompt',
+      userPrompt: '{}',
+      schema: PromptBundleSetSchema,
+      metadata: promptMetadata,
+    })).resolves.toMatchObject({ data: { bundles: [{ videoPromptZh: '人物缓慢推开门。' }] } });
+
+    expect(String(vi.mocked(callFeatureAPI).mock.calls[1]?.[2]))
+      .toContain('data.bundles[0].videoPromptZh');
+  });
+
+  it('raises a structured error instead of a raw Zod error after an invalid repair', async () => {
+    const invalidResponse = JSON.stringify({
+      meta: promptMetadata,
+      status: 'validated',
+      data: { bundles: [{ ...promptBundle, videoPromptZh: { text: '人物缓慢推开门。' } }] },
+      warnings: [],
+    });
+    vi.mocked(callFeatureAPI)
+      .mockResolvedValueOnce(invalidResponse)
+      .mockResolvedValueOnce(invalidResponse);
+
+    await expect(callStructured({
+      systemPrompt: 'base prompt',
+      userPrompt: '{}',
+      schema: PromptBundleSetSchema,
+      metadata: promptMetadata,
+    })).rejects.toMatchObject({
+      name: 'StructuredOutputError',
+      artifactType: 'prompt-bundle',
+      message: expect.stringContaining('第 1 个提示词包的 videoPromptZh 必须为文本'),
+    });
   });
 });

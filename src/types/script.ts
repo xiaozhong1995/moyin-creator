@@ -488,6 +488,8 @@ export interface Shot {
   imagePromptZh?: string;    // 首帧提示词（中文）
   videoPrompt?: string;      // 视频提示词（英文，动态动作）
   videoPromptZh?: string;    // 视频提示词（中文）
+  /** Explicit action phases preserved from the approved story-planning artifact. */
+  promptTimeline?: Array<{ range: string; action: string }>;
   endFramePrompt?: string;   // 尾帧提示词（英文，静态描述）
   endFramePromptZh?: string; // 尾帧提示词（中文）
   needsEndFrame?: boolean;   // 是否需要尾帧

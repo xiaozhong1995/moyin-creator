@@ -23,6 +23,7 @@
  */
 
 import { type SplitScene } from '@/stores/director-store';
+import { z } from 'zod';
 
 
 export interface ScenePromptRequest {
@@ -74,6 +75,126 @@ export interface GeneratedPrompt {
   promptZh: string;
   action?: string;
   camera?: string;
+}
+
+const VisionPromptItemSchema = z.object({
+  id: z.number().int().positive(),
+  imagePrompt: z.unknown().optional(),
+  imagePromptZh: z.unknown().optional(),
+  image_prompt_zh: z.unknown().optional(),
+  prompt: z.unknown().optional(),
+  promptZh: z.unknown().optional(),
+  videoPrompt: z.unknown().optional(),
+  videoPromptZh: z.unknown().optional(),
+  video_prompt_zh: z.unknown().optional(),
+  needsEndFrame: z.boolean().optional(),
+  endFramePrompt: z.unknown().optional(),
+  endFramePromptZh: z.unknown().optional(),
+  end_frame_prompt_zh: z.unknown().optional(),
+  endFrameReason: z.unknown().optional(),
+  action: z.unknown().optional(),
+  camera: z.unknown().optional(),
+});
+
+const VisionPromptResponseSchema = z.object({
+  prompts: z.array(VisionPromptItemSchema).min(1),
+});
+
+const TEXT_WRAPPER_FIELDS = ['text', 'content', 'description', 'prompt', 'value'] as const;
+
+function cleanVisionPromptJson(content: string): string {
+  return content.replace(/```json\n?|\n?```/g, '').trim();
+}
+
+function formatVisionPromptSchemaError(error: z.ZodError): Error {
+  const issue = error.issues[0];
+  const path = issue?.path.reduce<string>((result, segment) => (
+    typeof segment === 'number'
+      ? `${result}[${segment}]`
+      : result ? `${result}.${String(segment)}` : String(segment)
+  ), '') || 'response';
+  return new Error(`VISION_PROMPT_RESPONSE_INVALID: AI 返回的提示词结构无效（${path}）`);
+}
+
+function textFromModelValue(value: unknown, field: string, required = true): string {
+  if (typeof value === 'string' && (value.trim() || !required)) return value;
+  if (Array.isArray(value) && value.every(item => typeof item === 'string')) {
+    const text = value.join('\n').trim();
+    if (text || !required) return text;
+  }
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const record = value as Record<string, unknown>;
+    for (const key of TEXT_WRAPPER_FIELDS) {
+      if (key in record) return textFromModelValue(record[key], field, required);
+    }
+  }
+  if (!required && (value === undefined || value === null || value === '')) return '';
+  throw new Error(`VISION_PROMPT_TEXT_INVALID: ${field} 必须为文本`);
+}
+
+function optionalTextFromModelValue(value: unknown, field: string): string | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  return textFromModelValue(value, field, false);
+}
+
+function assertExactSceneIds(expectedSceneIds: readonly number[], actualSceneIds: readonly number[]): void {
+  const expected = new Set(expectedSceneIds);
+  const counts = new Map<number, number>();
+  for (const id of actualSceneIds) counts.set(id, (counts.get(id) || 0) + 1);
+  const duplicateIds = [...counts.entries()].filter(([, count]) => count > 1).map(([id]) => id);
+  if (duplicateIds.length > 0) {
+    throw new Error(`VISION_PROMPT_SCENE_DUPLICATE: 场景提示词重复（${duplicateIds.join(', ')}）`);
+  }
+  const unknownIds = [...counts.keys()].filter(id => !expected.has(id));
+  if (unknownIds.length > 0) {
+    throw new Error(`VISION_PROMPT_SCENE_MISMATCH: 包含未请求的场景（${unknownIds.join(', ')}）`);
+  }
+  const missingIds = expectedSceneIds.filter(id => !counts.has(id));
+  if (missingIds.length > 0) {
+    throw new Error(`VISION_PROMPT_SCENE_MISSING: 缺少场景提示词（${missingIds.join(', ')}）`);
+  }
+}
+
+function mapVisionPrompt(item: z.infer<typeof VisionPromptItemSchema>): GeneratedPrompt {
+  const imagePrompt = textFromModelValue(item.imagePrompt ?? item.prompt, 'imagePrompt');
+  const imagePromptZh = textFromModelValue(item.imagePromptZh ?? item.image_prompt_zh ?? imagePrompt, 'imagePromptZh');
+  const videoPrompt = textFromModelValue(item.videoPrompt ?? item.prompt, 'videoPrompt');
+  const videoPromptZh = textFromModelValue(item.videoPromptZh ?? item.video_prompt_zh ?? item.promptZh ?? videoPrompt, 'videoPromptZh');
+  const needsEndFrame = item.needsEndFrame ?? false;
+  const endFramePrompt = needsEndFrame ? textFromModelValue(item.endFramePrompt, 'endFramePrompt') : '';
+  const endFramePromptZh = needsEndFrame
+    ? textFromModelValue(item.endFramePromptZh ?? item.end_frame_prompt_zh ?? endFramePrompt, 'endFramePromptZh')
+    : '';
+  return {
+    id: item.id,
+    imagePrompt,
+    imagePromptZh,
+    needsEndFrame,
+    endFramePrompt,
+    endFramePromptZh,
+    endFrameReason: optionalTextFromModelValue(item.endFrameReason, 'endFrameReason'),
+    videoPrompt,
+    videoPromptZh,
+    prompt: videoPrompt,
+    promptZh: videoPromptZh,
+    action: optionalTextFromModelValue(item.action, 'action'),
+    camera: optionalTextFromModelValue(item.camera, 'camera'),
+  };
+}
+
+export function parseVisionPromptResponse(content: string, expectedSceneIds: number[]): GeneratedPrompt[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(cleanVisionPromptJson(content));
+  } catch {
+    throw new Error('VISION_PROMPT_JSON_INVALID: AI 响应不是有效的 JSON 格式');
+  }
+  const validation = VisionPromptResponseSchema.safeParse(parsed);
+  if (!validation.success) throw formatVisionPromptSchemaError(validation.error);
+  const response = validation.data;
+  const prompts = response.prompts.map(mapVisionPrompt);
+  assertExactSceneIds(expectedSceneIds, prompts.map(prompt => prompt.id));
+  return prompts;
 }
 
 /**
@@ -370,8 +491,9 @@ Set "needsEndFrame": false if:
 ${sceneList}
 
 # Output Format
-Return a RAW JSON array (no markdown code block). BILINGUAL output required.
-[
+Return exactly one RAW JSON object (no markdown code block). BILINGUAL output required.
+{
+  "prompts": [
   {
     "id": 1,
     "imagePrompt": "English static first frame description...",
@@ -393,7 +515,8 @@ Return a RAW JSON array (no markdown code block). BILINGUAL output required.
     "videoPrompt": "...",
     "videoPromptZh": "..."
   }
-]
+  ]
+}
 `;
 
   // Mock mode for testing without API
@@ -478,54 +601,7 @@ Return a RAW JSON array (no markdown code block). BILINGUAL output required.
     
     const content = data.choices?.[0]?.message?.content || data.content || '';
     
-    // Parse JSON from content
-    // Handle markdown code blocks if present
-    const cleanContent = content.replace(/```json\n?|\n?```/g, '').trim();
-    
-    let parsed: any[];
-    try {
-      parsed = JSON.parse(cleanContent);
-    } catch (e) {
-      console.error('[ScenePromptGenerator] Failed to parse JSON:', content);
-      throw new Error('AI 响应不是有效的 JSON 格式');
-    }
-
-    if (!Array.isArray(parsed)) {
-      throw new Error('AI 响应不是数组格式');
-    }
-
-    // Validate and map to three-tier prompt result
-    const results: GeneratedPrompt[] = parsed.map((item: any) => {
-      const needsEndFrame = Boolean(item.needsEndFrame);
-      
-      // Extract prompts with fallbacks
-      const imagePrompt = String(item.imagePrompt || item.prompt || '');
-      const imagePromptZh = String(item.imagePromptZh || item.image_prompt_zh || imagePrompt);
-      const videoPrompt = String(item.videoPrompt || item.prompt || '');
-      const videoPromptZh = String(item.videoPromptZh || item.video_prompt_zh || item.promptZh || videoPrompt);
-      const endFramePrompt = needsEndFrame ? String(item.endFramePrompt || '') : '';
-      const endFramePromptZh = needsEndFrame ? String(item.endFramePromptZh || item.end_frame_prompt_zh || endFramePrompt) : '';
-      
-      return {
-        id: Number(item.id),
-        // First frame (static)
-        imagePrompt,
-        imagePromptZh,
-        // End frame (static)
-        needsEndFrame,
-        endFramePrompt,
-        endFramePromptZh,
-        endFrameReason: item.endFrameReason || undefined,
-        // Video action (dynamic)
-        videoPrompt,
-        videoPromptZh,
-        // Legacy compatibility (maps to videoPrompt)
-        prompt: videoPrompt,
-        promptZh: videoPromptZh,
-        action: item.action,
-        camera: item.camera
-      };
-    }).filter(p => (p.videoPrompt || p.imagePrompt) && !isNaN(p.id));
+    const results = parseVisionPromptResponse(content, scenes.map(scene => scene.id));
 
     console.log(`[ScenePromptGenerator] Generated ${results.length} three-tier prompts`);
     

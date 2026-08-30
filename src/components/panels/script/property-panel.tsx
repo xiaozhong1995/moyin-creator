@@ -459,6 +459,9 @@ export function PropertyPanel({
           lines.push(`**视频提示词**: ${s.videoPromptZh || ''} ${s.videoPrompt ? `(EN: ${s.videoPrompt})` : ''}`);
         }
       }
+      if (s.promptTimeline?.length) {
+        lines.push(`**动作时间线**: ${s.promptTimeline.map(phase => `${phase.range} ${phase.action}`).join('；')}`);
+      }
       if (s.needsEndFrame) {
         lines.push(`**需要尾帧**: 是`);
         if (s.endFramePromptZh || s.endFramePrompt) {

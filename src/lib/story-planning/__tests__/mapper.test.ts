@@ -28,6 +28,7 @@ describe('plan mapper', () => {
     });
     expect(shots[0].duration).toBe(14);
     expect(shots[0].videoPromptZh).toContain('0-14');
+    expect(shots[0].promptTimeline).toEqual([{ range: '0-14s', action: 'lower letter' }]);
     expect(shots[0].planning?.plannedShotId).toBe('planned_1');
   });
 

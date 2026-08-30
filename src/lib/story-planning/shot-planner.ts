@@ -3,7 +3,7 @@ import { canonicalHash } from './hash';
 import { createArtifactMeta } from './metadata';
 import { getPlanningSkill } from '@/lib/skills/builtin';
 import { callStructured } from './structured-call';
-import { ShotPlanSchema, type SceneUnderstanding, type StoryBeatPlan, type ShotPlan } from './contracts';
+import { ShotPlanSchema, assertNonEmptyPlanningItems, type SceneUnderstanding, type StoryBeatPlan, type ShotPlan } from './contracts';
 import type { PlanningSceneInput } from './types';
 
 const MAX_BEATS_PER_SHOT_REQUEST = 3;
@@ -64,6 +64,7 @@ export async function planSceneShots(
   taskId: string,
   signal?: AbortSignal,
 ) {
+  assertNonEmptyPlanningItems(beats.data.beats, 'STORY_BEAT_PLAN_EMPTY');
   const skill = await getPlanningSkill('shot_planning', input.projectId);
   const scene = compactScene(input.scene);
   const characters = getRelevantCharacters(input);
@@ -82,8 +83,7 @@ export async function planSceneShots(
     skillRefs: [{ id: skill.id, version: skill.version, contentHash: skill.contentHash }],
   });
 
-  const beatBatches = splitStoryBeatsForShotPlanning(beats.data.beats);
-  const batches = beatBatches.length > 0 ? beatBatches : [[]];
+  const batches = splitStoryBeatsForShotPlanning(beats.data.beats);
   const plannedShots: ShotPlan['shots'] = [];
   const rawResponses: string[] = [];
 
@@ -112,6 +112,7 @@ export async function planSceneShots(
       options: { maxTokens: 10000 },
       signal,
     });
+    assertNonEmptyPlanningItems(result.data.shots, `SHOT_PLAN_EMPTY: 第${batchIndex + 1}批`);
     rawResponses.push(result.rawResponse);
 
     const previousShotId = plannedShots.at(-1)?.id;

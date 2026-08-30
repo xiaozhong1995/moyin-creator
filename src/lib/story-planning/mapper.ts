@@ -37,6 +37,7 @@ export function mapPlanToShots(input: {
       imagePromptZh: prompt?.imagePromptZh,
       videoPrompt: prompt?.videoPrompt,
       videoPromptZh: prompt?.videoPromptZh,
+      promptTimeline: prompt?.promptSections.actionTimeline,
       endFramePrompt: prompt?.endFramePrompt,
       endFramePromptZh: prompt?.endFramePromptZh,
       needsEndFrame: planned.needsEndFrame,

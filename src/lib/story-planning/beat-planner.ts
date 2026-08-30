@@ -3,7 +3,7 @@ import { canonicalHash } from './hash';
 import { createArtifactMeta } from './metadata';
 import { getPlanningSkill } from '@/lib/skills/builtin';
 import { callStructured } from './structured-call';
-import { StoryBeatPlanSchema, type SceneUnderstanding, type StoryBeatPlan } from './contracts';
+import { StoryBeatPlanSchema, assertNonEmptyPlanningItems, type SceneUnderstanding, type StoryBeatPlan } from './contracts';
 import type { PlanningSceneInput } from './types';
 
 export async function planSceneBeats(input: PlanningSceneInput, understanding: { meta: any; data: SceneUnderstanding }, runId: string, taskId: string, signal?: AbortSignal) {
@@ -29,5 +29,6 @@ export async function planSceneBeats(input: PlanningSceneInput, understanding: {
     metadata: meta,
     signal,
   });
+  assertNonEmptyPlanningItems(result.data.beats, 'STORY_BEAT_PLAN_EMPTY');
   return { meta: result.artifact.meta, data: result.data, rawResponse: result.rawResponse };
 }

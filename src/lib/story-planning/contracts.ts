@@ -113,15 +113,28 @@ export const StoryBeatSchema = z.object({
   optionalShow: z.array(z.string()),
   durationEstimate: z.number().positive(),
   durationReason: z.string().min(1),
-  shotCountEstimate: z.object({ min: z.number().int().nonnegative(), max: z.number().int().positive() }),
+  shotCountEstimate: z.object({ min: z.number().int().nonnegative(), max: z.number().int().positive() })
+    .refine(value => value.min <= value.max, 'shotCountEstimate.min 不能大于 max'),
 });
 
 export const StoryBeatPlanSchema = z.object({
+  totalDurationEstimate: z.number().nonnegative(),
+  beats: z.array(StoryBeatSchema).min(1),
+});
+
+// Skills may show an empty, structurally valid shell as an instructional
+// example. Runtime model artifacts must use StoryBeatPlanSchema above.
+export const StoryBeatPlanExampleSchema = z.object({
   totalDurationEstimate: z.number().nonnegative(),
   beats: z.array(StoryBeatSchema),
 });
 
 export const ShotPlanSchema = z.object({
+  totalDuration: z.number().nonnegative(),
+  shots: z.array(PlannedShotSchema).min(1),
+});
+
+export const ShotPlanExampleSchema = z.object({
   totalDuration: z.number().nonnegative(),
   shots: z.array(PlannedShotSchema),
 });
@@ -149,7 +162,13 @@ export const PromptBundleSchema = z.object({
   }),
 });
 
-export const PromptBundleSetSchema = z.object({ bundles: z.array(PromptBundleSchema) });
+export const PromptBundleSetSchema = z.object({ bundles: z.array(PromptBundleSchema).min(1) });
+
+export const PromptBundleSetExampleSchema = z.object({ bundles: z.array(PromptBundleSchema) });
+
+export function assertNonEmptyPlanningItems(items: readonly unknown[], code: string): void {
+  if (items.length === 0) throw new Error(`${code}: 模型未生成任何结果`);
+}
 
 export const QualityReviewSchema = z.object({
   passed: z.boolean(),
@@ -451,7 +470,6 @@ function normalizeArtifactData(
     return normalizedBeats === data.beats ? data : { ...data, beats: normalizedBeats };
   }
   let durationWasSplit = false;
-  const sourceIdsToLastPart = new Map<string, string>();
   const expandedShots = data.shots.flatMap(shot => {
     if (!shot || typeof shot !== 'object' || Array.isArray(shot)) return [shot];
     const shotRecord = shot as Record<string, unknown>;
@@ -459,7 +477,6 @@ function normalizeArtifactData(
     if (parts.length > 1) {
       durationWasSplit = true;
       const sourceId = typeof shotRecord.id === 'string' ? shotRecord.id : 'unnamed-shot';
-      sourceIdsToLastPart.set(sourceId, String(parts.at(-1)?.id));
       addWarning({
         code: 'DURATION_SPLIT',
         message: `镜头 ${sourceId} 的模型时长 ${shotRecord.duration} 秒超过 15 秒，已拆分为 ${parts.length} 个镜头`,
@@ -471,22 +488,29 @@ function normalizeArtifactData(
   const shots = expandedShots.map((shot, index) => {
     if (!shot || typeof shot !== 'object' || Array.isArray(shot)) return shot;
     const shotRecord = normalizeDurationReason(shot as Record<string, unknown>, 'shot', addWarning);
+    // These fields describe the local batch and are rewritten by the planner
+    // after validation, so they must not depend on a model echo.
+    const normalizedShot = {
+      ...shotRecord,
+      id: `generated-shot-${index + 1}`,
+      order: index + 1,
+      durationSource: 'ai',
+    };
     const continuity = shotRecord.continuity;
     if (!continuity || typeof continuity !== 'object' || Array.isArray(continuity)) {
-      return durationWasSplit ? { ...shotRecord, order: index + 1 } : shotRecord;
+      return durationWasSplit ? { ...normalizedShot, order: index + 1 } : normalizedShot;
     }
     const continuityRecord = continuity as Record<string, unknown>;
+    const { previousShotId: _modelPreviousShotId, ...localContinuity } = continuityRecord;
     const screenSide = continuityRecord.screenSide;
-    const previousShotId = typeof continuityRecord.previousShotId === 'string'
-      ? sourceIdsToLastPart.get(continuityRecord.previousShotId) || continuityRecord.previousShotId
-      : continuityRecord.previousShotId;
+    const previousShotId = index > 0 ? `generated-shot-${index}` : undefined;
     return {
-      ...shotRecord,
+      ...normalizedShot,
       ...(durationWasSplit ? { order: index + 1 } : {}),
       movementSpeed: normalizeMovementSpeed(shotRecord.movementSpeed),
       continuity: {
-        ...continuityRecord,
-        ...(previousShotId !== undefined ? { previousShotId } : {}),
+        ...localContinuity,
+        ...(previousShotId ? { previousShotId } : {}),
         ...(screenSide && typeof screenSide === 'object' && !Array.isArray(screenSide)
           ? {
             screenSide: Object.fromEntries(

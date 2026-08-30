@@ -68,6 +68,9 @@ export function ShotPlanPreviewDialog({ open, run, existingShotCount, onOpenChan
                         <summary className="flex cursor-pointer items-center gap-2 p-2 text-xs"><Clock3 className="h-3 w-3" />{shot.order}. {shot.duration}s · {shot.shotPurpose} · {shot.startState} {'->'} {shot.endState}</summary>
                         <div className="space-y-2 border-t p-2 text-xs">
                           <p><b>动作与镜头：</b>{shot.action} {shot.cameraMovement}</p>
+                          {prompt?.promptSections.actionTimeline.length ? (
+                            <div><b>动作时间线：</b><div className="mt-1 space-y-1">{prompt.promptSections.actionTimeline.map(phase => <p key={`${shot.id}-${phase.range}`}>{phase.range} · {phase.action}</p>)}</div></div>
+                          ) : null}
                           <p><b>图像提示词：</b>{prompt?.imagePromptZh || '未生成'}</p>
                           <p><b>视频提示词：</b>{prompt?.videoPromptZh || '未生成'}</p>
                           {shot.needsEndFrame && <p><b>尾帧提示词：</b>{prompt?.endFramePromptZh || '缺失'}</p>}

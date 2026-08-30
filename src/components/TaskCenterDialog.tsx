@@ -1,9 +1,16 @@
 import { useMemo, useState } from 'react';
-import { ListChecks, RotateCcw, X } from 'lucide-react';
+import { Eye, ListChecks, RotateCcw, X } from 'lucide-react';
+import { toast } from 'sonner';
 import { useProjectStore } from '@/stores/project-store';
+import { useScriptStore } from '@/stores/script-store';
+import { useStoryPlanningStore } from '@/stores/story-planning-store';
 import { useTaskCenterStore } from '@/stores/task-center-store';
 import { ensureDefaultTaskHandlers } from '@/lib/tasks/default-task-handlers';
 import { cancelTask, resumeTask } from '@/lib/tasks/task-executor';
+import { applyEpisodeShotPlan } from '@/lib/story-planning/orchestration';
+import { findPendingPreviewRun } from '@/lib/story-planning/task-preview';
+import type { ShotPlanningRun } from '@/lib/story-planning/types';
+import { ShotPlanPreviewDialog } from '@/components/panels/script/shot-plan-preview-dialog';
 import { Button } from '@/components/ui/button';
 import {
   Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger,
@@ -11,16 +18,62 @@ import {
 
 export function TaskCenterDialog() {
   const [open, setOpen] = useState(false);
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [previewRun, setPreviewRun] = useState<ShotPlanningRun | null>(null);
   const projectId = useProjectStore(state => state.activeProjectId);
   const { tasks, events } = useTaskCenterStore();
+  const storyPlanningRuns = useStoryPlanningStore(state => state.runs);
+  const scriptProject = useScriptStore(state => projectId ? state.projects[projectId] : undefined);
   ensureDefaultTaskHandlers();
   const projectTasks = useMemo(() => Object.values(tasks)
     .filter(task => task.projectId === projectId)
     .sort((a, b) => b.updatedAt - a.updatedAt), [tasks, projectId]);
   const activeCount = projectTasks.filter(task => ['queued', 'running', 'paused', 'interrupted'].includes(task.status)).length;
+  const getPendingPreview = (taskId: string) => projectId
+    ? findPendingPreviewRun(Object.values(storyPlanningRuns), projectId, taskId)
+    : undefined;
+
+  const handleOpenPreview = (taskId: string) => {
+    const run = getPendingPreview(taskId);
+    if (!run) {
+      toast.error('找不到可审批的分镜预览，可能已过期，请重新生成');
+      return;
+    }
+    setPreviewRun(run);
+    setPreviewOpen(true);
+    setOpen(false);
+  };
+
+  const handleApprovePreview = async (note: string) => {
+    if (!previewRun || !projectId) return;
+    try {
+      const applied = applyEpisodeShotPlan(projectId, previewRun.runId, {
+        runId: previewRun.runId,
+        approvedBy: 'user',
+        approvedAt: Date.now(),
+        projectVersion: previewRun.projectVersion,
+        sourceHash: previewRun.sourceHash,
+        note: note || undefined,
+      });
+      setPreviewRun(applied);
+      setPreviewOpen(false);
+      toast.success(`第 ${applied.episodeIndex} 集 AI 分镜已应用，共 ${applied.previewShots.length} 个镜头`);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '应用 AI 分镜失败');
+      throw error;
+    }
+  };
+
+  const previewEpisodeId = previewRun && scriptProject
+    ? scriptProject.scriptData?.episodes.find(episode => episode.index === previewRun.episodeIndex)?.id
+    : undefined;
+  const existingShotCount = previewEpisodeId
+    ? scriptProject?.shots.filter(shot => shot.episodeId === previewEpisodeId).length || 0
+    : 0;
 
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
+    <>
+      <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
         <Button variant="ghost" size="icon" className="h-7 w-7 text-zinc-300" title="本地任务中心">
           <ListChecks className="h-4 w-4" />
@@ -52,6 +105,11 @@ export function TaskCenterDialog() {
                 </details>
               </div>
               <span className="text-xs text-muted-foreground">{task.progress.current}/{task.progress.total}</span>
+              {task.status === 'paused' && task.kind === 'story-planning' && getPendingPreview(task.id) && (
+                <Button size="icon" variant="ghost" title="查看并确认分镜预览" onClick={() => handleOpenPreview(task.id)}>
+                  <Eye className="h-4 w-4" />
+                </Button>
+              )}
               {['failed', 'interrupted'].includes(task.status) && (
                 <Button size="icon" variant="ghost" title="重新开始任务" onClick={() => void resumeTask(task.id)}>
                   <RotateCcw className="h-4 w-4" />
@@ -66,6 +124,15 @@ export function TaskCenterDialog() {
           ))}
         </div>
       </DialogContent>
-    </Dialog>
+      </Dialog>
+
+      <ShotPlanPreviewDialog
+        open={previewOpen}
+        run={previewRun}
+        existingShotCount={existingShotCount}
+        onOpenChange={setPreviewOpen}
+        onApprove={handleApprovePreview}
+      />
+    </>
   );
 }

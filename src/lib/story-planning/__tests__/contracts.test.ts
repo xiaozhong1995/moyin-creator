@@ -2,8 +2,11 @@ import { describe, expect, it } from 'vitest';
 import {
   ArtifactEnvelopeSchema,
   PlannedShotSchema,
+  PromptBundleSetSchema,
   parseArtifactResponse,
   ShotPlanSchema,
+  StoryBeatPlanSchema,
+  StoryBeatSchema,
   validateArtifactLineage,
 } from '@/lib/story-planning/contracts';
 import { canonicalHash } from '@/lib/story-planning/hash';
@@ -54,6 +57,21 @@ const shot = {
     axis: '人物与门口的视线轴线',
     screenSide: { protagonist: 'left', doorway: 'right' },
   },
+};
+
+const beat = {
+  id: 'beat_1',
+  order: 1,
+  title: '人物发现异常',
+  sourceText: '门外传来异响。',
+  narrativeFunction: 'turn' as const,
+  action: '人物停下动作，转头看向门口。',
+  emotionalChange: '从平静变为警觉。',
+  mustShow: ['人物转头'],
+  optionalShow: [],
+  durationEstimate: 3,
+  durationReason: '动作与停顿共同决定时长。',
+  shotCountEstimate: { min: 1, max: 2 },
 };
 
 describe('story planning contracts', () => {
@@ -161,6 +179,47 @@ describe('story planning contracts', () => {
       .toContain('动作');
   });
 
+  it('derives shot duration provenance locally instead of trusting model labels', () => {
+    const value = JSON.parse(JSON.stringify(validFixture));
+    value.data.shots = [
+      { ...JSON.parse(JSON.stringify(shot)), id: 'shot_missing_source', durationSource: null },
+      { ...JSON.parse(JSON.stringify(shot)), id: 'shot_model_source', order: 2, durationSource: '模型生成' },
+      { ...JSON.parse(JSON.stringify(shot)), id: 'shot_wrong_source', order: 3, durationSource: 'user' },
+    ];
+    value.data.totalDuration = 18;
+
+    const artifact = parseArtifactResponse(JSON.stringify(value));
+    const shotPlan = ShotPlanSchema.parse(artifact.data);
+
+    expect(shotPlan.shots.map(item => item.durationSource)).toEqual(['ai', 'ai', 'ai']);
+  });
+
+  it('derives batch-local shot identity, order, and continuation references', () => {
+    const value = JSON.parse(JSON.stringify(validFixture));
+    value.data.shots = [
+      {
+        ...JSON.parse(JSON.stringify(shot)),
+        id: null,
+        order: 0,
+        continuity: { ...JSON.parse(JSON.stringify(shot)).continuity, previousShotId: { stale: true } },
+      },
+      {
+        ...JSON.parse(JSON.stringify(shot)),
+        id: '',
+        order: -2,
+        continuity: { ...JSON.parse(JSON.stringify(shot)).continuity, previousShotId: 7 },
+      },
+    ];
+    value.data.totalDuration = 12;
+
+    const artifact = parseArtifactResponse(JSON.stringify(value));
+    const shotPlan = ShotPlanSchema.parse(artifact.data);
+
+    expect(shotPlan.shots.map(item => item.id)).toEqual(['generated-shot-1', 'generated-shot-2']);
+    expect(shotPlan.shots.map(item => item.order)).toEqual([1, 2]);
+    expect(shotPlan.shots.map(item => item.continuity.previousShotId)).toEqual([undefined, 'generated-shot-1']);
+  });
+
   it('splits model-generated shot durations above 15 seconds without losing total duration', () => {
     const value = JSON.parse(JSON.stringify(validFixture));
     value.data.shots = [
@@ -228,6 +287,19 @@ describe('story planning contracts', () => {
   it('rejects a duration outside the protocol range', () => {
     expect(() => PlannedShotSchema.parse({ ...shot, duration: 0 })).toThrow();
     expect(() => PlannedShotSchema.parse({ ...shot, duration: 16 })).toThrow();
+  });
+
+  it('rejects empty generated beat, shot, and prompt collections', () => {
+    expect(() => StoryBeatPlanSchema.parse({ totalDurationEstimate: 0, beats: [] })).toThrow();
+    expect(() => ShotPlanSchema.parse({ totalDuration: 0, shots: [] })).toThrow();
+    expect(() => PromptBundleSetSchema.parse({ bundles: [] })).toThrow();
+  });
+
+  it('rejects a beat whose minimum shot count exceeds its maximum', () => {
+    expect(() => StoryBeatSchema.parse({
+      ...beat,
+      shotCountEstimate: { min: 3, max: 2 },
+    })).toThrow();
   });
 
   it('parses fenced JSON but rejects non-object payloads', () => {
