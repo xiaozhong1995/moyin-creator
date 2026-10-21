@@ -240,6 +240,23 @@ describe('story planning contracts', () => {
     ]);
   });
 
+  it('does not copy the full action into later split parts (no 34/35-style duplicates)', () => {
+    const value = JSON.parse(JSON.stringify(validFixture));
+    value.data.shots = [
+      { ...JSON.parse(JSON.stringify(shot)), duration: 28, action: '傅觉民静立目送汽车远去并叹息。' },
+    ];
+    value.data.totalDuration = 28;
+
+    const artifact = parseArtifactResponse(JSON.stringify(value));
+    const shotPlan = ShotPlanSchema.parse(artifact.data);
+
+    expect(shotPlan.shots).toHaveLength(2);
+    // 首段保留完整动作，尾段是承接式短描述，不再整段复制
+    expect(shotPlan.shots[0].action).toBe('傅觉民静立目送汽车远去并叹息。');
+    expect(shotPlan.shots[1].action).not.toContain('傅觉民静立目送汽车远去并叹息。');
+    expect(shotPlan.shots[1].action).toContain('第 2/2 阶段');
+  });
+
   it('does not split a shot at the 15-second limit', () => {
     const value = JSON.parse(JSON.stringify(validFixture));
     value.data.shots = [{ ...JSON.parse(JSON.stringify(shot)), duration: 15 }];
@@ -300,6 +317,21 @@ describe('story planning contracts', () => {
       ...beat,
       shotCountEstimate: { min: 3, max: 2 },
     })).toThrow();
+  });
+
+  it('accepts a beat plan with a model-declared scene budget', () => {
+    const parsed = StoryBeatPlanSchema.parse({
+      totalDurationEstimate: 30,
+      sceneBudget: { shotCountTarget: 4, maxShotDuration: 8, targetDuration: 30, mergePolicy: '同目标对白合并' },
+      beats: [beat],
+    });
+    expect(parsed.sceneBudget?.shotCountTarget).toBe(4);
+    expect(parsed.sceneBudget?.maxShotDuration).toBe(8);
+  });
+
+  it('accepts a beat plan without a scene budget (fallback path)', () => {
+    const parsed = StoryBeatPlanSchema.parse({ totalDurationEstimate: 30, beats: [beat] });
+    expect(parsed.sceneBudget).toBeUndefined();
   });
 
   it('parses fenced JSON but rejects non-object payloads', () => {

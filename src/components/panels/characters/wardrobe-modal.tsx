@@ -829,12 +829,28 @@ async function pollForVariationImage(
       const url = new URL(taskEndpoint);
       url.searchParams.set('_ts', Date.now().toString());
 
-      const response = await fetch(url.toString(), {
-        headers: {
-          'Authorization': `Bearer ${apiKey}`,
-          'Cache-Control': 'no-cache',
-        },
-      });
+      const response = await (async () => {
+        // 渲染进程 fetch 可能因 CORS/网络栈失败（Failed to fetch），回退主进程网络栈重试
+        try {
+          return await fetch(url.toString(), {
+            headers: {
+              'Authorization': `Bearer ${apiKey}`,
+              'Cache-Control': 'no-cache',
+            },
+          });
+        } catch (err) {
+          if (err instanceof TypeError) {
+            const { corsFetch } = await import('@/lib/cors-fetch');
+            return await corsFetch(url.toString(), {
+              headers: {
+                'Authorization': `Bearer ${apiKey}`,
+                'Cache-Control': 'no-cache',
+              },
+            });
+          }
+          throw err;
+        }
+      })();
 
       if (!response.ok) {
         if (response.status === 404) throw new Error('任务不存在');

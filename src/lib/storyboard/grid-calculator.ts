@@ -47,183 +47,28 @@ export interface GridCalculatorInput {
 }
 
 /**
- * Get cell aspect ratio multiplier
- * For 16:9, cell width = height * 16/9
- * For 9:16, cell height = width * 16/9
+ * 计算方形网格的边长（格数 = side × side，可能多于场景数）。
+ *
+ * 为什么**只能**用方阵：整图宽高比只有当 cols === rows 时才等于每格宽高比。
+ * 非方阵（如 3×2、5×2）下，API 被强制产出 16:9 整图，每格实际比例是
+ * (16/cols):(9/rows)，与提示词里声明的「每格 16:9」互相矛盾；
+ * 切割阶段再把多出来的那一维居中裁掉 —— 2 场景丢 50%、10 场景丢 60%，且无任何告警。
+ * 多出来的格子按提示词约定画成占位灰块，切割时只取前 sceneCount 格。
  */
-function getCellRatio(aspectRatio: AspectRatio): { widthRatio: number; heightRatio: number } {
-  if (aspectRatio === '16:9') {
-    return { widthRatio: 16, heightRatio: 9 };
-  }
-  return { widthRatio: 9, heightRatio: 16 };
+function squareSideFor(sceneCount: number): number {
+  return Math.max(1, Math.ceil(Math.sqrt(sceneCount)));
 }
 
 /**
- * Calculate optimal grid layout for landscape (16:9) aspect ratio
- * Prioritizes cols >= rows for landscape layout
- */
-function calculateLandscapeGrid(sceneCount: number, canvasWidth: number, canvasHeight: number): GridConfig {
-  let bestConfig: GridConfig | null = null;
-  let bestMinDimension = 0;
-
-  // Try different grid configurations
-  for (let cols = 1; cols <= sceneCount; cols++) {
-    const rows = Math.ceil(sceneCount / cols);
-    
-    // Skip if we'd have too many empty cells (more than one row worth)
-    if (cols * rows - sceneCount >= cols) continue;
-    
-    // Calculate cell dimensions maintaining 16:9 ratio
-    // Cell width = canvasWidth / cols
-    // Cell height should be cellWidth * 9/16 to maintain ratio
-    const cellWidth = Math.floor(canvasWidth / cols);
-    const cellHeight = Math.floor(cellWidth * 9 / 16);
-    
-    // Check if all rows fit in canvas height
-    const totalHeight = cellHeight * rows;
-    if (totalHeight > canvasHeight) continue;
-    
-    // For landscape, prefer cols >= rows
-    if (cols < rows && sceneCount > 1) continue;
-    
-    // Calculate minimum dimension (we want to maximize this)
-    const minDim = Math.min(cellWidth, cellHeight);
-    
-    if (minDim > bestMinDimension) {
-      bestMinDimension = minDim;
-      bestConfig = {
-        cols,
-        rows,
-        cellWidth,
-        cellHeight,
-        canvasWidth,
-        canvasHeight,
-        totalCells: cols * rows,
-        emptyCells: cols * rows - sceneCount,
-      };
-    }
-  }
-
-  // Fallback: use square-ish grid
-  if (!bestConfig) {
-    const cols = Math.ceil(Math.sqrt(sceneCount));
-    const rows = Math.ceil(sceneCount / cols);
-    const cellWidth = Math.floor(canvasWidth / cols);
-    const cellHeight = Math.floor(cellWidth * 9 / 16);
-    
-    bestConfig = {
-      cols,
-      rows,
-      cellWidth,
-      cellHeight,
-      canvasWidth,
-      canvasHeight,
-      totalCells: cols * rows,
-      emptyCells: cols * rows - sceneCount,
-    };
-  }
-
-  return bestConfig;
-}
-
-/**
- * Calculate optimal grid layout for portrait (9:16) aspect ratio
- * Prioritizes rows >= cols for portrait layout
- */
-function calculatePortraitGrid(sceneCount: number, canvasWidth: number, canvasHeight: number): GridConfig {
-  let bestConfig: GridConfig | null = null;
-  let bestMinDimension = 0;
-
-  // Try different grid configurations
-  for (let rows = 1; rows <= sceneCount; rows++) {
-    const cols = Math.ceil(sceneCount / rows);
-    
-    // Skip if we'd have too many empty cells (more than one column worth)
-    if (cols * rows - sceneCount >= rows) continue;
-    
-    // Calculate cell dimensions maintaining 9:16 ratio
-    // Cell height = canvasHeight / rows
-    // Cell width should be cellHeight * 9/16 to maintain ratio
-    const cellHeight = Math.floor(canvasHeight / rows);
-    const cellWidth = Math.floor(cellHeight * 9 / 16);
-    
-    // Check if all columns fit in canvas width
-    const totalWidth = cellWidth * cols;
-    if (totalWidth > canvasWidth) continue;
-    
-    // For portrait, prefer rows >= cols
-    if (rows < cols && sceneCount > 1) continue;
-    
-    // Calculate minimum dimension (we want to maximize this)
-    const minDim = Math.min(cellWidth, cellHeight);
-    
-    if (minDim > bestMinDimension) {
-      bestMinDimension = minDim;
-      bestConfig = {
-        cols,
-        rows,
-        cellWidth,
-        cellHeight,
-        canvasWidth,
-        canvasHeight,
-        totalCells: cols * rows,
-        emptyCells: cols * rows - sceneCount,
-      };
-    }
-  }
-
-  // Fallback: use square-ish grid
-  if (!bestConfig) {
-    const rows = Math.ceil(Math.sqrt(sceneCount));
-    const cols = Math.ceil(sceneCount / rows);
-    const cellHeight = Math.floor(canvasHeight / rows);
-    const cellWidth = Math.floor(cellHeight * 9 / 16);
-    
-    bestConfig = {
-      cols,
-      rows,
-      cellWidth,
-      cellHeight,
-      canvasWidth,
-      canvasHeight,
-      totalCells: cols * rows,
-      emptyCells: cols * rows - sceneCount,
-    };
-  }
-
-  return bestConfig;
-}
-
-/**
- * 预定义的最优布局（确保 AI 生成和切割一致性）
- * 关键原则：使用更接近正方形的布局，让每个格子的比例更接近目标
- */
-const OPTIMAL_LAYOUTS: Record<number, { landscape: { cols: number; rows: number }; portrait: { cols: number; rows: number } }> = {
-  // 4 场景: 2x2 四宫格
-  4: { landscape: { cols: 2, rows: 2 }, portrait: { cols: 2, rows: 2 } },
-  // 6 场景: 3x2 或 2x3
-  6: { landscape: { cols: 3, rows: 2 }, portrait: { cols: 2, rows: 3 } },
-  // 8 场景: 4x2 或 2x4
-  8: { landscape: { cols: 4, rows: 2 }, portrait: { cols: 2, rows: 4 } },
-  // 9 场景: 3x3 九宫格（最优）
-  9: { landscape: { cols: 3, rows: 3 }, portrait: { cols: 3, rows: 3 } },
-  // 10 场景: 5x2 或 2x5
-  10: { landscape: { cols: 5, rows: 2 }, portrait: { cols: 2, rows: 5 } },
-  // 12 场景: 4x3 或 3x4（关键！避免 6x2 或 2x6）
-  12: { landscape: { cols: 4, rows: 3 }, portrait: { cols: 3, rows: 4 } },
-};
-
-/**
- * Main function: Calculate optimal grid configuration
+ * Calculate optimal grid configuration
  */
 export function calculateGrid(input: GridCalculatorInput): GridConfig {
   const { sceneCount, aspectRatio, resolution } = input;
-  
+
   // Get canvas dimensions from resolution preset
   const preset = RESOLUTION_PRESETS[resolution][aspectRatio];
   const { width: canvasWidth, height: canvasHeight } = preset;
-  
-  // Handle edge cases
+
   if (sceneCount <= 0) {
     return {
       cols: 1,
@@ -236,56 +81,25 @@ export function calculateGrid(input: GridCalculatorInput): GridConfig {
       emptyCells: 1,
     };
   }
-  
-  if (sceneCount === 1) {
-    return {
-      cols: 1,
-      rows: 1,
-      cellWidth: canvasWidth,
-      cellHeight: canvasHeight,
-      canvasWidth,
-      canvasHeight,
-      totalCells: 1,
-      emptyCells: 0,
-    };
-  }
-  
-  // 检查是否有预定义的最优布局
-  const optimalLayout = OPTIMAL_LAYOUTS[sceneCount];
-  if (optimalLayout) {
-    const layout = aspectRatio === '16:9' ? optimalLayout.landscape : optimalLayout.portrait;
-    const { cols, rows } = layout;
-    
-    // 计算格子尺寸（保持目标宽高比）
-    let cellWidth: number, cellHeight: number;
-    if (aspectRatio === '16:9') {
-      cellWidth = Math.floor(canvasWidth / cols);
-      cellHeight = Math.floor(cellWidth * 9 / 16);
-    } else {
-      cellHeight = Math.floor(canvasHeight / rows);
-      cellWidth = Math.floor(cellHeight * 9 / 16);
-    }
-    
-    console.log(`[GridCalculator] Using optimal layout for ${sceneCount} scenes: ${cols}x${rows} (${aspectRatio})`);
-    
-    return {
-      cols,
-      rows,
-      cellWidth,
-      cellHeight,
-      canvasWidth,
-      canvasHeight,
-      totalCells: cols * rows,
-      emptyCells: cols * rows - sceneCount,
-    };
-  }
-  
-  // 其他场景数：使用动态计算
-  if (aspectRatio === '16:9') {
-    return calculateLandscapeGrid(sceneCount, canvasWidth, canvasHeight);
-  } else {
-    return calculatePortraitGrid(sceneCount, canvasWidth, canvasHeight);
-  }
+
+  // 方阵：整图比例 == 每格比例，因此格子尺寸直接按画布等分即可，
+  // 不再需要「按目标比例反推 cellHeight」那套（那正是比例漂移的来源）。
+  const side = squareSideFor(sceneCount);
+  const cellWidth = Math.floor(canvasWidth / side);
+  const cellHeight = Math.floor(canvasHeight / side);
+
+  console.log(`[GridCalculator] Square grid for ${sceneCount} scenes: ${side}x${side} (${aspectRatio})`);
+
+  return {
+    cols: side,
+    rows: side,
+    cellWidth,
+    cellHeight,
+    canvasWidth,
+    canvasHeight,
+    totalCells: side * side,
+    emptyCells: side * side - sceneCount,
+  };
 }
 
 /**

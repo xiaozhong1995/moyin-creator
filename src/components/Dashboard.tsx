@@ -179,7 +179,7 @@ export function Dashboard() {
       // STEP 3: Copy per-project files with project ID rewriting.
       // activeProjectId still points to the source project during this step.
       const KNOWN_STORES = [
-        'director', 'script', 'sclass', 'timeline',   // createProjectScopedStorage
+        'director', 'script', 'sclass', 'timeline', 'h3',   // createProjectScopedStorage
         'characters', 'media', 'scenes',               // createSplitStorage (per-project portion)
       ];
 

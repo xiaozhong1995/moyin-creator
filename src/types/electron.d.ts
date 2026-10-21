@@ -93,5 +93,8 @@ declare global {
         error?: string;
       }>;
     };
+    monoformStudio?: {
+      getBaseUrl: () => Promise<string | null>;
+    };
   }
 }

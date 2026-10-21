@@ -2,9 +2,38 @@
 // Licensed under AGPL-3.0-or-later. See LICENSE for details.
 // Commercial licensing available. See COMMERCIAL_LICENSE.md.
 import { getFeatureConfig } from "@/lib/ai/feature-router";
+
+/**
+ * 视频输入的图片角色。
+ * reference_image 不可缺：S级把「格子图 + 角色参考图 + 场景参考图」一起送进模型，
+ * 旧类型只有 first/last，于是角色参考图被逐条标成 last_frame，
+ * unified 分支还会把第一张角色立绘当成 video 末帧。
+ */
+export type VideoFrameRole = 'first_frame' | 'last_frame' | 'reference_image';
+
+/**
+ * 把任意图片源（data URL / http(s) / local-image://）读成 Blob，
+ * 供需要 multipart 上传的视频接口（如 Sora 的 input_reference）使用。
+ */
+async function imageUrlToBlob(url: string): Promise<Blob | null> {
+  try {
+    const dataUrl = await readImageAsBase64(url);
+    if (!dataUrl) return null;
+    const match = dataUrl.match(/^data:([^;]+);base64,(.+)$/s);
+    if (!match) return null;
+    const binary = atob(match[2]);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return new Blob([bytes], { type: match[1] || 'image/png' });
+  } catch (error) {
+    console.warn('[VideoGen] imageUrlToBlob failed:', error);
+    return null;
+  }
+}
+
 import { uploadToImageHost, isImageHostConfigured } from "@/lib/image-host";
 import { saveVideoToLocal, readImageAsBase64 } from "@/lib/image-storage";
-import { normalizeUrl } from "./use-image-generation";
+import { normalizeUrl } from "./normalize-url";
 import { useAPIConfigStore } from "@/stores/api-config-store";
 import { retryOperation } from "@/lib/utils/retry";
 
@@ -131,8 +160,8 @@ export async function convertToHttpUrl(
 export async function buildImageWithRoles(
   firstFrameUrl: string | undefined,
   lastFrameUrl: string | undefined
-): Promise<Array<{ url: string; role: 'first_frame' | 'last_frame' }>> {
-  const imageWithRoles: Array<{ url: string; role: 'first_frame' | 'last_frame' }> = [];
+): Promise<Array<{ url: string; role: VideoFrameRole }>> {
+  const imageWithRoles: Array<{ url: string; role: VideoFrameRole }> = [];
 
   if (firstFrameUrl) {
     const normalizedFirstFrame = normalizeUrl(firstFrameUrl) || '';
@@ -322,18 +351,30 @@ function handleVideoSubmitError(
 
 // ==================== 图片最小尺寸保障 ====================
 
+interface MinSizeResult {
+  url: string;
+  /** 原图本来就不满足最小尺寸，被插值放大过（画面细节不会因为放大而回来） */
+  upscaled: boolean;
+  /** 放大前的原始像素，便于告知用户真实损失 */
+  originalSize?: { width: number; height: number };
+}
+
 /**
  * 视频生成 API 通常要求输入图片满足最小尺寸（如 Seedance 要求宽度 ≥ 300px）。
- * 当九宫格切割后的图片尺寸过小时，自动放大到满足最低要求后重新上传。
+ * 当九宫格切割后的图片尺寸过小时，插值放大到满足最低要求后重新上传。
+ *
+ * ⚠️ 这只是为了让请求通过接口下限校验，**不会**恢复任何细节 ——
+ * 输入端本身分辨率不足时，产出的视频依然是糊的。因此这里显式回报 upscaled，
+ * 由调用方告知用户，避免把「接口报错」静默转化成「默默出一段糊视频」。
+ *
  * @param imageUrl  HTTP URL 图片地址
  * @param minDimension  宽高的最小像素值（默认 300，匹配 Seedance 等模型要求）
- * @returns 原始 URL（尺寸达标）或放大后重新上传的新 URL
  */
 async function ensureMinImageSize(
   imageUrl: string,
   minDimension: number = 300,
-): Promise<string> {
-  if (!imageUrl || !imageUrl.startsWith('http')) return imageUrl;
+): Promise<MinSizeResult> {
+  if (!imageUrl || !imageUrl.startsWith('http')) return { url: imageUrl, upscaled: false };
 
   let objectUrl: string | undefined;
   try {
@@ -341,7 +382,7 @@ async function ensureMinImageSize(
     const response = await fetch(imageUrl);
     if (!response.ok) {
       console.warn('[VideoGen] ensureMinImageSize: fetch failed', response.status);
-      return imageUrl;
+      return { url: imageUrl, upscaled: false };
     }
     const blob = await response.blob();
     objectUrl = URL.createObjectURL(blob);
@@ -357,7 +398,7 @@ async function ensureMinImageSize(
 
     if (naturalWidth >= minDimension && naturalHeight >= minDimension) {
       URL.revokeObjectURL(objectUrl);
-      return imageUrl; // 尺寸达标
+      return { url: imageUrl, upscaled: false }; // 尺寸达标
     }
 
     // 计算等比放大系数
@@ -367,7 +408,10 @@ async function ensureMinImageSize(
     const newWidth = Math.ceil(naturalWidth * scale);
     const newHeight = Math.ceil(naturalHeight * scale);
 
-    console.log(`[VideoGen] Image too small (${naturalWidth}×${naturalHeight}), upscaling to ${newWidth}×${newHeight}`);
+    console.warn(
+      `[VideoGen] ⚠ 输入图仅 ${naturalWidth}×${naturalHeight}，低于接口下限 ${minDimension}px，`
+      + `已插值放大到 ${newWidth}×${newHeight}。放大不会恢复细节，视频质量仍受原图分辨率限制。`,
+    );
 
     // Canvas 放大
     const canvas = document.createElement('canvas');
@@ -384,7 +428,7 @@ async function ensureMinImageSize(
     // 重新上传到图床
     if (!isImageHostConfigured()) {
       console.warn('[VideoGen] Image host not configured, cannot re-upload upscaled image');
-      return imageUrl;
+      return { url: imageUrl, upscaled: false };
     }
     const result = await uploadToImageHost(upscaledDataUrl, {
       name: `upscaled_${Date.now()}`,
@@ -392,15 +436,19 @@ async function ensureMinImageSize(
     });
     if (result.success && result.url) {
       console.log(`[VideoGen] Upscaled & re-uploaded: ${result.url.substring(0, 60)}`);
-      return result.url;
+      return {
+        url: result.url,
+        upscaled: true,
+        originalSize: { width: naturalWidth, height: naturalHeight },
+      };
     }
 
     console.warn('[VideoGen] Re-upload failed, using original URL');
-    return imageUrl;
+    return { url: imageUrl, upscaled: false };
   } catch (e) {
     if (objectUrl) URL.revokeObjectURL(objectUrl);
     console.warn('[VideoGen] ensureMinImageSize failed, using original:', e);
-    return imageUrl;
+    return { url: imageUrl, upscaled: false };
   }
 }
 
@@ -421,7 +469,7 @@ export async function callVideoGenerationApi(
   prompt: string,
   duration: number,
   aspectRatio: string,
-  imageWithRoles: Array<{ url: string; role: 'first_frame' | 'last_frame' }>,
+  imageWithRoles: Array<{ url: string; role: VideoFrameRole }>,
   onProgress?: (progress: number) => void,
   keyManager?: { getCurrentKey?: () => string | null; handleError: (status: number, errorText?: string) => boolean; getAvailableKeyCount: () => number; getTotalKeyCount: () => number },
   platform?: string,
@@ -436,6 +484,11 @@ export async function callVideoGenerationApi(
   cameraFixed?: boolean,
   /** 外部中止信号，用于停止生成时真正取消网络请求 */
   signal?: AbortSignal,
+  /**
+   * 输入图因低于接口下限而被插值放大时回调（参数为可读的明细）。
+   * 放大救不了细节，必须让用户知道，否则表现就是"莫名出了一段糊视频"。
+   */
+  onImageUpscaled?: (detail: string) => void,
 ): Promise<string> {
   const featureConfig = getFeatureConfig('video_generation');
   const resolvedPlatform = platform || featureConfig?.platform;
@@ -452,37 +505,58 @@ export async function callVideoGenerationApi(
   }
 
   // 确保所有输入图片满足视频 API 的最小尺寸要求（如 Seedance ≥ 300px）
-  const processedImages = await Promise.all(
-    imageWithRoles.map(async (img) => ({
-      ...img,
-      url: await ensureMinImageSize(img.url),
-    }))
+  const sizeChecks = await Promise.all(
+    imageWithRoles.map(async (img) => ({ role: img.role, ...(await ensureMinImageSize(img.url)) }))
   );
+  const processedImages = imageWithRoles.map((img, index) => ({
+    ...img,
+    url: sizeChecks[index].url,
+  }));
+  const upscaledFrames = sizeChecks.filter(check => check.upscaled);
+  if (upscaledFrames.length > 0) {
+    const detail = upscaledFrames
+      .map(f => `${f.role === 'first_frame' ? '首帧' : f.role === 'last_frame' ? '尾帧' : '参考图'} ${f.originalSize?.width ?? '?'}×${f.originalSize?.height ?? '?'}`)
+      .join('、');
+    onImageUpscaled?.(detail);
+  }
 
   // 根据元数据/模型名检测 API 格式并路由，包裹重试（覆盖 429/503/529 等）
   const format = detectVideoApiFormat(model);
   console.log('[VideoGen] Detected API format:', { model, format, platform: resolvedPlatform });
 
+  // 幂等保护：视频接口是「提交任务 → 轮询」两段式。旧实现把整段（含轮询）放进重试闭包，
+  // 于是任务已被受理后遇到的任何可重试错误（网关 502、上游负载提示等）都会**重新提交一个新任务**，
+  // 造成重复计费，且没有幂等键可以回收。现在一旦拿到 taskId 就记录，后续重试一律不再提交。
+  let taskAccepted = false;
+  let acceptedError: unknown = null;
+  const markAccepted = () => { taskAccepted = true; };
+
   return retryOperation(() => {
     if (signal?.aborted) return Promise.reject(new Error('用户已取消'));
+    if (taskAccepted) {
+      // 服务端已经在跑这个任务了，重试只会再开一个 —— 把上一轮的真实错误原样抛出
+      const cause = acceptedError instanceof Error ? acceptedError : new Error('任务已受理');
+      console.warn('[VideoGen] 任务已提交，跳过重试以避免重复计费:', cause.message);
+      return Promise.reject(cause);
+    }
     // 每次重试动态取当前 key（keyManager.handleError 已 rotate，需要用新 key）
     const currentApiKey = keyManager?.getCurrentKey?.() || apiKey;
     const keyHint = currentApiKey ? `${currentApiKey.substring(0, 8)}…` : '(none)';
     console.log(`[VideoGen] Using key: ${keyHint}, format: ${format}`);
     switch (format) {
       case 'openai_official':
-        return callOpenAIOfficialVideoApi(currentApiKey, prompt, videoBaseUrl, model, aspectRatio, duration, videoResolution, onProgress, keyManager, signal);
+        return callOpenAIOfficialVideoApi(currentApiKey, prompt, videoBaseUrl, model, aspectRatio, processedImages, duration, videoResolution, onProgress, keyManager, signal, markAccepted);
       case 'volc':
-        return callVolcVideoApi(currentApiKey, prompt, videoBaseUrl, model, aspectRatio, processedImages, videoResolution, duration, cameraFixed, onProgress, keyManager, videoRefs, audioRefs, signal);
+        return callVolcVideoApi(currentApiKey, prompt, videoBaseUrl, model, aspectRatio, processedImages, videoResolution, duration, cameraFixed, onProgress, keyManager, videoRefs, audioRefs, signal, markAccepted);
       case 'wan':
-        return callWanVideoApi(currentApiKey, prompt, videoBaseUrl, model, processedImages, videoResolution, duration, enableAudio, onProgress, keyManager, signal);
+        return callWanVideoApi(currentApiKey, prompt, videoBaseUrl, model, aspectRatio, processedImages, videoResolution, duration, enableAudio, onProgress, keyManager, signal, markAccepted);
       case 'kling':
-        return callKlingVideoApi(currentApiKey, prompt, videoBaseUrl, model, aspectRatio, processedImages, duration, onProgress, keyManager, signal);
+        return callKlingVideoApi(currentApiKey, prompt, videoBaseUrl, model, aspectRatio, processedImages, videoResolution, duration, onProgress, keyManager, signal, markAccepted);
       case 'replicate':
-        return callReplicateVideoApi(currentApiKey, prompt, videoBaseUrl, model, aspectRatio, processedImages, duration, videoResolution, onProgress, keyManager, signal);
+        return callReplicateVideoApi(currentApiKey, prompt, videoBaseUrl, model, aspectRatio, processedImages, duration, videoResolution, onProgress, keyManager, signal, markAccepted);
       default:
         // 统一格式: grok, veo, luma, runway, 海螺, 即梦, wan2.6, vidu 等
-        return callUnifiedVideoApi(currentApiKey, prompt, videoBaseUrl, model, aspectRatio, processedImages, videoResolution, duration, onProgress, keyManager, signal);
+        return callUnifiedVideoApi(currentApiKey, prompt, videoBaseUrl, model, aspectRatio, processedImages, videoResolution, duration, onProgress, keyManager, signal, markAccepted);
     }
   }, {
     maxRetries: 3,
@@ -537,12 +611,14 @@ async function callUnifiedVideoApi(
   baseUrl: string,
   model: string,
   aspectRatio: string,
-  imageWithRoles: Array<{ url: string; role: 'first_frame' | 'last_frame' }>,
+  imageWithRoles: Array<{ url: string; role: VideoFrameRole }>,
   videoResolution?: string,
   duration?: number,
   onProgress?: (progress: number) => void,
   keyManager?: { handleError: (status: number, errorText?: string) => boolean },
   signal?: AbortSignal,
+  /** 任务被服务端受理时回调：用于禁止「受理后重试」造成的重复提交 */
+  onTaskAccepted?: () => void,
 ): Promise<string> {
   // 检测模型端点类型，决定特殊处理和 URL 路径
   const endpointTypes = useAPIConfigStore.getState().modelEndpointTypes[model] || [];
@@ -634,6 +710,7 @@ async function callUnifiedVideoApi(
     submitData.output?.task_id ||
     submitData.output?.id
   )?.toString();
+  if (taskId) onTaskAccepted?.();
 
   // 某些模型直接返回结果
   const directUrl = extractVideoUrl(submitData);
@@ -703,6 +780,8 @@ async function callVolcVideoApi(
   /** Seedance 2.0: 音频引用 URL 列表 */
   audioRefs?: string[],
   signal?: AbortSignal,
+  /** 任务被服务端受理时回调：用于禁止「受理后重试」造成的重复提交 */
+  onTaskAccepted?: () => void,
 ): Promise<string> {
   // 构建 content 数组（Volcengine 格式: text + image_url）
   const content: Array<Record<string, unknown>> = [];
@@ -808,6 +887,7 @@ async function callVolcVideoApi(
     submitData.output?.task_id ||
     submitData.output?.id
   )?.toString();
+  if (taskId) onTaskAccepted?.();
 
   if (!taskId) {
     console.error('[VideoGen] Volc: cannot extract taskId. Full response:', JSON.stringify(submitData));
@@ -886,6 +966,7 @@ async function callWanVideoApi(
   prompt: string,
   baseUrl: string,
   model: string,
+  aspectRatio: string,
   imageWithRoles: Array<{ url: string; role: string }>,
   resolution?: string,
   duration?: number,
@@ -893,6 +974,8 @@ async function callWanVideoApi(
   onProgress?: (progress: number) => void,
   keyManager?: { handleError: (status: number, errorText?: string) => boolean },
   signal?: AbortSignal,
+  /** 任务被服务端受理时回调：用于禁止「受理后重试」造成的重复提交 */
+  onTaskAccepted?: () => void,
 ): Promise<string> {
   const firstFrame = imageWithRoles.find(img => img.role === 'first_frame');
 
@@ -904,9 +987,12 @@ async function callWanVideoApi(
     },
     parameters: {
       resolution: (resolution || '480P').toUpperCase(),
+      // 宽高比此前没有形参、无处可传 —— 竖屏项目会静默出横屏视频
+      ...(aspectRatio ? { ratio: aspectRatio } : {}),
       prompt_extend: true,
       ...(duration ? { duration: Math.max(3, Math.min(10, duration)) } : {}),
-      audio: enableAudio !== false,
+      // 跟随调用方的显式设置：分镜路径传 undefined 时不再强行开音频
+      ...(enableAudio !== undefined ? { audio: enableAudio } : {}),
     },
   };
 
@@ -935,6 +1021,7 @@ async function callWanVideoApi(
 
   // 百炼响应: { request_id, output: { task_id, task_status: "PENDING" } }
   const taskId = submitData.output?.task_id;
+  if (taskId) onTaskAccepted?.();
   if (!taskId) throw new Error('返回空的任务 ID');
 
   // 轮询: GET /alibailian/api/v1/tasks/{task_id}
@@ -1013,10 +1100,13 @@ async function callKlingVideoApi(
   model: string,
   aspectRatio: string,
   imageWithRoles: Array<{ url: string; role: string }>,
+  videoResolution: string | undefined,
   duration?: number,
   onProgress?: (progress: number) => void,
   keyManager?: { handleError: (status: number, errorText?: string) => boolean },
   signal?: AbortSignal,
+  /** 任务被服务端受理时回调：用于禁止「受理后重试」造成的重复提交 */
+  onTaskAccepted?: () => void,
 ): Promise<string> {
   const firstFrame = imageWithRoles.find(img => img.role === 'first_frame');
   const lastFrame = imageWithRoles.find(img => img.role === 'last_frame');
@@ -1026,13 +1116,25 @@ async function callKlingVideoApi(
   const specialPath = KLING_VIDEO_PATH_MAP[model];
   const endpointPath = specialPath || (firstFrame?.url ? 'image2video' : 'text2video');
 
+  // 分辨率此前被完全忽略、mode 恒为 std —— 用户把「视频分辨率」调到 720p/1080p 也不生效。
+  // Kling 用 mode 表达画质档位：1080p 走 pro，其余走 std。
+  const klingMode = (videoResolution || '').toLowerCase().includes('1080') ? 'pro' : 'std';
+  // Kling 的时长档位是 5s / 10s，分镜侧的 4-12 秒需要收敛；越界时明确告知而不是静默改值
+  const requestedDuration = duration && duration > 0 ? duration : 5;
+  const klingDuration = Math.min(10, Math.max(5, requestedDuration));
+  if (klingDuration !== requestedDuration) {
+    console.warn(
+      `[VideoGen] Kling 只支持 5-10 秒，分镜时长 ${requestedDuration}s 已收敛为 ${klingDuration}s（音画可能不对齐）`,
+    );
+  }
+
   // Kling 用 model_name 而不是 model
   const requestBody: Record<string, unknown> = {
     model_name: resolveKlingModelName(model),
     prompt,
     aspect_ratio: aspectRatio,
-    duration: duration ? String(Math.min(10, Math.max(5, duration))) : '5',
-    mode: 'std',
+    duration: String(klingDuration),
+    mode: klingMode,
   };
 
   // Attach image URLs for image-based endpoints
@@ -1067,6 +1169,7 @@ async function callKlingVideoApi(
 
   // Kling 响应: { code, message, data: { task_id, task_status } }
   const taskId = submitData.data?.task_id;
+  if (taskId) onTaskAccepted?.();
   if (!taskId) throw new Error('返回空的任务 ID');
 
   // 轮询 URL 镜像提交路径: GET /kling/v1/videos/{path}/{task_id}
@@ -1121,11 +1224,24 @@ async function callKlingVideoApi(
 /**
  * Convert aspect ratio + resolution to Sora pixel size (e.g. '1280x720')
  */
+/**
+ * Sora 只接受横屏/竖屏两个档位的像素尺寸。
+ * 1:1 / 4:3 / 21:9 这类比例此前被**静默**改写成 16:9 —— 用户设置的画幅被悄悄丢弃，
+ * 现在改为显式告警后再回退到最接近的档位。
+ */
+const SORA_SIZE_1080 = { landscape: '1920x1080', portrait: '1080x1920' } as const;
+const SORA_SIZE_720 = { landscape: '1280x720', portrait: '720x1280' } as const;
+
 function toSoraSize(aspectRatio?: string, resolution?: string): string {
   const isPortrait = aspectRatio === '9:16' || aspectRatio === '3:4';
-  const is1080 = (resolution || '').toLowerCase().includes('1080');
-  if (is1080) return isPortrait ? '1080x1920' : '1920x1080';
-  return isPortrait ? '720x1280' : '1280x720';
+  const isLandscape = aspectRatio === '16:9' || aspectRatio === '4:3' || aspectRatio === '21:9';
+  if (aspectRatio && !isPortrait && !isLandscape) {
+    console.warn(
+      `[VideoGen] Sora 仅支持横屏/竖屏两种画幅，请求的比例 ${aspectRatio} 无法表达，已按 16:9 处理`,
+    );
+  }
+  const table = (resolution || '').toLowerCase().includes('1080') ? SORA_SIZE_1080 : SORA_SIZE_720;
+  return isPortrait ? table.portrait : table.landscape;
 }
 
 async function callOpenAIOfficialVideoApi(
@@ -1134,11 +1250,14 @@ async function callOpenAIOfficialVideoApi(
   baseUrl: string,
   model: string,
   aspectRatio: string,
+  imageWithRoles: Array<{ url: string; role: VideoFrameRole }>,
   duration?: number,
   videoResolution?: string,
   onProgress?: (progress: number) => void,
   keyManager?: { handleError: (status: number, errorText?: string) => boolean },
   signal?: AbortSignal,
+  /** 任务被服务端受理时回调：用于禁止「受理后重试」造成的重复提交 */
+  onTaskAccepted?: () => void,
 ): Promise<string> {
   const form = new FormData();
   form.append('model', model);
@@ -1146,8 +1265,27 @@ async function callOpenAIOfficialVideoApi(
   form.append('size', toSoraSize(aspectRatio, videoResolution));
   form.append('seconds', String(duration || 10));
 
+  // 首帧必须真正随请求发出。
+  // 历史缺陷：这个分支没有图片形参，用户设置的分镜首帧被静默丢弃，
+  // i2v 退化成 t2v —— 拿到的视频与分镜完全无关，日志里也看不出图丢了。
+  const firstFrame = imageWithRoles.find(img => img.role === 'first_frame') || imageWithRoles[0];
+  if (firstFrame?.url) {
+    const frameBlob = await imageUrlToBlob(firstFrame.url);
+    if (frameBlob) {
+      form.append('input_reference', frameBlob, 'first_frame.png');
+      console.log('[VideoGen] Sora: attached first frame as input_reference', { size: frameBlob.size });
+    } else {
+      // 宁可显式失败，也不要静默产出与分镜无关的视频
+      throw new Error('无法读取分镜首帧图片，已中止 Sora 生成以避免产出与分镜不符的视频');
+    }
+  }
+
   const submitUrl = `${baseUrl}/v1/videos`;
-  console.log('[VideoGen] OpenAI Official format → POST /v1/videos', { model, size: toSoraSize(aspectRatio, videoResolution) });
+  console.log('[VideoGen] OpenAI Official format → POST /v1/videos', {
+    model,
+    size: toSoraSize(aspectRatio, videoResolution),
+    hasFirstFrame: Boolean(firstFrame?.url),
+  });
 
   const submitResponse = await fetch(submitUrl, {
     method: 'POST',
@@ -1165,6 +1303,7 @@ async function callOpenAIOfficialVideoApi(
   console.log('[VideoGen] Sora submit response:', submitData);
 
   const taskId = (submitData.id || submitData.video_id)?.toString();
+  if (taskId) onTaskAccepted?.();
   const directUrl = extractVideoUrl(submitData);
   if (directUrl) return directUrl;
   if (!taskId) throw new Error('Sora 返回空任务 ID');
@@ -1219,6 +1358,8 @@ async function callReplicateVideoApi(
   onProgress?: (progress: number) => void,
   keyManager?: { handleError: (status: number, errorText?: string) => boolean },
   signal?: AbortSignal,
+  /** 任务被服务端受理时回调：用于禁止「受理后重试」造成的重复提交 */
+  onTaskAccepted?: () => void,
 ): Promise<string> {
   // rootBase: strip /v1 suffix for /replicate/ prefix path
   const rootBase = baseUrl.replace(/\/v\d+$/, '');
@@ -1259,6 +1400,7 @@ async function callReplicateVideoApi(
   if (directUrl) return directUrl;
 
   const predictionId = submitData.id?.toString();
+  if (predictionId) onTaskAccepted?.();
   if (!predictionId) throw new Error('Replicate 返回空 prediction ID');
 
   // 轮询: GET /replicate/v1/predictions/{id}
@@ -1513,7 +1655,7 @@ export async function callJuxinVideoGenerationApi(
   apiKey: string,
   prompt: string,
   aspectRatio: string,
-  imageWithRoles: Array<{ url: string; role: 'first_frame' | 'last_frame' }>,
+  imageWithRoles: Array<{ url: string; role: VideoFrameRole }>,
   onProgress?: (progress: number) => void,
   keyManager?: { getCurrentKey?: () => string | null; handleError: (status: number, errorText?: string) => boolean; getAvailableKeyCount: () => number; getTotalKeyCount: () => number },
   baseUrl?: string,

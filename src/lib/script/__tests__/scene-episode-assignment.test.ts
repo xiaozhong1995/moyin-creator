@@ -57,3 +57,42 @@ describe('scene episode assignment repair', () => {
     expect(repaired.episodes[0].sceneIds).toEqual(['scene_1', 'scene_2', 'scene_2_2']);
   });
 });
+
+describe('scene id normalization remap', () => {
+  it('disambiguates duplicate scene ids and keeps the first occurrence untouched', async () => {
+    const { repairEpisodeSceneAssignmentsWithRemap } = await import('@/lib/script/scene-episode-assignment');
+    // provider 侧重复 id（ai-scene-finder 用 scene_<Date.now()>，同毫秒即撞）是这条归一化存在的理由
+    const duplicated = {
+      title: 't',
+      language: '中文',
+      characters: [],
+      episodes: [
+        { id: 'ep_1', index: 1, title: '第一集', description: '', sceneIds: ['scene_1'] },
+        { id: 'ep_2', index: 2, title: '第二集', description: '', sceneIds: ['scene_1'] },
+      ],
+      scenes: [
+        { id: 'scene_1', episodeIndex: 1, name: '1-1 灵堂', location: '灵堂', time: 'night', atmosphere: 'a' },
+        { id: 'scene_1', episodeIndex: 2, name: '2-1 灵堂', location: '灵堂', time: 'night', atmosphere: 'a' },
+      ],
+      storyParagraphs: [],
+    } as unknown as import('@/types/script').ScriptData;
+
+    const { data, sceneIdRemap } = repairEpisodeSceneAssignmentsWithRemap(duplicated);
+    expect(data.scenes.map(s => s.id)).toEqual(['scene_1', 'scene_1_2']);
+    // 首个出现者始终保留原 id，所以既有的 sceneRefId 引用天然仍然有效 ——
+    // remap 为空即代表「没有任何引用需要改写」，这正是分镜不需要重映射的原因。
+    expect(sceneIdRemap.size).toBe(0);
+    expect(data.episodes.map(e => e.sceneIds)).toEqual([['scene_1'], ['scene_1_2']]);
+  });
+
+  it('reports an empty remap for a clean project', async () => {
+    const { repairEpisodeSceneAssignmentsWithRemap } = await import('@/lib/script/scene-episode-assignment');
+    const clean = {
+      title: 't', language: '中文', characters: [],
+      episodes: [{ id: 'ep_1', index: 1, title: '第一集', description: '', sceneIds: ['scene_1'] }],
+      scenes: [{ id: 'scene_1', episodeIndex: 1, name: '1-1 灵堂', location: '灵堂', time: 'night', atmosphere: 'a' }],
+      storyParagraphs: [],
+    } as unknown as import('@/types/script').ScriptData;
+    expect(repairEpisodeSceneAssignmentsWithRemap(clean).sceneIdRemap.size).toBe(0);
+  });
+});

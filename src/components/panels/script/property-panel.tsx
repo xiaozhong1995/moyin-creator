@@ -63,6 +63,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { generateMultiPageContactSheetData } from "@/lib/script/scene-viewpoint-generator";
 import type { PendingViewpointData, ContactSheetPromptSet } from "@/stores/media-panel-store";
+import { formatPromptTimeline, parsePromptTimeline } from "@/lib/script/prompt-timeline";
 
 // 状态徽章
 function StatusBadge({ status }: { status?: CompletionStatus }) {
@@ -705,6 +706,16 @@ export function PropertyPanel({
         shotSize: shot.shotSize || "",
         cameraMovement: shot.cameraMovement || "none",
         specialTechnique: shot.specialTechnique || "none",
+        visualDescription: shot.visualDescription || "",
+        // 三层提示词 + 动作时间线：规划落地后必须可在此处直接修订，
+        // 否则用户只能看着「待修订」标记得回预览窗重新规划整集。
+        imagePromptZh: shot.imagePromptZh || "",
+        imagePrompt: shot.imagePrompt || "",
+        videoPromptZh: shot.videoPromptZh || "",
+        videoPrompt: shot.videoPrompt || "",
+        endFramePromptZh: shot.endFramePromptZh || "",
+        endFramePrompt: shot.endFramePrompt || "",
+        promptTimelineText: formatPromptTimeline(shot.promptTimeline),
       });
     }
     setIsEditing(true);
@@ -716,7 +727,13 @@ export function PropertyPanel({
     } else if (selectedItemType === "scene" && scene) {
       onUpdateScene?.(scene.id, editData);
     } else if (selectedItemType === "shot" && shot) {
-      onUpdateShot?.(shot.id, editData as any);
+      // promptTimelineText 只是编辑态的字符串形态，写回前转回结构；
+      // 空串表示用户清空了时间线，显式写回空数组而不是保留旧值。
+      const { promptTimelineText, ...shotPatch } = editData as Record<string, string> & { promptTimelineText?: string };
+      onUpdateShot?.(shot.id, {
+        ...shotPatch,
+        promptTimeline: parsePromptTimeline(promptTimelineText),
+      });
     }
     setIsEditing(false);
   };
@@ -1412,7 +1429,26 @@ export function PropertyPanel({
               <Film className="h-5 w-5 text-primary" />
             </div>
             <div className="flex-1">
-              <h3 className="font-medium">分镜 {String(shot.index).padStart(2, "0")}</h3>
+              <div className="flex items-center gap-2">
+                <h3 className="font-medium">分镜 {String(shot.index).padStart(2, "0")}</h3>
+                {/* AI 规划质检的逐镜头标记：质检不再否决整集，只在问题镜头上标出来 */}
+                {shot.planning?.reviewStatus === 'blocked' && (
+                  <span
+                    className="rounded border border-destructive/60 bg-destructive/10 px-1.5 py-0.5 text-[10px] text-destructive"
+                    title="AI 质检判定该镜头存在 error 级问题（如时间线不连续、首帧要素缺失），建议人工修订"
+                  >
+                    待修订
+                  </span>
+                )}
+                {shot.planning?.reviewStatus === 'warning' && (
+                  <span
+                    className="rounded border border-amber-500/60 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-600"
+                    title="AI 质检对该镜头有提示级意见"
+                  >
+                    有提示
+                  </span>
+                )}
+              </div>
               <StatusBadge status={shotStatus} />
             </div>
             {!isEditing ? (
@@ -1480,6 +1516,47 @@ export function PropertyPanel({
                 <Textarea value={editData.actionSummary || ""} onChange={(e) => setEditData({ ...editData, actionSummary: e.target.value })} className="min-h-[80px]" />
               </div>
               <div className="space-y-1">
+                <Label className="text-xs">详细画面描述</Label>
+                <Textarea value={editData.visualDescription || ""} onChange={(e) => setEditData({ ...editData, visualDescription: e.target.value })} className="min-h-[80px]" placeholder="画面内容（中文，用于人工阅读与检索）" />
+              </div>
+              <div className="space-y-1">
+                <Label className="text-xs">动作时间线（每行一段：时间范围 | 动作）</Label>
+                <Textarea
+                  value={editData.promptTimelineText || ""}
+                  onChange={(e) => setEditData({ ...editData, promptTimelineText: e.target.value })}
+                  className="min-h-[80px] font-mono text-xs"
+                  placeholder={"0-4s | 镜头缓慢推进，雾气流动\n4-8s | 人物拖着行李箱前行"}
+                />
+              </div>
+              <div className="space-y-1">
+                <Label className="text-xs">首帧提示词（中文）</Label>
+                <Textarea value={editData.imagePromptZh || ""} onChange={(e) => setEditData({ ...editData, imagePromptZh: e.target.value })} className="min-h-[80px]" />
+              </div>
+              <div className="space-y-1">
+                <Label className="text-xs">视频提示词（中文）</Label>
+                <Textarea value={editData.videoPromptZh || ""} onChange={(e) => setEditData({ ...editData, videoPromptZh: e.target.value })} className="min-h-[80px]" />
+              </div>
+              <div className="space-y-1">
+                <Label className="text-xs">首帧提示词（英文）</Label>
+                <Textarea value={editData.imagePrompt || ""} onChange={(e) => setEditData({ ...editData, imagePrompt: e.target.value })} className="min-h-[60px]" />
+              </div>
+              <div className="space-y-1">
+                <Label className="text-xs">视频提示词（英文）</Label>
+                <Textarea value={editData.videoPrompt || ""} onChange={(e) => setEditData({ ...editData, videoPrompt: e.target.value })} className="min-h-[60px]" />
+              </div>
+              {shot.needsEndFrame && (
+                <>
+                  <div className="space-y-1">
+                    <Label className="text-xs">尾帧提示词（中文）</Label>
+                    <Textarea value={editData.endFramePromptZh || ""} onChange={(e) => setEditData({ ...editData, endFramePromptZh: e.target.value })} className="min-h-[60px]" />
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-xs">尾帧提示词（英文）</Label>
+                    <Textarea value={editData.endFramePrompt || ""} onChange={(e) => setEditData({ ...editData, endFramePrompt: e.target.value })} className="min-h-[60px]" />
+                  </div>
+                </>
+              )}
+              <div className="space-y-1">
                 <Label className="text-xs">对白</Label>
                 <Textarea value={editData.dialogue || ""} onChange={(e) => setEditData({ ...editData, dialogue: e.target.value })} className="min-h-[60px]" />
               </div>
@@ -1511,6 +1588,30 @@ export function PropertyPanel({
                 )}
               </div>
 
+              {/* 质检意见：只标「待修订」不写原因等于没标 */}
+              {shot.planning?.reviewIssues?.length ? (
+                <div className="rounded border border-amber-500/40 bg-amber-500/5 p-2 space-y-1">
+                  <div className="text-xs font-medium text-amber-600">质检意见</div>
+                  {shot.planning.reviewIssues.map((issue, index) => (
+                    <p key={`${issue.code}-${index}`} className="text-xs">
+                      <b>{issue.severity.toUpperCase()}</b> · {issue.code}
+                      {issue.field ? ` · ${issue.field}` : ''}：{issue.message}
+                      {issue.suggestedFix ? <span className="text-muted-foreground">（建议：{issue.suggestedFix}）</span> : null}
+                    </p>
+                  ))}
+                </div>
+              ) : null}
+
+              {/* 起止状态：预览里逐镜头显示，历史实现没写进项目 */}
+              {(shot.startState || shot.endState) && (
+                <div className="text-xs">
+                  <span className="text-muted-foreground">起止状态：</span>
+                  <span>{shot.startState || '—'}</span>
+                  <span className="mx-1 text-muted-foreground">→</span>
+                  <span>{shot.endState || '—'}</span>
+                </div>
+              )}
+
               {/* 详细视觉描述 */}
               {(shot as any).visualDescription && (
                 <div className="bg-gradient-to-r from-primary/5 to-transparent p-3 rounded-lg border-l-2 border-primary/30">
@@ -1527,6 +1628,78 @@ export function PropertyPanel({
                 <div className="text-xs text-muted-foreground mb-1">动作描述</div>
                 <div className="text-sm">{shot.actionSummary}</div>
               </div>
+
+              {/* 动作时间线 + 三层提示词：这些是视频生成的直接输入，
+                  历史版本只在预览窗展示、落库后无处可看，导致「预览很详细、落下的分镜很简陋」。 */}
+              {(shot.promptTimeline?.length || shot.imagePromptZh || shot.imagePrompt || shot.videoPromptZh || shot.videoPrompt || shot.endFramePromptZh || shot.endFramePrompt) && (
+                <div className="rounded-lg border bg-muted/20 p-3 space-y-3">
+                  <div className="text-xs text-muted-foreground flex items-center gap-1">
+                    <MessageSquare className="h-3 w-3" />
+                    镜头提示词
+                    {shot.durationReason && (
+                      <span className="ml-auto text-[10px] text-muted-foreground">
+                        时长依据：{shot.durationReason}
+                        {shot.durationSource ? `（${shot.durationSource}）` : ''}
+                      </span>
+                    )}
+                  </div>
+
+                  {shot.promptTimeline?.length ? (
+                    <div>
+                      <div className="text-xs text-muted-foreground mb-1">动作时间线</div>
+                      <div className="space-y-0.5">
+                        {shot.promptTimeline.map((phase, index) => (
+                          <div key={`${phase.range}-${index}`} className="flex gap-2 text-xs">
+                            <span className="shrink-0 font-mono text-muted-foreground">{phase.range || '整段'}</span>
+                            <span className="flex-1">{phase.action}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {promptLanguage !== 'en' && shot.imagePromptZh && (
+                    <div>
+                      <div className="text-xs text-muted-foreground mb-1">首帧提示词（中文）</div>
+                      <div className="text-xs leading-relaxed whitespace-pre-wrap">{shot.imagePromptZh}</div>
+                    </div>
+                  )}
+                  {promptLanguage !== 'zh' && shot.imagePrompt && (
+                    <div>
+                      <div className="text-xs text-muted-foreground mb-1">首帧提示词（英文）</div>
+                      <div className="text-xs leading-relaxed whitespace-pre-wrap">{shot.imagePrompt}</div>
+                    </div>
+                  )}
+                  {promptLanguage !== 'en' && shot.videoPromptZh && (
+                    <div>
+                      <div className="text-xs text-muted-foreground mb-1">视频提示词（中文）</div>
+                      <div className="text-xs leading-relaxed whitespace-pre-wrap">{shot.videoPromptZh}</div>
+                    </div>
+                  )}
+                  {promptLanguage !== 'zh' && shot.videoPrompt && (
+                    <div>
+                      <div className="text-xs text-muted-foreground mb-1">视频提示词（英文）</div>
+                      <div className="text-xs leading-relaxed whitespace-pre-wrap">{shot.videoPrompt}</div>
+                    </div>
+                  )}
+                  {shot.needsEndFrame && (
+                    <>
+                      {promptLanguage !== 'en' && (
+                        <div>
+                          <div className="text-xs text-muted-foreground mb-1">尾帧提示词（中文）</div>
+                          <div className="text-xs leading-relaxed whitespace-pre-wrap">{shot.endFramePromptZh || '未生成'}</div>
+                        </div>
+                      )}
+                      {promptLanguage !== 'zh' && (
+                        <div>
+                          <div className="text-xs text-muted-foreground mb-1">尾帧提示词（英文）</div>
+                          <div className="text-xs leading-relaxed whitespace-pre-wrap">{shot.endFramePrompt || '未生成'}</div>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
 
               {/* 音频设计 */}
               {((shot as any).ambientSound || (shot as any).soundEffect || shot.dialogue) && (

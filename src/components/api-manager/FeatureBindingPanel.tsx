@@ -18,6 +18,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import {
   FileText,
   Image,
+  ImagePlus,
   Video,
   ScanEye,
   Link2,
@@ -67,10 +68,18 @@ const FEATURE_CONFIGS: FeatureMeta[] = [
   {
     key: "character_generation",
     name: "图片生成",
-    description: "生成角色和场景参考图",
+    description: "生成角色参考图（「场景生成」未绑定时的场景图也回退到这里）",
     icon: <Image className="h-4 w-4" />,
     requiredCapability: "image_generation",
     recommendation: "💎 推荐使用 Nano Banana Pro (Gemini 3 Pro)— 画质优秀、一致性好",
+  },
+  {
+    key: "scene_generation",
+    name: "场景生成",
+    description: "场景参考图、联合图与逐视角 2K 图（未配置时回退到「图片生成」）",
+    icon: <ImagePlus className="h-4 w-4" />,
+    requiredCapability: "image_generation",
+    recommendation: "🏞️ 想让场景单独出真 2K（如 gemini-3-pro-image-preview）就绑这里，不必连角色模型一起换",
   },
   {
     key: "video_generation",
@@ -150,6 +159,11 @@ const MODEL_CAPABILITIES: Record<string, ModelCapability[]> = {
   'gemini-imagen': ['image_generation'],
   'gemini-3-pro-image-preview': ['image_generation'],
   'gpt-image-1.5': ['image_generation'],
+  // Nano Banana 系列（硬编码优先于供应商 model_type 元数据，避免被误标为“文本”而过滤掉）
+  'gemini-nano-banana-2.1': ['image_generation'],
+  'gemini-nano-banana-2.2': ['image_generation'],
+  'nano-banana-2': ['image_generation'],
+  'nano-banana-pro': ['image_generation'],
 
   // ---- 视频生成模型 ----
   'cogvideox': ['video_generation'],

@@ -62,7 +62,7 @@ export interface ShotGroupCardProps {
   /** 是否正在全局生成中 */
   isGeneratingAny: boolean;
   /** 渲染单个镜头卡片的回调 */
-  renderSceneCard: (scene: SplitScene) => React.ReactNode;
+  renderSceneCard: (scene: SplitScene, index: number) => React.ReactNode;
   /** 组级视频生成回调 */
   onGenerateGroupVideo?: (groupId: string) => void;
   /** 组级 AI 校准回调 */
@@ -525,8 +525,8 @@ export function ShotGroupCard({
       {expanded && (
         <div className="border-t">
           <div className="flex flex-col gap-2 p-2">
-            {scenes.map((scene) => (
-              <div key={scene.id}>{renderSceneCard(scene)}</div>
+            {scenes.map((scene, sceneIndex) => (
+              <div key={scene.id}>{renderSceneCard(scene, sceneIndex)}</div>
             ))}
           </div>
         </div>

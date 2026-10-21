@@ -60,9 +60,10 @@ import {
 } from "@/components/ui/alert-dialog";
 
 import { generateScenePrompts } from "@/lib/storyboard/scene-prompt-generator";
+import { displayOrdinal } from "@/lib/storyboard/split-scene-ordinal";
 import { useAPIConfigStore } from "@/stores/api-config-store";
 import { parseApiKeys } from "@/lib/api-key-manager";
-import { getFeatureConfig, getFeatureNotConfiguredMessage } from "@/lib/ai/feature-router";
+import { getFeatureConfig, getFeatureNotConfiguredMessage, getSceneImageFeatureConfig } from "@/lib/ai/feature-router";
 import { submitGridImageRequest } from "@/lib/ai/image-generator";
 import { uploadToImageHost, isImageHostConfigured } from "@/lib/image-host";
 import { saveVideoToLocal, readImageAsBase64 } from '@/lib/image-storage';
@@ -292,6 +293,9 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
   const PAGE_CONCURRENCY = 2; // 每页并发集群数限制
   // 合并生成停止控制
   const mergedAbortRef = useRef(false);
+  // 合并生成的 AbortController：既打断在途请求，也打断内部轮询。
+  // 只靠 mergedAbortRef 布尔量的话，当前页会跑完并回填结果、弹「生成完成」。
+  const mergedControllerRef = useRef<AbortController | null>(null);
   // 首帧/视频/尾帧生成的 AbortController（用于真正取消底层 fetch 和轮询）
   const imageAbortRef = useRef<AbortController | null>(null);
   const videoAbortRef = useRef<AbortController | null>(null);
@@ -467,7 +471,7 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
     
     const mediaId = addMediaFromUrl({
       url: videoUrl,
-      name: `分镜 ${sceneId + 1} - AI视频`,
+      name: `分镜 ${displayOrdinal(splitScenes, sceneId)} - AI视频`,
       type: 'video',
       source: 'ai-video',
       thumbnailUrl,
@@ -486,7 +490,7 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
     
     const mediaId = addMediaFromUrl({
       url: imageUrl,
-      name: `分镜 ${sceneId + 1} - AI图片`,
+      name: `分镜 ${displayOrdinal(splitScenes, sceneId)} - AI图片`,
       type: 'image',
       source: 'ai-image',
       folderId,
@@ -557,7 +561,7 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
   // Handle delete scene
   const handleDeleteScene = useCallback((sceneId: number) => {
     deleteSplitScene(sceneId);
-    toast.success(`分镜 ${sceneId + 1} 已删除`);
+    toast.success(`分镜 ${displayOrdinal(splitScenes, sceneId)} 已删除`);
   }, [deleteSplitScene]);
 
   // Handle remove first frame image
@@ -614,7 +618,7 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
       
       // 插入到下一个分镜的首帧
       updateSplitSceneImage(nextScene.id, persistResult.localPath, nextScene.width, nextScene.height, persistResult.httpUrl || undefined);
-      toast.success(`分镜 ${sceneId + 1} 尾帧已插入到分镜 ${nextScene.id + 1} 首帧`);
+      toast.success(`分镜 ${displayOrdinal(splitScenes, sceneId)} 尾帧已插入到分镜 ${displayOrdinal(splitScenes, nextScene.id)} 首帧`);
       
     } catch (e) {
       console.error('[SplitScenes] Extract last frame error:', e);
@@ -636,7 +640,7 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
     });
     setIsGenerating(false);
     setCurrentGeneratingId(null);
-    toast.info(`分镜 ${sceneId + 1} 首帧生成已停止`);
+    toast.info(`分镜 ${displayOrdinal(splitScenes, sceneId)} 首帧生成已停止`);
   }, [updateSplitSceneImageStatus]);
 
   // 停止视频生成
@@ -650,7 +654,7 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
     });
     setIsGenerating(false);
     setCurrentGeneratingId(null);
-    toast.info(`分镜 ${sceneId + 1} 视频生成已停止`);
+    toast.info(`分镜 ${displayOrdinal(splitScenes, sceneId)} 视频生成已停止`);
   }, [updateSplitSceneVideo]);
 
   // 停止尾帧图片生成
@@ -663,12 +667,15 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
       endFrameError: '用户已取消',
     });
     setIsGenerating(false);
-    toast.info(`分镜 ${sceneId + 1} 尾帧生成已停止`);
+    toast.info(`分镜 ${displayOrdinal(splitScenes, sceneId)} 尾帧生成已停止`);
   }, [updateSplitSceneEndFrameStatus]);
 
   // 停止合并生成
   const handleStopMergedGeneration = useCallback(() => {
     mergedAbortRef.current = true;
+    // 同时打断在途请求与内部轮询，否则当前页仍会跑完（最长 3 分钟）并回填结果
+    mergedControllerRef.current?.abort();
+    mergedControllerRef.current = null;
     setIsMergedRunning(false);
     toast.info('合并生成已停止');
   }, []);
@@ -961,7 +968,7 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
     }
 
     // Get API key - 使用服务映射配置
-    const featureConfig = getFeatureConfig('character_generation');
+    const featureConfig = getSceneImageFeatureConfig();
     if (!featureConfig) {
       toast.error('请先在设置中配置图片生成 API');
       setQuadGridOpen(false);
@@ -1515,6 +1522,11 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
     const videoController = new AbortController();
     videoAbortRef.current = videoController;
 
+    // 记录旧视频：重新生成失败时要把它还回去，
+    // 否则一次失败就把该分镜原有视频引用清成 null（素材库还留着，但分镜已无法播放）。
+    const previousVideoUrl = scene.videoUrl;
+    const previousVideoMediaId = scene.videoMediaId;
+
     try {
       // Reset and start
       updateSplitSceneVideo(sceneId, {
@@ -1556,7 +1568,7 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
       }
       
       if (!firstFrameUrl) {
-        toast.error(`分镜 ${sceneId + 1} 没有首帧图片，请先生成图片`);
+        toast.error(`分镜 ${displayOrdinal(splitScenes, sceneId)} 没有首帧图片，请先生成图片`);
         setIsGenerating(false);
         setCurrentGeneratingId(null);
         return;
@@ -1726,14 +1738,22 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
       console.log('[SplitScenes] First frame HTTP URL:', firstFrameConverted.substring(0, 60));
 
       // Last frame (optional)
+      // 尾帧是可选项：它转换失败（图床未配置、本地文件被删/移动）时不应打断整单生成，
+      // 而应降级为首帧单图 i2v 并明确告知。
       if (lastFrameUrl) {
-        const lastFrameConverted = await convertToHttpUrl(lastFrameUrl, {
-          localFallback: scene.endFrameImageUrl,
-          frameLabel: 'Last frame',
-        });
-        if (lastFrameConverted) {
-          imageWithRoles.push({ url: lastFrameConverted, role: 'last_frame' });
-          console.log('[SplitScenes] Last frame HTTP URL:', lastFrameConverted.substring(0, 60));
+        try {
+          const lastFrameConverted = await convertToHttpUrl(lastFrameUrl, {
+            localFallback: scene.endFrameImageUrl,
+            frameLabel: 'Last frame',
+          });
+          if (lastFrameConverted) {
+            imageWithRoles.push({ url: lastFrameConverted, role: 'last_frame' });
+            console.log('[SplitScenes] Last frame HTTP URL:', lastFrameConverted.substring(0, 60));
+          }
+        } catch (lastFrameError) {
+          const reason = lastFrameError instanceof Error ? lastFrameError.message : String(lastFrameError);
+          console.warn('[SplitScenes] 尾帧不可用，降级为首帧单图生成:', reason);
+          toast.warning(`分镜 ${displayOrdinal(splitScenes, sceneId)} 尾帧不可用，已改用首帧单图生成：${reason}`);
         }
       }
 
@@ -1764,6 +1784,12 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
         undefined,  // enableAudio
         undefined,  // cameraFixed
         videoController.signal,
+        // 输入图被插值放大时明确告知：放大不会恢复细节，用户需要知道糊是有原因的
+        (detail) => toast.warning(
+          `分镜 ${displayOrdinal(splitScenes, sceneId)} 输入图分辨率不足（${detail}），已插值放大后送模型；`
+          + '视频清晰度仍受原图限制，建议重新生成更高分辨率的分镜首帧。',
+          { duration: 10000 },
+        ),
       );
 
       // Save video to local file system (Electron) for persistence
@@ -1775,6 +1801,15 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
       } catch (e) {
         console.warn('[SplitScenes] Failed to save video locally, using URL:', e);
       }
+      // saveVideoToLocal 内部自己 try/catch，失败时会把远端 URL 原样返回 ——
+      // 那样分镜会显示「已完成」，但 videoUrl 是随时过期的临时外链，之后打不开也没人提示。
+      if (!finalVideoUrl.startsWith('local-image://')) {
+        console.warn('[SplitScenes] ⚠ 视频未能落盘，仍指向远端临时链接:', finalVideoUrl.substring(0, 80));
+        toast.warning(
+          `分镜 ${displayOrdinal(splitScenes, sceneId)} 视频已生成，但本地保存失败，当前指向临时链接（可能过期）`,
+          { duration: 8000 },
+        );
+      }
       
       // Auto-save to library (use first frame as thumbnail, pass duration)
       const mediaId = autoSaveVideoToLibrary(sceneId, finalVideoUrl, scene.imageDataUrl, videoDuration);
@@ -1784,7 +1819,7 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
         videoUrl: finalVideoUrl,
         videoMediaId: mediaId,
       });
-      toast.success(`分镜 ${sceneId + 1} 视频生成完成，已保存到素材库`);
+      toast.success(`分镜 ${displayOrdinal(splitScenes, sceneId)} 视频生成完成，已保存到素材库`);
       
       // 视觉连续性：仅当分镜需要尾帧时，提取视频最后一帧
       const currentScene = splitScenes.find(s => s.id === sceneId);
@@ -1830,14 +1865,26 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
       // 检测是否为内容审核错误
       const isModerationError = isContentModerationError(err);
       
+      // 失败时把上一次的视频还回去，避免「重新生成失败 = 原有视频丢失」
+      const restoreFields = previousVideoUrl
+        ? { videoUrl: previousVideoUrl, videoMediaId: previousVideoMediaId ?? null }
+        : {};
+      if (previousVideoUrl) {
+        console.warn('[SplitScenes] 保留该分镜上一次生成的视频:', previousVideoUrl.substring(0, 60));
+      }
+
       if (isModerationError) {
         // 内容审核错误，用 MODERATION_SKIPPED: 前缀标记
         updateSplitSceneVideo(sceneId, {
           videoStatus: 'failed',
           videoProgress: 0,
           videoError: `MODERATION_SKIPPED:${err.message}`,
+          ...restoreFields,
         });
-        toast.warning(`分镜 ${sceneId + 1} 因内容审核跳过`);
+        toast.warning(
+          `分镜 ${displayOrdinal(splitScenes, sceneId)} 因内容审核跳过`
+          + (previousVideoUrl ? '（已保留上一次的视频）' : ''),
+        );
         console.log(`[SplitScenes] Scene ${sceneId} skipped due to content moderation`);
       } else {
         // 普通错误
@@ -1845,8 +1892,12 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
           videoStatus: 'failed',
           videoProgress: 0,
           videoError: err.message,
+          ...restoreFields,
         });
-        toast.error(`分镜 ${sceneId + 1} 生成失败: ${err.message}`);
+        toast.error(
+          `分镜 ${displayOrdinal(splitScenes, sceneId)} 生成失败: ${err.message}`
+          + (previousVideoUrl ? '（已保留上一次的视频）' : ''),
+        );
       }
     }
 
@@ -1890,31 +1941,49 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
     toast.info(`开始串行生成 ${scenesToGenerate.length} 个视频...每次处理 ${concurrency} 个`);
 
     let successCount = 0;
+    const failedNames: string[] = [];
     const totalCount = scenesToGenerate.length;
+
+    /**
+     * handleGenerateSingleVideo 内部把失败全部 try/catch 掉了（只 toast，不 rethrow），
+     * 所以 `await` 永不 reject —— 原来直接 `successCount++` 会让统计恒等于「全部成功」。
+     * 这里改为从 store 读该分镜的真实终态。
+     */
+    const readFinalStatus = (sceneId: number) => {
+      const projectId = useDirectorStore.getState().activeProjectId;
+      const list = projectId ? useDirectorStore.getState().projects[projectId]?.splitScenes : undefined;
+      return list?.find(s => s.id === sceneId)?.videoStatus;
+    };
 
     // Process scenes sequentially (serial) or with limited concurrency
     // 逐个调用 handleGenerateSingleVideo，复用其完整的 API 调用逻辑
     for (let i = 0; i < scenesToGenerate.length; i += concurrency) {
       const batch = scenesToGenerate.slice(i, i + concurrency);
-      
+
       await Promise.all(batch.map(async (scene) => {
         try {
           await handleGenerateSingleVideo(scene.id);
-          successCount++;
         } catch (error) {
-          // handleGenerateSingleVideo 内部已处理错误和 toast，这里仅做计数
+          // handleGenerateSingleVideo 内部已处理错误和 toast，这里仅做日志
           console.error(`[SplitScenes] Batch: Scene ${scene.id} video generation failed:`, error);
+        }
+        if (readFinalStatus(scene.id) === 'completed') {
+          successCount++;
+        } else {
+          failedNames.push(displayOrdinal(splitScenes, scene.id).toString());
         }
       }));
     }
 
     setIsGenerating(false);
     setCurrentGeneratingId(null);
-    
+
     if (successCount === totalCount) {
       toast.success("所有视频生成完成！");
     } else if (successCount > 0) {
-      toast.info(`${successCount}/${totalCount} 个视频生成完成，${totalCount - successCount} 个失败`);
+      toast.warning(`${successCount}/${totalCount} 个视频生成完成，${totalCount - successCount} 个失败（分镜 ${failedNames.join('、')}）`);
+    } else {
+      toast.error(`${totalCount} 个视频全部生成失败（分镜 ${failedNames.join('、')}）`);
     }
   }, [splitScenes, concurrency, handleGenerateSingleVideo]);
 
@@ -1924,7 +1993,7 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
     if (!scene) return;
 
     // 使用服务映射配置 - 不再 fallback 到硬编码
-    const featureConfig = getFeatureConfig('character_generation');
+    const featureConfig = getSceneImageFeatureConfig();
     if (!featureConfig) {
       toast.error('请先在设置中配置图片生成服务映射');
       return;
@@ -2068,12 +2137,24 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
         return undefined;
       };
 
+      // 用户已点停止：不要用迟到的结果覆盖已置为 idle 的状态
+      if (imageSignal.aborted) {
+        console.log('[SplitScenes] 已取消，丢弃本分镜的生成结果');
+        setIsGenerating(false);
+        return;
+      }
+
       // Direct URL result
       if (apiResult.imageUrl) {
         const persistResult = await persistSceneImage(apiResult.imageUrl, sceneId, 'first');
+        if (imageSignal.aborted) {
+          console.log('[SplitScenes] 落盘期间被取消，不写回状态');
+          setIsGenerating(false);
+          return;
+        }
         updateSplitSceneImage(sceneId, persistResult.localPath, scene.width, scene.height, persistResult.httpUrl || undefined);
         autoSaveImageToLibrary(sceneId, persistResult.localPath);
-        toast.success(`分镜 ${sceneId + 1} 图片生成完成，已保存到素材库`);
+        toast.success(`分镜 ${displayOrdinal(splitScenes, sceneId)} 图片生成完成，已保存到素材库`);
         setIsGenerating(false);
         return;
       }
@@ -2129,7 +2210,7 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
             const persistResult = await persistSceneImage(imageUrl, sceneId, 'first');
             updateSplitSceneImage(sceneId, persistResult.localPath, scene.width, scene.height, persistResult.httpUrl || undefined);
             autoSaveImageToLibrary(sceneId, persistResult.localPath);
-            toast.success(`分镜 ${sceneId + 1} 图片生成完成，已保存到素材库`);
+            toast.success(`分镜 ${displayOrdinal(splitScenes, sceneId)} 图片生成完成，已保存到素材库`);
             setIsGenerating(false);
             return;
           }
@@ -2165,7 +2246,7 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
         imageProgress: 0,
         imageError: err.message,
       });
-      toast.error(`分镜 ${sceneId + 1} 图片生成失败: ${err.message}`);
+      toast.error(`分镜 ${displayOrdinal(splitScenes, sceneId)} 图片生成失败: ${err.message}`);
     }
 
     setIsGenerating(false);
@@ -2280,7 +2361,7 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
     }
 
     // 获取图像生成能力 - 使用服务映射配置
-    const featureConfig = getFeatureConfig('character_generation');
+    const featureConfig = getSceneImageFeatureConfig();
     if (!featureConfig) {
       toast.error('请先在设置中配置图片生成服务映射');
       return;
@@ -2685,6 +2766,8 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
       
       // 调用 API 生成九宫格图片 - 使用智能路由（自动选择 chat completions 或 images/generations）
       console.log('[MergedGen] Calling API with', apiReferenceImages.length, 'reference images, model:', model);
+      mergedControllerRef.current = new AbortController();
+      const mergedSignal = mergedControllerRef.current.signal;
       const apiResult = await submitGridImageRequest({
         model,
         prompt: gridPrompt,
@@ -2696,8 +2779,15 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
           ? apiReferenceImages
           : (processedRefs.length > 0 ? processedRefs : undefined),
         keyManager,
+        signal: mergedSignal,
       });
-      
+
+      // 被用户停止：不要拿结果继续回填
+      if (mergedAbortRef.current || mergedSignal.aborted) {
+        console.log('[MergedGen] 已停止，丢弃本页结果');
+        return [];
+      }
+
       let gridImageUrl = apiResult.imageUrl;
       let taskId = apiResult.taskId;
       console.log('[MergedGen] API result: gridImageUrl=', gridImageUrl?.substring(0, 50), 'taskId=', taskId);
@@ -2791,7 +2881,7 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
           const localPath = persistResultLoop.localPath;
           
           if (httpUrl) {
-            console.log(`[MergedGen] 分镜 ${s.id + 1} ${task.type === 'end' ? '尾帧' : '首帧'} 已上传到图床:`, httpUrl.substring(0, 60));
+            console.log(`[MergedGen] 分镜 ${displayOrdinal(splitScenes, s.id)} ${task.type === 'end' ? '尾帧' : '首帧'} 已上传到图床:`, httpUrl.substring(0, 60));
           }
           
           if (task.type === 'end') {
@@ -2799,7 +2889,7 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
             // 自动保存尾帧到素材库
             addMediaFromUrl({
               url: localPath,
-              name: `分镜 ${s.id + 1} - 尾帧`,
+              name: `分镜 ${displayOrdinal(splitScenes, s.id)} - 尾帧`,
               type: 'image',
               source: 'ai-image',
               folderId,
@@ -2811,7 +2901,7 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
             // 自动保存首帧到素材库
             addMediaFromUrl({
               url: localPath,
-              name: `分镜 ${s.id + 1} - 首帧`,
+              name: `分镜 ${displayOrdinal(splitScenes, s.id)} - 首帧`,
               type: 'image',
               source: 'ai-image',
               folderId,
@@ -2950,7 +3040,7 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
       updateSplitSceneImageStatus(sceneId, { imageStatus: 'generating', imageProgress: 0, imageError: null });
     }
     // 使用服务映射配置
-    const featureConfig = getFeatureConfig('character_generation');
+    const featureConfig = getSceneImageFeatureConfig();
     if (!featureConfig) {
       throw new Error('请先在设置中配置图片生成服务映射');
     }
@@ -3058,7 +3148,7 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
     }
 
     // 使用服务映射配置
-    const featureConfig = getFeatureConfig('character_generation');
+    const featureConfig = getSceneImageFeatureConfig();
     if (!featureConfig) {
       toast.error('请先在设置中配置图片生成服务映射');
       return;
@@ -3196,13 +3286,13 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
         const folderId = getImageFolderId();
         addMediaFromUrl({
           url: persistResult.localPath,
-          name: `分镜 ${sceneId + 1} - 尾帧`,
+          name: `分镜 ${displayOrdinal(splitScenes, sceneId)} - 尾帧`,
           type: 'image',
           source: 'ai-image',
           folderId,
           projectId: mediaProjectId,
         });
-        toast.success(`分镜 ${sceneId + 1} 尾帧生成完成，已保存到素材库`);
+        toast.success(`分镜 ${displayOrdinal(splitScenes, sceneId)} 尾帧生成完成，已保存到素材库`);
         setIsGenerating(false);
         return;
       }
@@ -3256,13 +3346,13 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
             const folderId = getImageFolderId();
             addMediaFromUrl({
               url: persistResult.localPath,
-              name: `分镜 ${sceneId + 1} - 尾帧`,
+              name: `分镜 ${displayOrdinal(splitScenes, sceneId)} - 尾帧`,
               type: 'image',
               source: 'ai-image',
               folderId,
               projectId: mediaProjectId,
             });
-            toast.success(`分镜 ${sceneId + 1} 尾帧生成完成，已保存到素材库`);
+            toast.success(`分镜 ${displayOrdinal(splitScenes, sceneId)} 尾帧生成完成，已保存到素材库`);
             setIsGenerating(false);
             return;
           }
@@ -3297,7 +3387,7 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
         endFrameProgress: 0,
         endFrameError: err.message,
       });
-      toast.error(`分镜 ${sceneId + 1} 尾帧生成失败: ${err.message}`);
+      toast.error(`分镜 ${displayOrdinal(splitScenes, sceneId)} 尾帧生成失败: ${err.message}`);
     }
 
     setIsGenerating(false);
@@ -3555,10 +3645,11 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
 
               {/* Scene list - 完全复用分镜编辑的 SceneCard */}
               <div className="flex flex-col gap-3">
-                {trailerScenes.map((scene) => (
+                {trailerScenes.map((scene, sceneIndex) => (
                   <SceneCard
                     key={scene.id}
                     scene={scene}
+                    index={sceneIndex}
                     promptLanguage={promptLanguage}
                     onUpdateImagePrompt={(id, prompt, promptZh) => updateSplitSceneImagePrompt(id, prompt, promptZh)}
                     onUpdateVideoPrompt={(id, prompt, promptZh) => updateSplitSceneVideoPrompt(id, prompt, promptZh)}
@@ -3888,10 +3979,11 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
 
       {/* Scene list */}
       <div className="flex flex-col gap-3">
-        {splitScenes.map((scene) => (
+        {splitScenes.map((scene, sceneIndex) => (
           <SceneCard
             key={scene.id}
             scene={scene}
+            index={sceneIndex}
             promptLanguage={promptLanguage}
             onUpdateImagePrompt={(id, prompt, promptZh) => updateSplitSceneImagePrompt(id, prompt, promptZh)}
             onUpdateVideoPrompt={(id, prompt, promptZh) => updateSplitSceneVideoPrompt(id, prompt, promptZh)}
@@ -4056,7 +4148,7 @@ export function SplitScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
         result={quadGridResult}
         frameType={quadGridTarget?.type || "start"}
         currentSceneId={quadGridTarget?.sceneId ?? 0}
-        availableScenes={splitScenes.map(s => ({ id: s.id, label: `分镜 ${s.id + 1}` }))}
+        availableScenes={splitScenes.map(s => ({ id: s.id, label: `分镜 ${displayOrdinal(splitScenes, s.id)}` }))}
         onApply={handleApplyQuadGrid}
         onCopyToScene={handleCopyQuadGridToScene}
       />

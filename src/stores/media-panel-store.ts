@@ -13,13 +13,14 @@ import {
   PaletteIcon,
   LayoutDashboardIcon,
   FolderOpenIcon,
+  ShellIcon,
   LucideIcon,
 } from "lucide-react";
 import { create } from "zustand";
 import type { CharacterIdentityAnchors, CharacterNegativePrompt } from "@/types/script";
 
 // Tab-based navigation (simpler flat structure)
-export type Tab = "dashboard" | "overview" | "script" | "characters" | "scenes" | "freedom" | "director" | "sclass" | "assets" | "media" | "export" | "settings";
+export type Tab = "dashboard" | "overview" | "script" | "characters" | "scenes" | "freedom" | "director" | "sclass" | "h3studio" | "assets" | "media" | "export" | "settings";
 
 export interface NavItem {
   id: Tab;
@@ -36,6 +37,7 @@ export const mainNavItems: NavItem[] = [
   { id: "scenes", label: "场景", icon: MapPinIcon, phase: "02" },
   { id: "director", label: "导演", icon: ClapperboardIcon, phase: "03" },
   { id: "sclass", label: "S级", icon: SparklesIcon, phase: "03" },
+  { id: "h3studio", label: "H3工作台", icon: ShellIcon, phase: "03" },
   { id: "assets", label: "资产", icon: FolderOpenIcon },
   { id: "media", label: "素材", icon: VideoIcon },
   { id: "export", label: "导出", icon: FilmIcon, phase: "04" },
@@ -72,6 +74,7 @@ export const tabs: { [key in Tab]: { icon: LucideIcon; label: string; stage?: St
   freedom: { icon: PaletteIcon, label: "自由" },
   director: { icon: ClapperboardIcon, label: "导演", stage: "director" },
   sclass: { icon: SparklesIcon, label: "S级", stage: "director" },
+  h3studio: { icon: ShellIcon, label: "H3工作台" },
   assets: { icon: FolderOpenIcon, label: "资产" },
   media: { icon: VideoIcon, label: "素材" },
   export: { icon: FilmIcon, label: "导出", stage: "export" },
@@ -146,6 +149,10 @@ export interface PendingSceneData {
   styleId?: string;
   tags?: string[];        // 场景标签
   notes?: string;         // 场景备注
+  // 来源剧本场景 ID（用于场景库反向关联与重新生成）
+  sourceScriptSceneId?: string;
+  // 指定复用的场景库父场景 ID（画廊「重新生成联合图」时指向已存在的场景，不新建）
+  targetParentSceneId?: string;
   // 集作用域透传
   sourceEpisodeIndex?: number;
   sourceEpisodeId?: string;
@@ -216,9 +223,13 @@ interface MediaPanelStore {
   pendingSceneData: PendingSceneData | null;
   setPendingSceneData: (data: PendingSceneData | null) => void;
   goToSceneWithData: (data: PendingSceneData) => void;
+  // 场景批量生成队列（非持久化：按集批量/单场景重生成共用）
+  pendingSceneQueue: PendingSceneData[];
+  enqueuePendingScenes: (items: PendingSceneData[]) => void;
+  shiftPendingSceneQueue: () => PendingSceneData | null;
 }
 
-export const useMediaPanelStore = create<MediaPanelStore>((set) => ({
+export const useMediaPanelStore = create<MediaPanelStore>((set, get) => ({
   activeTab: "dashboard",
   activeStage: "script",
   inProject: false,
@@ -229,7 +240,7 @@ export const useMediaPanelStore = create<MediaPanelStore>((set) => ({
       set({ activeTab: tab, activeStage: tabConfig.stage, inProject: true });
     } else if (tab === "dashboard") {
       set({ activeTab: tab, inProject: false, activeEpisodeIndex: null, activeEpisodeScopeKey: null });
-    } else if (tab === "overview" || tab === "freedom") {
+    } else if (tab === "overview" || tab === "freedom" || tab === "h3studio") {
       // 项目级 tab（无 stage 但属于项目内）
       set({ activeTab: tab, inProject: true });
     } else {
@@ -296,4 +307,15 @@ export const useMediaPanelStore = create<MediaPanelStore>((set) => ({
     activeStage: "assets",
     inProject: true,
   }),
+  pendingSceneQueue: [],
+  enqueuePendingScenes: (items) => set((state) => ({
+    pendingSceneQueue: [...state.pendingSceneQueue, ...items],
+  })),
+  shiftPendingSceneQueue: () => {
+    const queue = get().pendingSceneQueue;
+    if (queue.length === 0) return null;
+    const [first, ...rest] = queue;
+    set({ pendingSceneQueue: rest });
+    return first;
+  },
 }));

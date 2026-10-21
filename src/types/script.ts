@@ -164,6 +164,8 @@ export interface SceneViewpointData {
   nameEn: string;       // 英文名
   shotIds: string[];    // 关联的分镜ID列表
   keyProps: string[];   // 该视角需要的道具
+  /** 英文道具名：逐视角生图的物件台账优先用它，补跑失败视角时要能还原同一份台账 */
+  keyPropsEn?: string[];
   gridIndex: number;    // 在联合图中的位置 (0-5)
 }
 
@@ -493,6 +495,14 @@ export interface Shot {
   endFramePrompt?: string;   // 尾帧提示词（英文，静态描述）
   endFramePromptZh?: string; // 尾帧提示词（中文）
   needsEndFrame?: boolean;   // 是否需要尾帧
+  /** 规划产物中的时长取值理由（用于解释为何该镜头是 N 秒） */
+  durationReason?: string;
+  /** 时长来源：AI 判断 / 用户指定 / 规则兜底 */
+  durationSource?: 'ai' | 'user' | 'fallback';
+  /** 镜头起始状态（来自已批准的规划产物） */
+  startState?: string;
+  /** 镜头结束状态（来自已批准的规划产物） */
+  endState?: string;
   
   // === 音频设计 ===
   dialogue?: string;         // 对白/台词
@@ -580,4 +590,18 @@ export interface ShotPlanningRef {
   generationMode: 'ai-plan' | 'fallback';
   reviewStatus: 'unreviewed' | 'passed' | 'warning' | 'blocked';
   appliedAt: number;
+  /**
+   * 质检判定针对本镜头的具体条目。
+   * 历史行为只保留 reviewStatus 标记，界面上只能看到「待修订」却看不到原因，
+   * 用户被迫回去翻预览窗或美术产物才能知道要改什么。
+   */
+  reviewIssues?: ShotPlanningIssue[];
+}
+
+export interface ShotPlanningIssue {
+  code: string;
+  severity: 'info' | 'warning' | 'error';
+  message: string;
+  field?: string;
+  suggestedFix?: string;
 }

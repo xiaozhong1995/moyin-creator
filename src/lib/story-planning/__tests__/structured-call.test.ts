@@ -66,11 +66,12 @@ describe('structured call prompts', () => {
     expect(prompt).not.toContain('"screenSide":{}');
   });
 
-  it('requires overlong actions to be split into shots of at most 15 seconds', () => {
+  it('requires overlong actions to be split at the model-declared budget, capped at 15s', () => {
     const prompt = buildStructuredSystemPrompt('base prompt', 'shot-plan');
 
-    expect(prompt).toContain('duration":number 1-15');
-    expect(prompt).toContain('超过 15 秒');
+    expect(prompt).toContain('1-15 硬上限');
+    expect(prompt).toContain('maxShotDuration');
+    expect(prompt).toContain('不得超过 15 秒');
     expect(prompt).toContain('拆分');
   });
 

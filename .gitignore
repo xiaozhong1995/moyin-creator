@@ -17,6 +17,10 @@ dist-electron
 .cache/
 out/
 release/
+*.tsbuildinfo
+
+# monoform-previs-studio 独立源码仓库（moyin 只消费 resources/monoform 构建产物）
+monoform-previs-studio/
 
 # Local workspace artifacts
 .changes/
@@ -28,6 +32,8 @@ release/
 .worktrees/
 .backup-assets-panel/
 backups/
+.compare/
+.zcode/
 
 # Environment & secrets
 *.env

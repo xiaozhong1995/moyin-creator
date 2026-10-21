@@ -7,8 +7,9 @@ import { createSplitStorage } from "@/lib/project-storage";
 import { storageService } from "@/lib/storage/storage-service";
 import { generateUUID } from "@/lib/utils";
 import { MediaType, MediaFile, MediaFolder, MediaFolderCategory } from "@/types/media";
-import { saveImageToLocal, isElectron } from "@/lib/image-storage";
+import { saveImageToLocal, isElectron, deleteLocalImage } from "@/lib/image-storage";
 import type { ImageCategory } from "@/lib/image-storage";
+import { useH3Store, type H3Shot } from "@/stores/h3-store";
 
 // ==================== Split/Merge for per-project storage ====================
 
@@ -328,6 +329,64 @@ export const useMediaStore = create<MediaStore>()(
       await storageService.deleteMediaFile({ projectId, id });
     } catch (error) {
       console.error("Failed to delete media item:", error);
+    }
+
+    // 联动：复位 H3 镜头对已删素材的引用（素材删了，镜头不应还能播/还能用）
+    // - videoMediaId 匹配 → 清空视频结果（videoUrl/videoStatus 等）
+    // - 帧图/参考图 url 匹配 → 清空对应字段，避免引用已删除的文件
+    if (item) {
+      const h3State = useH3Store.getState();
+      const project = h3State.projects[projectId];
+      const hits = project?.shots.some((s) => s.videoMediaId === id || s.videoUrl === item.url
+        || s.firstFrameUrl === item.url || s.firstFrameHttpUrl === item.url
+        || s.lastFrameUrl === item.url || s.lastFrameHttpUrl === item.url
+        || s.refImages.some((r) => r.dataUrl === item.url || r.httpUrl === item.url));
+      if (project && hits) {
+        useH3Store.setState((s) => ({
+          projects: {
+            ...s.projects,
+            [projectId]: {
+              ...s.projects[projectId],
+              shots: s.projects[projectId].shots.map((shot) => {
+                const patch: Partial<H3Shot> = {
+                  refImages: shot.refImages.filter((r) => r.dataUrl !== item.url && r.httpUrl !== item.url),
+                };
+                if (shot.videoMediaId === id || shot.videoUrl === item.url) {
+                  patch.videoUrl = null;
+                  patch.videoMediaId = null;
+                  patch.videoStatus = 'idle';
+                  patch.videoProgress = 0;
+                  patch.videoError = null;
+                  patch.taskId = null;
+                }
+                if (shot.firstFrameUrl === item.url || shot.firstFrameHttpUrl === item.url) {
+                  patch.firstFrameUrl = null;
+                  patch.firstFrameHttpUrl = null;
+                }
+                if (shot.lastFrameUrl === item.url || shot.lastFrameHttpUrl === item.url) {
+                  patch.lastFrameUrl = null;
+                  patch.lastFrameHttpUrl = null;
+                }
+                return { ...shot, ...patch };
+              }),
+            },
+          },
+        }));
+      }
+    }
+
+    // 删除本地文件：素材记录没了且无其他记录引用时，把磁盘文件也清掉
+    if (item?.url && item.url.startsWith('local-image://')) {
+      const stillReferenced = get().mediaFiles.some(
+        (m) => m.id !== id && (m.url === item.url || m.thumbnailUrl === item.url)
+      );
+      if (!stillReferenced) {
+        try {
+          await deleteLocalImage(item.url);
+        } catch (error) {
+          console.warn("Failed to delete local file:", error);
+        }
+      }
     }
   },
 

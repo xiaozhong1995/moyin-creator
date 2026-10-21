@@ -1,5 +1,19 @@
-import { describe, expect, it } from 'vitest';
-import { planSceneShots, splitStoryBeatsForShotPlanning } from '@/lib/story-planning/shot-planner';
+import { describe, expect, it, vi } from 'vitest';
+import { callStructured } from '@/lib/story-planning/structured-call';
+
+vi.mock('@/lib/story-planning/structured-call', () => ({ callStructured: vi.fn() }));
+vi.mock('@/lib/story-planning/metadata', () => ({
+  createArtifactMeta: (meta: Record<string, unknown>) => ({
+    schemaVersion: 'moyin.story-planning.v1', artifactId: 'art_generated', artifactType: 'shot-plan',
+    runId: 'run_1', taskId: 'task_1', projectId: 'project_1', parentArtifactIds: [], sourceHash: 'hash',
+    skillRefs: [], model: { feature: 'script_analysis', providerId: 'provider', modelId: 'model' }, createdAt: 1,
+    ...meta,
+  }),
+}));
+vi.mock('@/lib/skills/builtin', () => ({
+  getPlanningSkill: vi.fn().mockResolvedValue({ id: 'shot_planning', version: '1.0.0', contentHash: 'hash', content: 'planning rules' }),
+}));
+import { resolveSceneShotBudget, resolveMaxShotDuration, planSceneShots, splitStoryBeatsForShotPlanning } from '@/lib/story-planning/shot-planner';
 import * as promptPlanner from '@/lib/story-planning/prompt-planner';
 
 const promptBundle = {
@@ -24,6 +38,73 @@ const promptBundle = {
 };
 
 describe('shot planning batches', () => {
+  it('prefers the model-declared scene budget, falling back to a formula', () => {
+    // 模型自定的 shotCountTarget 优先
+    expect(resolveSceneShotBudget({ sceneBudget: { shotCountTarget: 4 }, beats: Array(10).fill(0) })).toBe(4);
+    // 模型未输出预算 → 兜底公式
+    expect(resolveSceneShotBudget({ beats: [1] })).toBe(4);
+    expect(resolveSceneShotBudget({ beats: [1, 2, 3, 4, 5] })).toBe(7);
+    expect(resolveSceneShotBudget({ beats: Array(12).fill(0) })).toBe(8);
+    // 模型给了非法值（0/负数）→ 视为缺失，走兜底
+    expect(resolveSceneShotBudget({ sceneBudget: { shotCountTarget: 0 }, beats: [1, 2, 3, 4, 5] })).toBe(7);
+    // 单镜时长上限：模型自定优先，缺省/越界回退 15（schema 硬上限）
+    expect(resolveMaxShotDuration({ sceneBudget: { maxShotDuration: 8 } })).toBe(8);
+    expect(resolveMaxShotDuration({ sceneBudget: {} })).toBe(15);
+    expect(resolveMaxShotDuration({ sceneBudget: { maxShotDuration: 30 } })).toBe(15);
+  });
+
+  it('passes cumulative scene-budget usage into each batch request', async () => {
+    const beats = Array.from({ length: 4 }, (_, index) => ({
+      id: `beat_${index + 1}`,
+      order: index + 1,
+      title: `节拍${index + 1}`,
+      sourceText: '甲走进屋。',
+      narrativeFunction: 'development' as const,
+      action: '甲走进屋。',
+      emotionalChange: '无变化',
+      mustShow: ['甲进屋'],
+      optionalShow: [],
+      durationEstimate: 3,
+      durationReason: '短动作',
+      shotCountEstimate: { min: 1, max: 1 },
+    }));
+    const makeShot = (order: number) => ({
+      beatId: `beat_${order}`, sourceText: '甲走进屋。', narrativeFunction: 'development' as const,
+      shotPurpose: '展示动作', action: `动作${order}`, visualDescription: '中景', shotSize: 'MS',
+      cameraAngle: 'eye', cameraPosition: '正面', cameraMovement: 'static', movementSpeed: 'static' as const,
+      characterBlocking: '甲在中央', visualFocus: '甲', rhythm: '正常', duration: 3,
+      durationReason: '动作简短', durationSource: 'ai' as const, startState: '屋外', endState: '屋内',
+      needsEndFrame: false, continuity: { axis: '行动轴', screenSide: { 甲: 'center' as const } },
+    });
+    vi.mocked(callStructured)
+      .mockImplementationOnce(async (input) => ({
+        data: { totalDuration: 9, shots: [makeShot(1), makeShot(2), makeShot(3)] } as never,
+        artifact: { meta: input.metadata } as never,
+        rawResponse: 'batch 1',
+        repaired: false,
+      }))
+      .mockImplementationOnce(async (input) => ({
+        data: { totalDuration: 3, shots: [makeShot(4)] } as never,
+        artifact: { meta: input.metadata } as never,
+        rawResponse: 'batch 2',
+        repaired: false,
+      }));
+
+    const result = await planSceneShots(
+      { projectId: 'project_1', scene: { id: 'scene_1' }, rawScene: { content: '甲走进屋。' }, characters: [], memory: { text: '' } } as never,
+      { meta: { artifactId: 'art_understanding' }, data: {} } as never,
+      { meta: { artifactId: 'art_beats' }, data: { totalDurationEstimate: 12, beats } } as never,
+      'run_1', 'task_1',
+    );
+
+    const firstPayload = JSON.parse(String(vi.mocked(callStructured).mock.calls[0]?.[0].userPrompt));
+    const secondPayload = JSON.parse(String(vi.mocked(callStructured).mock.calls[1]?.[0].userPrompt));
+    expect(firstPayload.payload.shotBudget).toEqual({ targetTotal: 6, alreadyPlanned: 0, remaining: 6, maxShotDuration: 15, mergePolicy: null });
+    expect(secondPayload.payload.shotBudget).toEqual({ targetTotal: 6, alreadyPlanned: 3, remaining: 3, maxShotDuration: 15, mergePolicy: null });
+    expect(secondPayload.payload.previousShots[0].action).toBe('动作2');
+    expect(result.data.shots.map(shot => shot.order)).toEqual([1, 2, 3, 4]);
+  });
+
   it('splits a scene beat plan into bounded batches', () => {
     const beats: Array<{ id: string; order: number }> = Array.from({ length: 7 }, (_, index) => ({
       id: `beat_${index + 1}`,

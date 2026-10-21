@@ -2,6 +2,7 @@ import sceneUnderstanding from '../../../skill-templates/scene_understanding.md?
 import sceneBeatPlanning from '../../../skill-templates/scene_beat_planning.md?raw';
 import shotPlanning from '../../../skill-templates/shot_planning.md?raw';
 import videoPromptWriting from '../../../skill-templates/video_prompt_writing.md?raw';
+import imagePromptWriting from '../../../skill-templates/image_prompt_writing.md?raw';
 import qualityReview from '../../../skill-templates/quality_review.md?raw';
 import chapterEventExtraction from '../../../skill-templates/chapter_event_extraction.md?raw';
 import { registerBuiltinSkill, resolveSkill } from './skill-loader';
@@ -13,6 +14,7 @@ const BUILTINS = [
   sceneBeatPlanning,
   shotPlanning,
   videoPromptWriting,
+  imagePromptWriting,
   qualityReview,
   chapterEventExtraction,
 ];

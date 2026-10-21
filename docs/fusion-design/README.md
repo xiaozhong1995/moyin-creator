@@ -33,6 +33,11 @@
 - [P1-4 可恢复批处理](./p1-4-resumable-batch-processing.md)
 - [P1-5 供应商适配器系统](./p1-5-provider-adapters.md)
 - [P1-6 多项目共享素材](./p1-6-shared-project-assets.md)
+- [P1-7 成品质量审查与修正版生成](./p1-7-artifact-quality-review.md)（实现级，见文中「编号说明」）
+- [P1-8 槽位级返工：item 绑定分镜行 + A/B 对比 + 版本快照](./p1-8-shot-slot-rework.md)（实现级，P1-4 的深化规格）
+- [P1-9 分镜表格总览与批量操作（含全局提示词覆盖）](./p1-9-shot-table-overview.md)（实现级，含前置调查：网格/列表面板删除结论）
+- [P1-10 返工闭环集成规格](./p1-10-rework-loop-integration.md)（实现级，P1-7/8/9 的衔接契约与端到端流程）
+- [实施路线图与排期建议](./roadmap-implementation.md)（建议性：Phase 0–5、依赖图、风险、No-go、实施纪律）
 
 ## P2：暂缓评估
 

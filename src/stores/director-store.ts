@@ -249,6 +249,11 @@ export interface SplitScene {
   
   // ========== 馃搵 鍦鸿/杩炴垙 (Continuity) 鈥?姣忎釜鍒嗛暅鐙珛 ==========
   continuityRef?: ContinuityRef;           // 杩炴垙鍙傝€?
+
+  // ========== 动作时间片段时间线（来自已批准的分镜规划产物） ==========
+  // 历史缺陷：分镜规划里的「0-4s / 4-8s / 8-12s」分段在导入场景编辑列表时被整段丢弃，
+  // 因为 SplitScene 没有承载它的字段，只剩 videoPromptZh 里的自由文本。
+  promptTimeline?: Array<{ range: string; action: string }>;
   
   // 棣栧抚鏉ユ簮锛堢敤浜庢爣璁帮級
   imageSource?: 'ai-generated' | 'upload' | 'storyboard';
@@ -444,6 +449,8 @@ interface DirectorActions {
     endFramePrompt?: string;   // 灏惧抚鎻愮ず璇嶏紙鑻辨枃锛?
     endFramePromptZh?: string; // 灏惧抚鎻愮ず璇嶏紙涓枃锛?
     needsEndFrame?: boolean;   // 鏄惁闇€瑕佸熬甯?
+    /** 规划产物的动作时间片段（range + action）；缺失时界面回退到纯文本提示词 */
+    promptTimeline?: Array<{ range: string; action: string }>;
     characterIds?: string[];
     emotionTags?: EmotionTag[];
     shotSize?: ShotSizeType | null;
@@ -1400,15 +1407,18 @@ export const useDirectorStore = create<DirectorStore>()(
     const { activeProjectId, projects } = get();
     if (!activeProjectId) return;
     const project = projects[activeProjectId];
+    // 关键：删除时**不再重编号**。
+    // scene.id 是所有异步回填（图片/视频/尾帧）、shotGroups[].sceneIds、预告片批量删除
+    // 的唯一身份；重编号会让在途结果写到相邻分镜上、让引用静默失效。
+    // 序号显示改由数组下标承担（见 SceneCard 的 index 属性）。
     const remaining = project.splitScenes.filter(s => s.id !== sceneId);
-    const renumbered = remaining.map((s, idx) => ({ ...s, id: idx }));
     set({
       projects: {
         ...projects,
-        [activeProjectId]: { ...project, splitScenes: renumbered },
+        [activeProjectId]: { ...project, splitScenes: remaining },
       },
     });
-    console.log('[DirectorStore] Deleted split scene', sceneId, 'remaining:', renumbered.length);
+    console.log('[DirectorStore] Deleted split scene', sceneId, 'remaining:', remaining.length);
   },
   
   setStoryboardConfig: (partialConfig) => {
@@ -1524,6 +1534,9 @@ export const useDirectorStore = create<DirectorStore>()(
       endFramePrompt: scene.endFramePrompt || '',
       endFramePromptZh: scene.endFramePromptZh || '',
       needsEndFrame: scene.needsEndFrame || false,
+      promptTimeline: Array.isArray(scene.promptTimeline) && scene.promptTimeline.length > 0
+        ? scene.promptTimeline.map(phase => ({ range: phase.range, action: phase.action }))
+        : undefined,
       row: 0,
       col: 0,
       sourceRect: { x: 0, y: 0, width: 0, height: 0 },

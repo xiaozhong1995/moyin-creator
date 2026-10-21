@@ -24,7 +24,7 @@ import { useAPIConfigStore } from "@/stores/api-config-store";
 import { getFeatureConfig, getFeatureNotConfiguredMessage } from "@/lib/ai/feature-router";
 import type { BatchDiagnostic } from "@/lib/ai/batch-processor";
 import { useCharacterLibraryStore } from "@/stores/character-library-store";
-import { useMediaPanelStore } from "@/stores/media-panel-store";
+import { useMediaPanelStore, type PendingSceneData } from "@/stores/media-panel-store";
 import { parseScript, generateShotList, generateScriptFromIdea } from "@/lib/script/script-parser";
 import { 
   importFullScript, 
@@ -47,7 +47,8 @@ import {
   convertStagesToVariations,
   detectMultiStageHints,
 } from "@/lib/script/character-stage-analyzer";
-import { generateMultiPageContactSheetData, buildContactSheetDataFromViewpoints } from "@/lib/script/scene-viewpoint-generator";
+import { generateMultiPageContactSheetData } from "@/lib/script/scene-viewpoint-generator";
+import { buildPendingSceneDataFromScriptScene } from "@/lib/script/scene-jump-data";
 import {
   calibrateCharacters,
   convertToScriptCharacters,
@@ -130,6 +131,26 @@ import {
 } from "@/components/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 
+/** 把规划/生成链路里的内部错误码转成新手能看懂的一句话。 */
+function friendlyPlanningError(message: string): string {
+  if (/SHOT_PLAN_EMPTY|STORY_BEAT_PLAN_EMPTY|未生成任何结果/.test(message)) {
+    return '模型没有产出分镜，请检查剧本内容是否完整，或稍后重试';
+  }
+  if (/剧本已变更|剧本内容已变更|源内容已过期/.test(message)) {
+    return '剧本在生成期间被修改，请重新生成';
+  }
+  if (/请先配置|未配置/.test(message)) {
+    return '请先在设置中配置剧本分析 API';
+  }
+  if (/任务已取消|AbortError/.test(message)) {
+    return '生成已取消';
+  }
+  if (/请稍后|稍后重试|网络|超时|timeout/i.test(message)) {
+    return '生成超时或网络异常，请稍后重试';
+  }
+  return message;
+}
+
 export function ScriptView() {
   const { activeProjectId } = useProjectStore();
   const scriptProject = useActiveScriptProject();
@@ -178,7 +199,7 @@ export function ScriptView() {
     characters: allCharacters, 
     selectCharacter: selectLibraryCharacter,
   } = useCharacterLibraryStore();
-  const { setActiveTab, goToDirectorWithData, goToCharacterWithData, goToSceneWithData, activeEpisodeIndex, enterEpisode } = useMediaPanelStore();
+  const { setActiveTab, goToDirectorWithData, goToCharacterWithData, goToSceneWithData, activeEpisodeIndex, enterEpisode, enqueuePendingScenes } = useMediaPanelStore();
 
   // 选中状态
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
@@ -484,18 +505,54 @@ export function ScriptView() {
     
     try {
       if (featureConfig && planningMode !== 'legacy') {
-        toast.info(`正在规划第 ${episodeIndex} 集的节拍、分镜和动态提示词...`);
-        const run = await planEpisodeShots(projectId, episodeIndex, message => console.log(`[StoryPlanning] ${message}`));
+        toast.info(`正在为第 ${episodeIndex} 集生成分镜...`);
+        const run = await planEpisodeShots(
+          projectId,
+          episodeIndex,
+          message => console.log(`[StoryPlanning] ${message}`),
+          {
+            mode: planningMode === 'ai-plan' ? 'ai-plan' : 'ai-plan-with-review',
+            // 一键：默认模式下质检通过且无待修订镜头时直接应用，不再弹「预览→审批」
+            autoApply: planningMode !== 'ai-plan',
+          },
+        );
+        // 一键模式已自动应用
+        if (run.stage === 'approved') {
+          setViewpointAnalysisStatus('analyzing');
+          let viewpointOk = false;
+          try {
+            await analyzeApprovedEpisodeViewpoints(projectId, run.episodeIndex);
+            setViewpointAnalysisStatus('completed');
+            viewpointOk = true;
+          } catch (viewpointError) {
+            const message = viewpointError instanceof Error ? viewpointError.message : '场景视角分析失败';
+            setViewpointAnalysisStatus('error');
+            toast.warning(`分镜已应用，但场景视角分析失败：${message}`);
+          }
+          toast.success(`第 ${episodeIndex} 集分镜已一键生成并应用，共 ${run.previewShots.length} 个镜头`);
+          return {
+            shots: [],
+            viewpointAnalyzed: viewpointOk,
+            viewpointSkippedReason: viewpointOk ? 'AI 分镜已自动应用' : '分镜已自动应用，但场景视角分析失败',
+            pendingApproval: false,
+          };
+        }
         const reviewSummary = run.review
           ? `质量评分 ${run.review.score}，${run.review.issues.length} 项问题。`
           : '未取得质量检查结果。';
         if (!run.canApply) {
-          toast.error(`AI 分镜未通过质量检查：${reviewSummary}`);
-          return { shots: [], viewpointAnalyzed: false, viewpointSkippedReason: 'AI 分镜质量检查未通过', pendingApproval: false };
+          // 只有在"一个镜头都没产出"时才会走到这里；质检未通过不再否决整集
+          toast.error('AI 分镜未能产出任何镜头，请检查剧本内容或稍后重试。');
+          return { shots: [], viewpointAnalyzed: false, viewpointSkippedReason: 'AI 分镜未产出镜头', pendingApproval: false };
         }
         setPreviewRun(run);
         setPreviewOpen(true);
-        toast.info(`第 ${episodeIndex} 集 AI 分镜预览已就绪：${reviewSummary}`);
+        const blocked = run.blockingShotIds?.length ?? 0;
+        toast.info(
+          blocked > 0
+            ? `第 ${episodeIndex} 集 AI 分镜预览已就绪：${reviewSummary}其中 ${blocked} 个镜头标为待修订，其余可直接使用。`
+            : `第 ${episodeIndex} 集 AI 分镜预览已就绪：${reviewSummary}`,
+        );
         return { shots: [], viewpointAnalyzed: false, viewpointSkippedReason: '等待用户审批 AI 分镜', pendingApproval: true };
       }
 
@@ -538,22 +595,24 @@ export function ScriptView() {
     } catch (error) {
       const err = error as Error;
       console.error("[ScriptView] Episode shot generation failed:", err);
-      toast.error(`分镜生成失败: ${err.message}`);
+      const friendly = friendlyPlanningError(err.message);
+      toast.error(`分镜生成失败: ${friendly}`);
       setViewpointAnalysisStatus('error');
-      return { shots: [], viewpointAnalyzed: false, viewpointSkippedReason: err.message, pendingApproval: false };
+      return { shots: [], viewpointAnalyzed: false, viewpointSkippedReason: friendly, pendingApproval: false };
     }
   }, [projectId, styleId, targetDuration, promptLanguage, planningMode]);
 
-  const handleApproveShotPlan = useCallback(async (note: string) => {
+  const handleApproveShotPlan = useCallback(async (note: string, qualityOverride = false) => {
     if (!previewRun) return;
     try {
-      const applied = applyEpisodeShotPlan(projectId, previewRun.runId, {
+      const applied = await applyEpisodeShotPlan(projectId, previewRun.runId, {
         runId: previewRun.runId,
         approvedBy: 'user',
         approvedAt: Date.now(),
         projectVersion: previewRun.projectVersion,
         sourceHash: previewRun.sourceHash,
         note: note || undefined,
+        qualityOverride: qualityOverride || undefined,
       });
       setViewpointAnalysisStatus('analyzing');
       try {
@@ -766,13 +825,30 @@ export function ScriptView() {
     
     try {
       if (featureConfig) {
-        toast.info(`正在为全部 ${episodeRawScripts.length} 集创建 AI 分镜预览...`);
-        let ready = 0;
+        // 一键：默认模式下质检通过的集直接应用，只有待修订的集留在预览里等确认
+        const oneClick = planningMode !== 'ai-plan' && planningMode !== 'legacy';
+        toast.info(oneClick
+          ? `正在为全部 ${episodeRawScripts.length} 集一键生成分镜...`
+          : `正在为全部 ${episodeRawScripts.length} 集创建 AI 分镜预览...`);
+        let applied = 0;
+        let needsReview: number[] = [];
         for (const episode of episodeRawScripts) {
-          const run = await planEpisodeShots(projectId, episode.episodeIndex);
-          if (run.canApply) ready++;
+          const run = await planEpisodeShots(projectId, episode.episodeIndex, undefined, { autoApply: oneClick });
+          if (run.stage === 'approved') {
+            applied++;
+          } else if (run.canApply) {
+            needsReview.push(episode.episodeIndex);
+          }
         }
-        toast.success(`已完成 ${episodeRawScripts.length} 集 AI 分镜预览，其中 ${ready} 集通过质量检查。请逐集确认后再写入。`);
+        if (oneClick) {
+          toast.success(
+            needsReview.length > 0
+              ? `一键生成完成：${applied} 集已直接应用，${needsReview.length} 集有镜头待修订（第 ${needsReview.join('、')} 集），请到对应集确认。`
+              : `一键生成完成：${applied}/${episodeRawScripts.length} 集分镜已全部生成并应用。`,
+          );
+        } else {
+          toast.success(`已完成 ${episodeRawScripts.length} 集 AI 分镜预览，其中 ${applied + needsReview.length} 集通过质量检查。请逐集确认后再写入。`);
+        }
         return;
       }
 
@@ -799,9 +875,9 @@ export function ScriptView() {
     } catch (error) {
       const err = error as Error;
       console.error("[ScriptView] All episodes shot generation failed:", err);
-      toast.error(`分镜生成失败: ${err.message}`);
+      toast.error(`分镜生成失败: ${friendlyPlanningError(err.message)}`);
     }
-  }, [projectId, styleId, targetDuration, promptLanguage, episodeRawScripts]);
+  }, [projectId, styleId, targetDuration, promptLanguage, episodeRawScripts, planningMode]);
 
   // 计算缺失标题和大纲的集数
   useEffect(() => {
@@ -1608,10 +1684,11 @@ export function ScriptView() {
 
         // Streaming callback: update UI immediately when each scene completes
         const onShotsGenerated = (newShots: import("@/types/script").Shot[], sceneIndex: number) => {
-          // Re-index new shots to be sequential
+          // 只补 index，**不要重写 id**。
+          // 并发场景返回顺序不确定，按下标重编号会让同一个镜头在流式阶段和最终结果里
+          // 拿到不同的 id —— 期间任何按 id 的记忆/写入都会串位或丢失。
           const reindexedShots = newShots.map((shot, idx) => ({
             ...shot,
-            id: `shot-${accumulatedShots.length + idx + 1}`,
             index: accumulatedShots.length + idx + 1,
           }));
           
@@ -1660,7 +1737,7 @@ export function ScriptView() {
         const err = error as Error;
         console.error("[ScriptView] Shot generation failed:", err);
         setShotStatus(projectId, "error", err.message);
-        toast.error(`分镜生成失败: ${err.message}`);
+        toast.error(`分镜生成失败: ${friendlyPlanningError(err.message)}`);
       }
     },
     [
@@ -1753,97 +1830,122 @@ export function ScriptView() {
         return;
       }
 
-      const hasViewpoints = scene.viewpoints && scene.viewpoints.length > 0;
-      const hasCalibrationData = scene.architectureStyle || scene.keyProps?.length || scene.lightingDesign;
+      const buildInput = {
+        scene,
+        shots,
+        styleId,
+        styleTokens: getStyleTokens(styleId),
+        promptLanguage: scriptProject?.promptLanguage || 'zh' as const,
+        sourceEpisodeIndex: activeEpisodeIndex ?? undefined,
+        sourceEpisodeId: activeEpisodeId,
+      };
 
-      if (hasViewpoints) {
-        // 【完整路径】有 AI 视角分析结果，构建联合图数据
-        const invalidViewpoints = scene.viewpoints!.filter(vp => !vp.name || !vp.id);
-        if (invalidViewpoints.length > 0) {
-          console.warn('[handleGoToSceneLibrary] 发现不完整的 viewpoints:', invalidViewpoints);
-          toast.warning('视角数据不完整，请重新执行"AI 分析场景视角"');
-          return;
-        }
-
-        const styleTokens = getStyleTokens(styleId);
-        const contactSheetData = buildContactSheetDataFromViewpoints(
-          scene.viewpoints!,
-          scene,
-          shots,
-          styleTokens,
-          '16:9'
-        );
-
-        console.log('[handleGoToSceneLibrary] 使用 AI 分析数据生成联合图:', {
-          sceneId: scene.id,
-          viewpointsCount: scene.viewpoints!.length,
-          pendingViewpointsCount: contactSheetData.viewpoints.length,
-          contactSheetPromptsCount: contactSheetData.contactSheetPrompts.length,
-        });
-
-        goToSceneWithData({
-          name: scene.name || scene.location,
-          location: scene.location,
-          time: scene.time,
-          atmosphere: scene.atmosphere,
-          styleId,
-          tags: scene.tags,
-          notes: scene.notes,
-          visualPrompt: scene.visualPrompt,
-          visualPromptEn: scene.visualPromptEn,
-          architectureStyle: scene.architectureStyle,
-          lightingDesign: scene.lightingDesign,
-          colorPalette: scene.colorPalette,
-          eraDetails: scene.eraDetails,
-          keyProps: scene.keyProps,
-          spatialLayout: scene.spatialLayout,
-          viewpoints: contactSheetData.viewpoints,
-          contactSheetPrompts: contactSheetData.contactSheetPrompts,
-          // === 集作用域透传 ===
-          sourceEpisodeIndex: activeEpisodeIndex ?? undefined,
-          sourceEpisodeId: activeEpisodeId,
-          // === 提示词语言偏好 ===
-          promptLanguage: scriptProject?.promptLanguage || 'zh',
-        });
-
-        const viewpointCount = scene.viewpoints!.length;
-        toast.success(
-          `已跳转到场景库，场景「${scene.name || scene.location}」已填充\n` +
-          `✔ ${viewpointCount} 个 AI 分析视角已加载`
-        );
-      } else {
+      if (!scene.viewpoints || scene.viewpoints.length === 0) {
         // 【简单路径】无视角分析（创作模式或未校准），传递基础场景信息
-        goToSceneWithData({
-          name: scene.name || scene.location,
-          location: scene.location,
-          time: scene.time,
-          atmosphere: scene.atmosphere,
-          styleId,
-          tags: scene.tags,
-          notes: scene.notes,
-          ...(hasCalibrationData && {
-            visualPrompt: scene.visualPrompt,
-            visualPromptEn: scene.visualPromptEn,
-            architectureStyle: scene.architectureStyle,
-            lightingDesign: scene.lightingDesign,
-            colorPalette: scene.colorPalette,
-            eraDetails: scene.eraDetails,
-            keyProps: scene.keyProps,
-            spatialLayout: scene.spatialLayout,
-          }),
-          // === 集作用域透传 ===
-          sourceEpisodeIndex: activeEpisodeIndex ?? undefined,
-          sourceEpisodeId: activeEpisodeId,
-          // === 提示词语言偏好 ===
-          promptLanguage: scriptProject?.promptLanguage || 'zh',
-        });
-
+        goToSceneWithData(buildPendingSceneDataFromScriptScene(buildInput));
         toast.success(
           `已跳转到场景库，场景「${scene.name || scene.location}」基础信息已填充`
         );
+        return;
+      }
+
+      // 【完整路径】有 AI 视角分析结果，构建联合图数据
+      try {
+        const data = buildPendingSceneDataFromScriptScene(buildInput);
+        console.log('[handleGoToSceneLibrary] 使用 AI 分析数据生成联合图:', {
+          sceneId: scene.id,
+          viewpointsCount: scene.viewpoints.length,
+          pendingViewpointsCount: data.viewpoints?.length || 0,
+          contactSheetPromptsCount: data.contactSheetPrompts?.length || 0,
+        });
+        goToSceneWithData(data);
+        toast.success(
+          `已跳转到场景库，场景「${scene.name || scene.location}」已填充\n` +
+          `✔ ${scene.viewpoints.length} 个 AI 分析视角已加载`
+        );
+      } catch (err) {
+        console.warn('[handleGoToSceneLibrary]', err);
+        toast.warning((err as Error).message);
       }
     },
-    [scriptData, styleId, setActiveTab, goToSceneWithData, shots, activeEpisodeIndex, activeEpisodeId]
+    [scriptData, styleId, setActiveTab, goToSceneWithData, shots, activeEpisodeIndex, activeEpisodeId, scriptProject]
+  );
+
+  // 按集批量生成场景背景：将本集所有带视角数据的场景排入场景面板队列，自动串行执行
+  const handleGenerateEpisodeSceneBackgrounds = useCallback(
+    (episodeId: string) => {
+      const episode = scriptData?.episodes.find((ep) => ep.id === episodeId);
+      if (!episode) {
+        toast.error('未找到该集数据');
+        return;
+      }
+
+      // 场景条目缺失（如被删除）：可从原始剧本内容重新解析恢复。
+      // 恢复后视角数据为空，需先「生成分镜」获得视角，再回来执行本功能。
+      if ((episode.sceneIds || []).length === 0) {
+        const rawEp = episodeRawScripts?.find(r => r.episodeIndex === episode.index);
+        if (!rawEp?.rawContent || (rawEp.scenes || []).length === 0) {
+          toast.warning('本集还没有场景。请先在右侧编辑本集剧本内容并解析场景。');
+          return;
+        }
+        if (!confirm(
+          `本集的场景条目已被删除。是否从剧本内容重新解析出 ${rawEp.scenes.length} 个场景？\n\n` +
+          `注意：解析恢复的场景没有视角数据，恢复后请先点击「生成分镜」获得视角，再回来执行「生成本集场景背景」。`
+        )) {
+          return;
+        }
+        void (async () => {
+          const result = await importSingleEpisodeContent(rawEp.rawContent, episode.index, projectId);
+          if (result.success && result.sceneCount > 0) {
+            toast.success(`已恢复 ${result.sceneCount} 个场景。下一步：点击「生成分镜」获得视角数据，再回来执行「生成本集场景背景」`);
+          } else {
+            toast.error(`场景恢复失败: ${result.error || '未知错误'}`);
+          }
+        })();
+        return;
+      }
+
+      const styleTokens = getStyleTokens(styleId);
+      const items: PendingSceneData[] = [];
+      let skipped = 0;
+      let failed = 0;
+
+      for (const sceneId of episode.sceneIds || []) {
+        const scene = scriptData?.scenes.find((s) => s.id === sceneId);
+        if (!scene) continue;
+        if (!scene.viewpoints || scene.viewpoints.length === 0) {
+          skipped++;
+          continue;
+        }
+        try {
+          items.push(buildPendingSceneDataFromScriptScene({
+            scene,
+            shots,
+            styleId,
+            styleTokens,
+            promptLanguage: scriptProject?.promptLanguage || 'zh' as const,
+            sourceEpisodeIndex: episode.index,
+            sourceEpisodeId: episode.id,
+          }));
+        } catch (err) {
+          console.warn('[批量生成场景背景] 跳过场景:', err);
+          failed++;
+        }
+      }
+
+      if (items.length === 0) {
+        toast.warning('本集没有可生成的场景（均缺少 AI 分析的视角数据）。请先在分镜流程中执行"AI 分析场景视角"。');
+        return;
+      }
+
+      enqueuePendingScenes(items);
+      setActiveTab('scenes');
+      const parts = [`已排队 ${items.length} 个场景，将在场景面板自动串行生成`];
+      if (skipped > 0) parts.push(`跳过 ${skipped} 个（缺视角数据）`);
+      if (failed > 0) parts.push(`${failed} 个数据不完整`);
+      toast.success(parts.join('；'));
+    },
+    [scriptData, styleId, shots, scriptProject, enqueuePendingScenes, setActiveTab, episodeRawScripts, projectId]
   );
 
   // 跳转到AI导演
@@ -2365,6 +2467,7 @@ export function ScriptView() {
           endFramePrompt: shot.endFramePrompt || '',
           endFramePromptZh: shot.endFramePromptZh || '',
           needsEndFrame: shot.needsEndFrame || false,
+          promptTimeline: shot.promptTimeline,
           shotSize: shot.shotSize as any || null,
           duration: shot.duration || 5,
           ambientSound: shot.ambientSound || '',
@@ -2592,6 +2695,7 @@ export function ScriptView() {
             // 场景校准相关
             onCalibrateScenes={scriptProject?.projectBackground ? handleCalibrateScenes : undefined}
             onCalibrateEpisodeScenes={scriptProject?.projectBackground ? handleCalibrateEpisodeScenes : undefined}
+            onGenerateEpisodeSceneBackgrounds={handleGenerateEpisodeSceneBackgrounds}
             sceneCalibrationStatus={sceneCalibrationStatus}
             // 预告片相关
             trailerConfig={trailerConfig}

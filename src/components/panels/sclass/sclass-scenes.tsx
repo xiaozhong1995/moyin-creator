@@ -58,9 +58,10 @@ import {
 } from "@/components/ui/alert-dialog";
 
 import { generateScenePrompts } from "@/lib/storyboard/scene-prompt-generator";
+import { displayOrdinal } from "@/lib/storyboard/split-scene-ordinal";
 import { useAPIConfigStore } from "@/stores/api-config-store";
 import { parseApiKeys } from "@/lib/api-key-manager";
-import { getFeatureConfig, getFeatureNotConfiguredMessage } from "@/lib/ai/feature-router";
+import { getFeatureConfig, getFeatureNotConfiguredMessage, getSceneImageFeatureConfig } from "@/lib/ai/feature-router";
 import { submitGridImageRequest } from "@/lib/ai/image-generator";
 import { uploadToImageHost, isImageHostConfigured } from "@/lib/image-host";
 import { saveVideoToLocal, readImageAsBase64 } from '@/lib/image-storage';
@@ -365,7 +366,7 @@ export function SClassScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
     
     const mediaId = addMediaFromUrl({
       url: videoUrl,
-      name: `分镜 ${sceneId + 1} - AI视频`,
+      name: `分镜 ${displayOrdinal(splitScenes, sceneId)} - AI视频`,
       type: 'video',
       source: 'ai-video',
       thumbnailUrl,
@@ -384,7 +385,7 @@ export function SClassScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
     
     const mediaId = addMediaFromUrl({
       url: imageUrl,
-      name: `分镜 ${sceneId + 1} - AI图片`,
+      name: `分镜 ${displayOrdinal(splitScenes, sceneId)} - AI图片`,
       type: 'image',
       source: 'ai-image',
       folderId,
@@ -512,7 +513,7 @@ export function SClassScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
       
       // 插入到下一个分镜的首帧
       updateSplitSceneImage(nextScene.id, persistResult.localPath, nextScene.width, nextScene.height, persistResult.httpUrl || undefined);
-      toast.success(`分镜 ${sceneId + 1} 尾帧已插入到分镜 ${nextScene.id + 1} 首帧`);
+      toast.success(`分镜 ${displayOrdinal(splitScenes, sceneId)} 尾帧已插入到分镜 ${displayOrdinal(splitScenes, nextScene.id)} 首帧`);
       
     } catch (e) {
       console.error('[SplitScenes] Extract last frame error:', e);
@@ -532,7 +533,7 @@ export function SClassScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
     });
     setIsGenerating(false);
     setCurrentGeneratingId(null);
-    toast.info(`分镜 ${sceneId + 1} 首帧生成已停止`);
+    toast.info(`分镜 ${displayOrdinal(splitScenes, sceneId)} 首帧生成已停止`);
   }, [updateSplitSceneImageStatus]);
 
   // 停止视频生成
@@ -544,7 +545,7 @@ export function SClassScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
     });
     setIsGenerating(false);
     setCurrentGeneratingId(null);
-    toast.info(`分镜 ${sceneId + 1} 视频生成已停止`);
+    toast.info(`分镜 ${displayOrdinal(splitScenes, sceneId)} 视频生成已停止`);
   }, [updateSplitSceneVideo]);
 
   // 停止尾帧图片生成
@@ -555,7 +556,7 @@ export function SClassScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
       endFrameError: '用户已取消',
     });
     setIsGenerating(false);
-    toast.info(`分镜 ${sceneId + 1} 尾帧生成已停止`);
+    toast.info(`分镜 ${displayOrdinal(splitScenes, sceneId)} 尾帧生成已停止`);
   }, [updateSplitSceneEndFrameStatus]);
 
   // 停止合并生成
@@ -750,7 +751,7 @@ export function SClassScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
     }
 
     // Get API key - 使用服务映射配置
-    const featureConfig = getFeatureConfig('character_generation');
+    const featureConfig = getSceneImageFeatureConfig();
     if (!featureConfig) {
       toast.error('请先在设置中配置图片生成 API');
       setQuadGridOpen(false);
@@ -1495,7 +1496,7 @@ export function SClassScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
       }
       
       if (!firstFrameUrl) {
-        toast.error(`分镜 ${sceneId + 1} 没有首帧图片，请先生成图片`);
+        toast.error(`分镜 ${displayOrdinal(splitScenes, sceneId)} 没有首帧图片，请先生成图片`);
         setIsGenerating(false);
         setCurrentGeneratingId(null);
         return;
@@ -1636,7 +1637,7 @@ export function SClassScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
         videoUrl: finalVideoUrl,
         videoMediaId: mediaId,
       });
-      toast.success(`分镜 ${sceneId + 1} 视频生成完成，已保存到素材库`);
+      toast.success(`分镜 ${displayOrdinal(splitScenes, sceneId)} 视频生成完成，已保存到素材库`);
       
       // 视觉连续性：仅当分镜需要尾帧时，提取视频最后一帧
       const currentScene = splitScenes.find(s => s.id === sceneId);
@@ -1680,7 +1681,7 @@ export function SClassScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
           videoProgress: 0,
           videoError: `MODERATION_SKIPPED:${err.message}`,
         });
-        toast.warning(`分镜 ${sceneId + 1} 因内容审核跳过`);
+        toast.warning(`分镜 ${displayOrdinal(splitScenes, sceneId)} 因内容审核跳过`);
         console.log(`[SplitScenes] Scene ${sceneId} skipped due to content moderation`);
       } else {
         // 普通错误
@@ -1689,7 +1690,7 @@ export function SClassScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
           videoProgress: 0,
           videoError: err.message,
         });
-        toast.error(`分镜 ${sceneId + 1} 生成失败: ${err.message}`);
+        toast.error(`分镜 ${displayOrdinal(splitScenes, sceneId)} 生成失败: ${err.message}`);
       }
     }
 
@@ -1703,7 +1704,7 @@ export function SClassScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
     if (!scene) return;
 
     // 使用服务映射配置 - 不再 fallback 到硬编码
-    const featureConfig = getFeatureConfig('character_generation');
+    const featureConfig = getSceneImageFeatureConfig();
     if (!featureConfig) {
       toast.error('请先在设置中配置图片生成服务映射');
       return;
@@ -1831,7 +1832,7 @@ export function SClassScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
         const persistResult = await persistSceneImage(apiResult.imageUrl, sceneId, 'first');
         updateSplitSceneImage(sceneId, persistResult.localPath, scene.width, scene.height, persistResult.httpUrl || apiResult.imageUrl);
         autoSaveImageToLibrary(sceneId, persistResult.localPath);
-        toast.success(`分镜 ${sceneId + 1} 图片生成完成，已保存到素材库`);
+        toast.success(`分镜 ${displayOrdinal(splitScenes, sceneId)} 图片生成完成，已保存到素材库`);
         setIsGenerating(false);
         return;
       }
@@ -1886,7 +1887,7 @@ export function SClassScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
             const persistResult = await persistSceneImage(imageUrl, sceneId, 'first');
             updateSplitSceneImage(sceneId, persistResult.localPath, scene.width, scene.height, persistResult.httpUrl || imageUrl);
             autoSaveImageToLibrary(sceneId, persistResult.localPath);
-            toast.success(`分镜 ${sceneId + 1} 图片生成完成，已保存到素材库`);
+            toast.success(`分镜 ${displayOrdinal(splitScenes, sceneId)} 图片生成完成，已保存到素材库`);
             setIsGenerating(false);
             return;
           }
@@ -1911,7 +1912,7 @@ export function SClassScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
         imageProgress: 0,
         imageError: err.message,
       });
-      toast.error(`分镜 ${sceneId + 1} 图片生成失败: ${err.message}`);
+      toast.error(`分镜 ${displayOrdinal(splitScenes, sceneId)} 图片生成失败: ${err.message}`);
     }
 
     setIsGenerating(false);
@@ -2014,7 +2015,7 @@ export function SClassScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
     }
 
     // 获取图像生成能力 - 使用服务映射配置
-    const featureConfig = getFeatureConfig('character_generation');
+    const featureConfig = getSceneImageFeatureConfig();
     if (!featureConfig) {
       toast.error('请先在设置中配置图片生成服务映射');
       return;
@@ -2470,7 +2471,7 @@ export function SClassScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
           const localPath = persistResultLoop.localPath;
           
           if (httpUrl) {
-            console.log(`[MergedGen] 分镜 ${s.id + 1} ${task.type === 'end' ? '尾帧' : '首帧'} 已上传到图床:`, httpUrl.substring(0, 60));
+            console.log(`[MergedGen] 分镜 ${displayOrdinal(splitScenes, s.id)} ${task.type === 'end' ? '尾帧' : '首帧'} 已上传到图床:`, httpUrl.substring(0, 60));
           }
           
           if (task.type === 'end') {
@@ -2478,7 +2479,7 @@ export function SClassScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
             // 自动保存尾帧到素材库
             addMediaFromUrl({
               url: localPath,
-              name: `分镜 ${s.id + 1} - 尾帧`,
+              name: `分镜 ${displayOrdinal(splitScenes, s.id)} - 尾帧`,
               type: 'image',
               source: 'ai-image',
               folderId,
@@ -2490,7 +2491,7 @@ export function SClassScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
             // 自动保存首帧到素材库
             addMediaFromUrl({
               url: localPath,
-              name: `分镜 ${s.id + 1} - 首帧`,
+              name: `分镜 ${displayOrdinal(splitScenes, s.id)} - 首帧`,
               type: 'image',
               source: 'ai-image',
               folderId,
@@ -2615,7 +2616,7 @@ export function SClassScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
       updateSplitSceneImageStatus(sceneId, { imageStatus: 'generating', imageProgress: 0, imageError: null });
     }
     // 使用服务映射配置
-    const featureConfig = getFeatureConfig('character_generation');
+    const featureConfig = getSceneImageFeatureConfig();
     if (!featureConfig) {
       throw new Error('请先在设置中配置图片生成服务映射');
     }
@@ -2718,7 +2719,7 @@ export function SClassScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
     }
 
     // 使用服务映射配置
-    const featureConfig = getFeatureConfig('character_generation');
+    const featureConfig = getSceneImageFeatureConfig();
     if (!featureConfig) {
       toast.error('请先在设置中配置图片生成服务映射');
       return;
@@ -2836,13 +2837,13 @@ export function SClassScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
         const folderId = getImageFolderId();
         addMediaFromUrl({
           url: persistResult.localPath,
-          name: `分镜 ${sceneId + 1} - 尾帧`,
+          name: `分镜 ${displayOrdinal(splitScenes, sceneId)} - 尾帧`,
           type: 'image',
           source: 'ai-image',
           folderId,
           projectId: mediaProjectId,
         });
-        toast.success(`分镜 ${sceneId + 1} 尾帧生成完成，已保存到素材库`);
+        toast.success(`分镜 ${displayOrdinal(splitScenes, sceneId)} 尾帧生成完成，已保存到素材库`);
         setIsGenerating(false);
         return;
       }
@@ -2895,13 +2896,13 @@ export function SClassScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
             const folderId = getImageFolderId();
             addMediaFromUrl({
               url: persistResult.localPath,
-              name: `分镜 ${sceneId + 1} - 尾帧`,
+              name: `分镜 ${displayOrdinal(splitScenes, sceneId)} - 尾帧`,
               type: 'image',
               source: 'ai-image',
               folderId,
               projectId: mediaProjectId,
             });
-            toast.success(`分镜 ${sceneId + 1} 尾帧生成完成，已保存到素材库`);
+            toast.success(`分镜 ${displayOrdinal(splitScenes, sceneId)} 尾帧生成完成，已保存到素材库`);
             setIsGenerating(false);
             return;
           }
@@ -2925,7 +2926,7 @@ export function SClassScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
         endFrameProgress: 0,
         endFrameError: err.message,
       });
-      toast.error(`分镜 ${sceneId + 1} 尾帧生成失败: ${err.message}`);
+      toast.error(`分镜 ${displayOrdinal(splitScenes, sceneId)} 尾帧生成失败: ${err.message}`);
     }
 
     setIsGenerating(false);
@@ -3163,10 +3164,11 @@ export function SClassScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
 
               {/* Scene list - 完全复用分镜编辑的 SceneCard */}
               <div className="flex flex-col gap-3">
-                {trailerScenes.map((scene) => (
+                {trailerScenes.map((scene, sceneIndex) => (
                   <SceneCard
                     key={scene.id}
                     scene={scene}
+                    index={sceneIndex}
                     onUpdateImagePrompt={(id, prompt, promptZh) => updateSplitSceneImagePrompt(id, prompt, promptZh)}
                     onUpdateVideoPrompt={(id, prompt, promptZh) => updateSplitSceneVideoPrompt(id, prompt, promptZh)}
                     onUpdateEndFramePrompt={(id, prompt, promptZh) => updateSplitSceneEndFramePrompt(id, prompt, promptZh)}
@@ -3584,9 +3586,10 @@ export function SClassScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
                     setExtendEditOpen(true);
                   }
                 }}
-                renderSceneCard={(scene) => (
+                renderSceneCard={(scene, sceneIndex) => (
                   <SceneCard
                     scene={scene}
+                    index={sceneIndex}
                     onUpdateImagePrompt={(id, prompt, promptZh) => updateSplitSceneImagePrompt(id, prompt, promptZh)}
                     onUpdateVideoPrompt={(id, prompt, promptZh) => updateSplitSceneVideoPrompt(id, prompt, promptZh)}
                     onUpdateEndFramePrompt={(id, prompt, promptZh) => updateSplitSceneEndFramePrompt(id, prompt, promptZh)}
@@ -3628,10 +3631,11 @@ export function SClassScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
       ) : (
         /* ========== 单镜模式: 平铺 SceneCard ========== */
         <div className="flex flex-col gap-3">
-          {splitScenes.map((scene) => (
+          {splitScenes.map((scene, sceneIndex) => (
             <SceneCard
               key={scene.id}
               scene={scene}
+              index={sceneIndex}
               onUpdateImagePrompt={(id, prompt, promptZh) => updateSplitSceneImagePrompt(id, prompt, promptZh)}
               onUpdateVideoPrompt={(id, prompt, promptZh) => updateSplitSceneVideoPrompt(id, prompt, promptZh)}
               onUpdateEndFramePrompt={(id, prompt, promptZh) => updateSplitSceneEndFramePrompt(id, prompt, promptZh)}
@@ -3816,7 +3820,7 @@ export function SClassScenes({ onBack, onGenerateVideos }: SplitScenesProps) {
         result={quadGridResult}
         frameType={quadGridTarget?.type || "start"}
         currentSceneId={quadGridTarget?.sceneId ?? 0}
-        availableScenes={splitScenes.map(s => ({ id: s.id, label: `分镜 ${s.id + 1}` }))}
+        availableScenes={splitScenes.map(s => ({ id: s.id, label: `分镜 ${displayOrdinal(splitScenes, s.id)}` }))}
         onApply={handleApplyQuadGrid}
         onCopyToScene={handleCopyQuadGridToScene}
       />

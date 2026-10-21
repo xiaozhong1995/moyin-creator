@@ -38,6 +38,12 @@ export interface PlanApproval {
   projectVersion: number;
   sourceHash: string;
   note?: string;
+  /**
+   * 人工越过质量门禁的显式标记。
+   * 质量检查未通过时，只有用户在前端明确确认过风险才允许写入 ——
+   * 否则整轮规划会既拿不到结果、又没有任何修正入口（历史行为）。
+   */
+  qualityOverride?: boolean;
 }
 
 export interface PlanApplication {
@@ -52,11 +58,19 @@ export interface ShotPlanningRun {
   episodeIndex: number;
   projectVersion: number;
   sourceHash: string;
-  stage: 'understanding' | 'beats' | 'shots' | 'prompts' | 'review' | 'preview' | 'approved' | 'failed';
+  stage: 'understanding' | 'beats' | 'shots' | 'merge' | 'prompts' | 'review' | 'preview' | 'approved' | 'failed';
   artifacts: Record<string, ScenePlanningArtifacts>;
   previewShots: Shot[];
   review?: QualityReview;
   canApply: boolean;
+  /**
+   * 草案模式（用户显式选择「AI 草案」）：
+   * 质量检查照跑并把问题展示出来，但不作为写入的硬门禁。
+   */
+  draftMode?: boolean;
+  /** 质检判定为 error / warning 的镜头 id（逐镜头标记，不否决整集） */
+  blockingShotIds: string[];
+  warningShotIds: string[];
   approval?: PlanApproval;
   application?: PlanApplication;
   refinementOf?: { runId: string; sceneId?: string; plannedShotIds?: string[] };

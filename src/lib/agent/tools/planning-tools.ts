@@ -29,7 +29,7 @@ export const applyShotPlanTool: AgentTool<{ runId: string; approval: { approvedA
   }),
   outputSchema: z.object({ runId: z.string(), applied: z.boolean() }),
   async execute(input, context) {
-    const run = applyEpisodeShotPlan(context.projectId, input.runId, {
+    const run = await applyEpisodeShotPlan(context.projectId, input.runId, {
       runId: input.runId,
       approvedBy: 'user',
       ...input.approval,

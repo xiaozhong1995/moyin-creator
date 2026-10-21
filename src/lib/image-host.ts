@@ -93,6 +93,31 @@ function getExtensionFromMimeType(mimeType?: string): string {
       return 'bmp';
     case 'image/avif':
       return 'avif';
+    // 音频（H3 全能参考 ref_audio 等）
+    case 'audio/mpeg':
+    case 'audio/mp3':
+      return 'mp3';
+    case 'audio/wav':
+    case 'audio/x-wav':
+    case 'audio/wave':
+      return 'wav';
+    case 'audio/flac':
+    case 'audio/x-flac':
+      return 'flac';
+    case 'audio/ogg':
+      return 'ogg';
+    case 'audio/aac':
+      return 'aac';
+    case 'audio/mp4':
+    case 'audio/m4a':
+      return 'm4a';
+    // 视频
+    case 'video/mp4':
+      return 'mp4';
+    case 'video/webm':
+      return 'webm';
+    case 'video/quicktime':
+      return 'mov';
     case 'image/png':
     default:
       return 'png';

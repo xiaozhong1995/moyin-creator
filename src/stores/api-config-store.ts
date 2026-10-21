@@ -38,7 +38,8 @@ export type AIFeature =
   | 'image_understanding'   // 图片理解/分析
   | 'chat'                  // 通用对话
   | 'freedom_image'         // 自由板块-图片生成
-  | 'freedom_video';        // 自由板块-视频生成
+  | 'freedom_video'         // 自由板块-视频生成
+  | 'h3_video';             // H3 工作台-海螺H3云端视频生成
 
 /**
  * 功能绑定配置
@@ -63,6 +64,7 @@ export const AI_FEATURES: Array<{
   { key: 'chat', name: '通用对话', description: 'AI 对话和文本生成' },
   { key: 'freedom_image', name: '自由板块-图片', description: '自由板块独立的图片生成配置' },
   { key: 'freedom_video', name: '自由板块-视频', description: '自由板块独立的视频生成配置' },
+  { key: 'h3_video', name: 'H3工作台-视频', description: 'MiniMax 海螺H3 云端视频生成（autodl ComfyUI 工作流）' },
 ];
 
 
@@ -389,7 +391,7 @@ interface APIConfigState {
   
   // Image host providers (independent mapping)
   imageHostProviders: ImageHostProvider[];
-  
+
   // Model endpoint types from API sync (model ID -> supported_endpoint_types)
   modelEndpointTypes: Record<string, string[]>;
   
@@ -503,6 +505,7 @@ const defaultFeatureBindings: FeatureBindings = {
   chat: null,
   freedom_image: null,
   freedom_video: null,
+  h3_video: null,
 };
 const defaultImageHostProviders: ImageHostProvider[] = createDefaultImageHostProviders();
 
@@ -1147,6 +1150,7 @@ export const useAPIConfigStore = create<APIConfigStore>()(
           chat: null,
           freedom_image: null,
           freedom_video: null,
+          h3_video: null,
         };
         const resolveImageHostProviders = (): ImageHostProvider[] => {
           const legacyConfig = result?.imageHostConfig;

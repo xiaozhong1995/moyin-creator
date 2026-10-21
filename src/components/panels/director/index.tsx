@@ -28,7 +28,7 @@ import { useState, useCallback } from "react";
 import { useAPIConfigStore } from "@/stores/api-config-store";
 import { useMediaStore } from "@/stores/media-store";
 import { generateStoryboardImage, generateSceneVideos } from "@/lib/storyboard";
-import { getFeatureConfig } from "@/lib/ai/feature-router";
+import { getFeatureConfig, getSceneImageFeatureConfig } from "@/lib/ai/feature-router";
 import { toast } from "sonner";
 
 export function DirectorView() {
@@ -88,7 +88,7 @@ export function DirectorView() {
   const [storyboardProgress, setStoryboardProgress] = useState(0);
 
   // Check if required APIs are configured (check image generation feature)
-  const imageGenConfig = getFeatureConfig('character_generation');
+  const imageGenConfig = getSceneImageFeatureConfig();
   const hasRequiredApis = !!imageGenConfig?.apiKey;
 
   // Step definitions for navigation
@@ -167,7 +167,7 @@ export function DirectorView() {
 
     try {
       // 从服务映射获取图片生成配置
-      const featureConfig = getFeatureConfig('character_generation');
+      const featureConfig = getSceneImageFeatureConfig();
       if (!featureConfig) {
         throw new Error('请先在设置中配置图片生成 API');
       }

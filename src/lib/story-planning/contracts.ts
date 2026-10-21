@@ -117,8 +117,24 @@ export const StoryBeatSchema = z.object({
     .refine(value => value.min <= value.max, 'shotCountEstimate.min 不能大于 max'),
 });
 
+/**
+ * 整场预算：由模型在节拍规划时**自定**，镜头规划只执行它，代码仅在缺失时兜底。
+ * 字段全部可选 —— 模型没输出时走兜底公式，不因缺失而失败整轮规划。
+ * - shotCountTarget: 本场期望镜头总数（决定冗余合并的目标）
+ * - maxShotDuration: 单镜时长上限（模型按内容节奏自定，如对白镜 4-6s / 动作镜 6-8s）
+ * - targetDuration: 本场目标总时长（供镜头时长分配参考）
+ * - mergePolicy: 模型声明的合并策略（如「同目标对白合并」「重复反应只保留一镜」），供自审合并参考
+ */
+export const SceneBudgetSchema = z.object({
+  shotCountTarget: z.number().int().positive().optional(),
+  maxShotDuration: z.number().positive().optional(),
+  targetDuration: z.number().positive().optional(),
+  mergePolicy: z.string().optional(),
+});
+
 export const StoryBeatPlanSchema = z.object({
   totalDurationEstimate: z.number().nonnegative(),
+  sceneBudget: SceneBudgetSchema.optional(),
   beats: z.array(StoryBeatSchema).min(1),
 });
 
@@ -126,6 +142,7 @@ export const StoryBeatPlanSchema = z.object({
 // example. Runtime model artifacts must use StoryBeatPlanSchema above.
 export const StoryBeatPlanExampleSchema = z.object({
   totalDurationEstimate: z.number().nonnegative(),
+  sceneBudget: SceneBudgetSchema.optional(),
   beats: z.array(StoryBeatSchema),
 });
 
@@ -406,7 +423,12 @@ function splitOverlongShot(shot: Record<string, unknown>): Record<string, unknow
       ...shot,
       id: `${sourceId}__part_${partNumber}`,
       duration: partDuration,
-      action: `${originalAction}（拆分段 ${partNumber}/${partCount}）`,
+      // 历史缺陷：拆分时把完整动作描述复制到每一段（只加"拆分段 N/M"标记），
+      // 于是 1 秒的尾段也背着 15 秒的完整描述，提示词扩写时整段重复。
+      // 现在只有首段携带完整动作，后续段是承接式短描述，完整动作以首段为准。
+      action: isFirst
+        ? originalAction
+        : `承接上一拆分镜头尾帧，继续原动作的第 ${partNumber}/${partCount} 阶段（完整动作描述见首段）。`,
       shotPurpose: `${typeof shot.shotPurpose === 'string' ? shot.shotPurpose : '推进当前叙事'}（本段负责动作的第 ${partNumber} 阶段）`,
       startState: isFirst
         ? originalStartState

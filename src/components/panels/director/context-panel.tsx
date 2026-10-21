@@ -414,6 +414,8 @@ export function DirectorContextPanel() {
       endFramePrompt: shot.endFramePrompt || '',
       endFramePromptZh: shot.endFramePromptZh || '',
       needsEndFrame: shot.needsEndFrame || false,
+      // 动作时间片段：分镜规划的分段结构必须带进场景编辑列表，否则只剩自由文本
+      promptTimeline: shot.promptTimeline,
       // 角色（使用角色库ID）
       characterIds: characterLibraryIds,
       // 情绪标签（AI校准产出）
@@ -553,6 +555,8 @@ export function DirectorContextPanel() {
         endFramePrompt: shot.endFramePrompt || '',
         endFramePromptZh: shot.endFramePromptZh || '',
         needsEndFrame: shot.needsEndFrame || false,
+        // 动作时间片段（见单镜头添加处的说明）
+        promptTimeline: shot.promptTimeline,
         // 角色（使用角色库ID）
         characterIds: characterLibraryIds,
         // 情绪标签（AI校准产出）

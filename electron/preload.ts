@@ -115,3 +115,8 @@ contextBridge.exposeInMainWorld('imageHostUploader', {
   }) => ipcRenderer.invoke('image-host-upload', payload),
 })
 
+
+// MONOFORM 白模预演：本地静态服务基址
+contextBridge.exposeInMainWorld('monoformStudio', {
+  getBaseUrl: () => ipcRenderer.invoke('monoform-get-base-url'),
+})

@@ -7,11 +7,35 @@
  * Uses same API logic as storyboard-service.ts
  */
 
-import { getFeatureConfig, getFeatureNotConfiguredMessage } from '@/lib/ai/feature-router';
+import {
+  getFeatureConfig,
+  getFeatureNotConfiguredMessage,
+  getSceneImageFeatureConfig,
+  getSceneImageNotConfiguredMessage,
+} from '@/lib/ai/feature-router';
 import { retryOperation } from '@/lib/utils/retry';
 import { resolveImageApiFormat } from '@/lib/api-key-manager';
 import { useAPIConfigStore } from '@/stores/api-config-store';
 import { extractImageResponseValue } from '@/lib/ai/image-response';
+import { corsFetch } from '@/lib/cors-fetch';
+
+/**
+ * 渲染进程直接 fetch 可能因 CORS / 网络栈限制抛出
+ * TypeError("Failed to fetch")（此时请求根本没有到达服务器）。
+ * 对 JSON API 请求：网络层失败时回退到主进程网络栈（corsFetch → net.fetch）重发一次。
+ * 仅用于 JSON 接口；二进制下载不能走 corsFetch（主进程桥返回文本会损坏数据）。
+ */
+async function fetchWithFallback(url: string | URL, init?: RequestInit): Promise<Response> {
+  try {
+    return await fetch(url, init);
+  } catch (err) {
+    if (err instanceof TypeError) {
+      console.warn('[ImageGenerator] renderer fetch failed, retrying via main process:', (err as Error).message);
+      return await corsFetch(url, init);
+    }
+    throw err;
+  }
+}
 
 export interface ImageGenerationParams {
   prompt: string;
@@ -22,12 +46,28 @@ export interface ImageGenerationParams {
   resolution?: '1K' | '2K' | '4K';
   referenceImages?: string[];  // Base64 encoded images
   styleId?: string;
+  /** 外部中止信号：让「停止生成」能真正打断内部轮询，而不是等它跑满 */
+  signal?: AbortSignal;
 }
 
 export interface ImageGenerationResult {
   imageUrl: string;
   taskId?: string;
 }
+
+/**
+ * 生图提交的超时上限。
+ *
+ * 实测（2026-09-23，gpt-image 经中转站）：一次「联合图 + 锚图」共 303 秒，
+ * 其中锚图在 180 秒被掐断 —— 也就是说该链路单张图实际要 100–180 秒甚至更久。
+ * 而联合图那条路径（submitGridImageRequest）**根本没有超时**，所以它能等、逐视角不能等，
+ * 出现「同一个模型、同一个端点：联合图成功、逐视角锚图被杀」的割裂现象，
+ * 后果就是逐视角生图全部降级回切割小图（426×240）。
+ *
+ * 因此这里放到 10 分钟：足以覆盖慢中转站与「中转站按 key 排队」造成的额外等待，
+ * 又不至于真的挂死。所有生图调用都会记录真实耗时，便于以后按数据继续调。
+ */
+const IMAGE_SUBMIT_TIMEOUT_MS = 600_000;
 
 const buildEndpoint = (baseUrl: string, path: string) => {
   const normalized = baseUrl.replace(/\/+$/, '');
@@ -47,6 +87,37 @@ const IMAGE_ENDPOINT_PATHS: Record<string, { submit: string; poll: (id: string) 
   'vidu生图':   { submit: '/ent/v2/reference2image',    poll: (id) => `/ent/v2/task?task_id=${id}` },
 };
 const DEFAULT_IMAGE_ENDPOINT = { submit: '/v1/images/generations', poll: (id: string) => `/v1/images/generations/${id}` };
+
+/**
+ * 构造 /v1/images/generations 的请求体。
+ *
+ * 这里必须是**唯一**的构造入口：历史上「逐视角生图」与「联合图生图」各写了一遍，
+ * 结果漂移出三处差异（超时策略、size/aspect_ratio 分支、以及这里多出的 stream 字段），
+ * 表现为「同一个模型、同一个端点：联合图成功、逐视角锚图超时被杀」。
+ * 注意不要加回 `stream` 字段 —— 联合图那条可用路径并不发它。
+ */
+export function buildImagesRequestBody(input: {
+  model?: string;
+  prompt: string;
+  aspectRatio: string;
+  resolution?: string;
+  referenceImages?: string[];
+}): Record<string, unknown> {
+  const { model, prompt, aspectRatio, resolution, referenceImages } = input;
+  const sizeRequest = resolveImageSizeRequest(model, aspectRatio, resolution);
+  if (sizeRequest.note) {
+    console.warn('[ImageGenerator] 分辨率无法满足:', sizeRequest.note);
+  }
+  const body: Record<string, unknown> = { model, prompt, n: 1 };
+  if (model && needsPixelSize(model)) {
+    body.size = sizeRequest.size;
+  } else {
+    body.aspect_ratio = aspectRatio;
+  }
+  if (sizeRequest.resolution) body.resolution = sizeRequest.resolution;
+  if (referenceImages && referenceImages.length > 0) body.image_urls = referenceImages;
+  return body;
+}
 
 function getImageEndpointPaths(endpointTypes: string[]): { submit: string; poll: (id: string) => string } {
   for (const t of endpointTypes) {
@@ -88,6 +159,33 @@ function getTargetDimensions(aspectRatio: string, resolution?: string): { width:
 }
 
 /**
+ * 供外部做「返回图尺寸体检」用：请求的 2K/4K 到底对应多少像素。
+ * 生图端点经常静默降级（请求 2K 只回 1K），联合图切割会把这种缩水放大 N 倍，
+ * 所以所有生图入口都应拿这个值去校验实际返回尺寸。
+ *
+ * 传了 model 时按「该模型**实际能拿到**的尺寸」来算，而不是标称请求值。
+ * 修复的历史问题：gpt-image 系最高只到 1K，请求体里发的是 1280x720，
+ * 但体检却拿标称的 2560x1440 去比对 —— 于是每一张都被判「分辨率不达标」：
+ * 既刷出一堆假告警，又导致「复用父场景锚图」那一关永远过不了，
+ * 每次重跑都要白白重新生成一张锚图（实测一张要 100~180 秒）。
+ * 「这个模型给不了 2K」应该由能力告警（checkResolutionSupport）表达，
+ * 尺寸体检只负责回答「它有没有给到它承诺的尺寸」。
+ */
+export function getExpectedImageDimensions(
+  aspectRatio: string,
+  resolution?: string,
+  model?: string,
+): { width: number; height: number } | undefined {
+  const nominal = getTargetDimensions(aspectRatio, resolution);
+  if (!model) return nominal;
+  const resolved = resolveImageSizeRequest(model, aspectRatio, resolution);
+  const parsed = /^(\d+)x(\d+)$/.exec(resolved.size);
+  if (parsed) return { width: Number(parsed[1]), height: Number(parsed[2]) };
+  // 比例型模型（Gemini 等）靠 resolution 字段表达，用标称值即可
+  return nominal;
+}
+
+/**
  * 判断模型是否为 Gemini 图片生成模型（Nano Banana 系列）
  * - Nano Banana Pro = gemini-3-pro-image-preview   → 支持 1K/2K/4K
  * - Nano Banana 2  = gemini-3.1-flash-image-preview → 支持 512/1K/2K/4K
@@ -98,7 +196,8 @@ function getTargetDimensions(aspectRatio: string, resolution?: string): { width:
 function isGeminiImageModel(model: string): boolean {
   const m = model.toLowerCase();
   return (
-    m.includes('gemini') && (m.includes('image') || m.includes('imagen'))
+    (m.includes('gemini') && (m.includes('image') || m.includes('imagen')))
+    || m.includes('banana')   // Nano Banana 系列：gemini-nano-banana-2.x
   );
 }
 
@@ -110,6 +209,9 @@ function geminiSupportsImageSize(model: string): boolean {
   const m = model.toLowerCase();
   // gemini-3-pro-image / gemini-3.1-flash-image 支持 1K/2K/4K
   if (m.includes('gemini-3') && m.includes('image')) return true;
+  // Nano Banana 2.1：实测（2026-09-25）带 image_size=2K 请求会返回其实际上限
+  // （1376x768），不带也不会更高，所以把参数发过去没有损失。
+  if (m.includes('banana')) return true;
   // gemini-2.5-flash-image 不支持 image_size，固定 1K
   return false;
 }
@@ -137,11 +239,165 @@ function needsPixelSize(model: string): boolean {
   return m.includes('gpt-image') || m.includes('doubao') || m.includes('seedream') || m.includes('cogview');
 }
 
-/** Convert UI aspect ratios into sizes accepted by pixel-size image models. */
+// ==================== 分辨率 → 请求参数映射 ====================
+
+/** 分辨率等级，用于「请求值 vs 模型能力」比较 */
+const RESOLUTION_RANK: Record<string, number> = { '1K': 1, '2K': 2, '4K': 4 };
+
+/** 明确像素尺寸的安全上限，超出后部分端点直接 400 */
+const MAX_PIXEL_EDGE = 4096;
+
+/**
+ * 按模型给出「最长边」上限（实测得出，不是照抄官方文档）。
+ *
+ * 实测（2026-09-25，中转站 api.floatai.cn）：
+ *   size=1280x720  → 返回 1280x720
+ *   size=2048x1152 → 返回 2048x1152
+ * 也就是说这个端点是**如实执行**请求尺寸的，gpt-image-2 完全能出真 2K。
+ * 之前拿不到 2K 是因为本文件把 gpt-image 系封顶在 1K（照抄 gpt-image-1 官方
+ * 只支持 1536x1024 的规格），于是请求体里永远只写 1280x720 —— 用户看到的就是
+ * "明明选了 2K 还是很糊"。官方规格仍作为**回落**保留：真遇到拒绝该尺寸的端点，
+ * 会自动退回 1K 重试一次（见 SIZE_REJECT_FALLBACK）。
+ */
+function getMaxPixelEdge(model: string): number {
+  if (model.toLowerCase().includes('gpt-image')) return 2048;
+  return MAX_PIXEL_EDGE;
+}
+
+/**
+ * 端点是否因为「这个尺寸我做不到」而拒绝。
+ * 只有这种情况才值得退回 1K 重试；别的 400（内容被拒等）重试也没意义。
+ */
+function isSizeRejection(status: number, errorText: string): boolean {
+  if (status !== 400 && status !== 422) return false;
+  const t = errorText.toLowerCase();
+  return t.includes('size') || t.includes('dimension') || t.includes('resolution')
+    || t.includes('尺寸') || t.includes('分辨率') || t.includes('invalid value');
+}
+
+type ResolutionKey = '1K' | '2K' | '4K';
+
+function normalizeResolutionKey(resolution?: string): ResolutionKey | undefined {
+  if (!resolution) return undefined;
+  const upper = resolution.toUpperCase().trim();
+  if (upper === '1K' || upper === '2K' || upper === '4K') return upper as ResolutionKey;
+  return undefined;
+}
+
+/**
+ * 火山方舟的 seedream / doubao 系支持 "1K"/"2K"/"4K" 简写，
+ * 这是唯一能可靠拿到 2K 以上的表达方式（写明确像素反而容易被端点改写）。
+ */
+function usesResolutionShorthand(model: string): boolean {
+  const m = model.toLowerCase();
+  return m.includes('doubao') || m.includes('seedream');
+}
+
+/**
+ * 各模型族能真实达到的分辨率上限。
+ * 关键点：声明的能力低于请求值时，应当明确告警，而不是假装成功（历史上 2K 请求就是
+ * 这样被静默降级成 1280x720 的）。
+ */
+function getSizeCapability(model: string): { maxResolution: ResolutionKey; note?: string } {
+  const m = model.toLowerCase();
+  if (m.includes('gpt-image')) {
+    // 曾经这里是 '1K'（照抄 gpt-image-1 官方规格），代价是永远拿不到真 2K。
+    // 实测本中转站的 gpt-image-2 会如实返回 2048x1152，所以放开到 2K；
+    // 若某个端点确实拒绝该尺寸，请求失败后会按 1K 自动重试一次。
+    return {
+      maxResolution: '2K',
+      note: 'gpt-image 系列实测最高 2K（2048x1152）；需要 4K 请改用 gemini-3-pro-image-preview 或 doubao-seedream-4-0 及以上模型',
+    };
+  }
+  if (m.includes('seedream-3')) {
+    return { maxResolution: '2K' };
+  }
+  if (m.includes('cogview')) {
+    return { maxResolution: '2K' };
+  }
+  return { maxResolution: '4K' };
+}
+
+export interface ImageSizeRequest {
+  /** 放进请求体 size 字段的值 */
+  size: string;
+  /** 请求的分辨率（部分端点识别该字段；不传则省略） */
+  resolution?: ResolutionKey;
+  /** 该请求是否真有可能拿到用户要的分辨率 */
+  honored: boolean;
+  /** honored=false 时的原因说明（可直接展示给用户） */
+  note?: string;
+}
+
+/**
+ * 把 (模型, 宽高比, 分辨率) 解析成真正发出去的请求参数。
+ *
+ * 修复的历史问题：旧实现只按宽高比查表，分辨率参数被完全忽略 ——
+ * 于是 `resolution: '2K'` 对 gpt-image / doubao / seedream 一律返回 1280x720，
+ * 联合图生出来就是 1K，切割后每格再除以格子数，最终糊到不可用。
+ */
+export function resolveImageSizeRequest(
+  model: string | undefined,
+  aspectRatio: string,
+  resolution?: string,
+): ImageSizeRequest {
+  const requested = normalizeResolutionKey(resolution);
+  const capability = model ? getSizeCapability(model) : { maxResolution: '4K' as ResolutionKey, note: undefined };
+  const honored =
+    !requested || RESOLUTION_RANK[requested] <= RESOLUTION_RANK[capability.maxResolution];
+
+  if (!model || !needsPixelSize(model)) {
+    // 非像素尺寸模型：沿用旧的 size=宽高比 行为，靠 resolution / aspect_ratio 字段表达
+    return { size: aspectRatio, resolution: requested, honored, note: honored ? undefined : capability.note };
+  }
+
+  if (usesResolutionShorthand(model)) {
+    // 简写模型：直接发 "2K"；未指定分辨率时保持旧的 1K 基准像素，避免改变既有行为
+    if (!requested) {
+      const dims = ASPECT_RATIO_DIMS[aspectRatio];
+      return { size: dims ? `${dims.width}x${dims.height}` : aspectRatio, honored: true };
+    }
+    return {
+      size: honored ? requested : capability.maxResolution,
+      resolution: requested,
+      honored,
+      note: honored ? undefined : capability.note,
+    };
+  }
+
+  // 明确像素尺寸模型：按请求分辨率放大，并夹到安全上限
+  const effective = honored ? (requested ?? '1K') : capability.maxResolution;
+  const dims = getTargetDimensions(aspectRatio, effective);
+  if (!dims) {
+    return { size: aspectRatio, resolution: requested, honored, note: honored ? undefined : capability.note };
+  }
+  const scale = Math.min(1, getMaxPixelEdge(model) / Math.max(dims.width, dims.height));
+  const width = Math.round((dims.width * scale) / 8) * 8;
+  const height = Math.round((dims.height * scale) / 8) * 8;
+  return {
+    size: `${width}x${height}`,
+    resolution: requested,
+    honored,
+    note: honored ? undefined : capability.note,
+  };
+}
+
+/**
+ * Convert UI aspect ratios into sizes accepted by pixel-size image models.
+ *
+ * 不传 resolution 时保持旧行为（按宽高比取 1K 基准像素）；
+ * 需要真正传分辨率请用 resolveImageSizeRequest()。
+ */
 export function getImageSizeValue(model: string | undefined, aspectRatio: string): string {
-  if (!model || !needsPixelSize(model)) return aspectRatio;
-  const dims = ASPECT_RATIO_DIMS[aspectRatio];
-  return dims ? `${dims.width}x${dims.height}` : aspectRatio;
+  return resolveImageSizeRequest(model, aspectRatio).size;
+}
+
+/**
+ * 便捷入口：当前绑定的图片模型是否能满足请求的分辨率。
+ * 返回可直接展示给用户的告警文案；能满足时返回 null。
+ */
+export function checkResolutionSupport(model: string | undefined, resolution?: string): string | null {
+  return resolveImageSizeRequest(model, '16:9', resolution).note ?? null;
 }
 
 /**
@@ -153,28 +409,37 @@ export async function generateCharacterImage(params: ImageGenerationParams): Pro
 
 /**
  * Generate image for scene
+ *
+ * 绑定解析走「场景生成 → 角色生成」链（见 getSceneImageFeatureConfig）：
+ * 场景图必须能单独指定模型，否则想把场景换成真 2K 模型就得连角色图一起换。
  */
 export async function generateSceneImage(params: ImageGenerationParams): Promise<ImageGenerationResult> {
-  return generateImage(params, 'character_generation');
+  return generateImage(params, 'scene_generation');
 }
 
 /**
  * Core image generation function
  * Uses the provider bound to the feature via service mapping
+ *
+ * feature 为 'scene_generation' 时走「场景生成 → 角色生成」回落链。
  */
 async function generateImage(
   params: ImageGenerationParams,
-  feature: 'character_generation'
+  feature: 'character_generation' | 'scene_generation'
 ): Promise<ImageGenerationResult> {
-  const featureConfig = getFeatureConfig(feature);
+  const useSceneChain = feature === 'scene_generation';
+  const notConfigured = () => (useSceneChain
+    ? getSceneImageNotConfiguredMessage()
+    : getFeatureNotConfiguredMessage(feature));
+  const featureConfig = useSceneChain ? getSceneImageFeatureConfig() : getFeatureConfig(feature);
   if (!featureConfig) {
-    throw new Error(getFeatureNotConfiguredMessage(feature));
+    throw new Error(notConfigured());
   }
   const apiKey = featureConfig.apiKey;
   const baseUrl = featureConfig.baseUrl?.replace(/\/+$/, '');
   const model = featureConfig.models?.[0];
   if (!apiKey || !baseUrl || !model) {
-    throw new Error(getFeatureNotConfiguredMessage(feature));
+    throw new Error(notConfigured());
   }
 
   const aspectRatio = params.aspectRatio || '1:1';
@@ -184,14 +449,14 @@ async function generateImage(
   const endpointTypes = useAPIConfigStore.getState().modelEndpointTypes[model];
   const apiFormat = resolveImageApiFormat(endpointTypes, model);
 
-  console.log('[ImageGenerator] Generating image', {
+  console.log('[ImageGenerator] Generating image ' + JSON.stringify({
     model,
     apiFormat,
-    endpointTypes,
     aspectRatio,
     resolution,
-    promptPreview: params.prompt.substring(0, 100) + '...',
-  });
+    promptChars: params.prompt.length,
+    promptPreview: params.prompt.substring(0, 80) + '...',
+  }));
 
   // Gemini 等模型通过 chat completions 生图
   if (apiFormat === 'openai_chat') {
@@ -224,6 +489,7 @@ async function generateImage(
     baseUrl,
     featureConfig.keyManager,
     endpointTypes,
+    params.signal,
   );
 
   if (result.imageUrl) {
@@ -231,7 +497,7 @@ async function generateImage(
   }
 
   if (result.taskId) {
-    const imageUrl = await pollTaskStatus(result.taskId, apiKey, baseUrl, undefined, result.pollUrl);
+    const imageUrl = await pollTaskStatus(result.taskId, apiKey, baseUrl, undefined, result.pollUrl, params.signal);
     return { imageUrl, taskId: result.taskId };
   }
 
@@ -268,6 +534,47 @@ function compressReferenceImage(dataUri: string, maxEdge = 768, quality = 0.8): 
     img.onerror = () => resolve(dataUri); // 解码失败就原样返回
     img.src = dataUri;
   });
+}
+
+/**
+ * 把请求体里真正要发出去的字节数量出来，便于和耗时对照。
+ * 实测（2026-09-25）App 里「慢」与请求体大小完全相关：
+ * 单场景概念图（~2KB）28.7 秒；逐视角（带 2 张参考图，2.43MB）却要 186~557 秒，
+ * 而同样的 2.43MB 用 python 发只要 30~42 秒。所以体积必须进日志。
+ */
+function describePayload(payload: unknown): string {
+  try {
+    const bytes = new TextEncoder().encode(JSON.stringify(payload)).length;
+    return `${(bytes / 1024).toFixed(0)}KB`;
+  } catch {
+    return '未知';
+  }
+}
+
+/**
+ * 压缩「/v1/images/generations」通路上要内联的参考图。
+ *
+ * 这条通路过去**完全没有压缩**：锚图（1.7MB PNG）+ 构图格（183KB PNG）
+ * 一起变成约 2.4MB 的 base64 塞进请求体。而 chat 通路早就压过了（注释里写着
+ * "超大 base64 会导致 JSON 解析失败或 body size 超限"，2~4MB → ~60KB）。
+ * 实测 App 里唯一与「慢」完全相关的变量就是请求体体积，这里补齐。
+ *
+ * 失败/非 data URI 一律原样返回：宁可发大 body，也不能因为压缩不了就发不出去。
+ */
+async function compressReferenceImagesForImagesEndpoint(
+  referenceImages?: string[],
+): Promise<string[] | undefined> {
+  if (!referenceImages || referenceImages.length === 0) return referenceImages;
+  const before = referenceImages.reduce((n, r) => n + r.length, 0);
+  const compressed = await Promise.all(
+    referenceImages.map((img) => compressReferenceImage(img, 1024, 0.85)),
+  );
+  const after = compressed.reduce((n, r) => n + r.length, 0);
+  if (after < before) {
+    console.log(`[ImageGenerator] 参考图已压缩: ${(before / 1024 / 1024).toFixed(2)}MB → ${(after / 1024).toFixed(0)}KB`
+      + `（${referenceImages.length} 张，最长边 1024 / JPEG q0.85）`);
+  }
+  return compressed;
 }
 
 /**
@@ -360,12 +667,17 @@ async function submitViaChatCompletions(
 
   console.log('[ImageGenerator] Submitting via chat completions:', { model, endpoint, isGemini, geminiImageSize: geminiHasImageSize ? normalizeResolutionForGemini(resolution) : 'N/A' });
 
+  let requestStartedAt = Date.now();
   const response = await retryOperation(async () => {
     // 每次重试独立创建 AbortController，避免共享 controller 在重试时已超时
     const controller = new AbortController();
+    requestStartedAt = Date.now();
     const timeoutId = setTimeout(
-      () => controller.abort(new DOMException('图片生成请求超时（60秒），请检查网络后重试', 'TimeoutError')),
-      60000
+      () => controller.abort(new DOMException(
+        `图片生成请求超时（${IMAGE_SUBMIT_TIMEOUT_MS / 1000}秒），请检查网络或改用更快的图片模型`,
+        'TimeoutError',
+      )),
+      IMAGE_SUBMIT_TIMEOUT_MS,
     );
 
     // 外部 signal 取消时同步取消内部 controller，并传播 reason
@@ -379,7 +691,7 @@ async function submitViaChatCompletions(
     const currentApiKey = keyManager?.getCurrentKey?.() || apiKey;
 
     try {
-      const resp = await fetch(endpoint, {
+      const resp = await fetchWithFallback(endpoint, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -545,38 +857,45 @@ async function submitImageTask(
   baseUrl?: string,
   keyManager?: { getCurrentKey: () => string | null; handleError: (status: number, errorText?: string) => boolean },
   endpointTypes?: string[],
+  signal?: AbortSignal,
 ): Promise<{ taskId?: string; imageUrl?: string; pollUrl?: string }> {
   if (!baseUrl) {
     throw new Error('请先在设置中配置图片生成服务映射');
   }
-  // 根据模型决定 size 格式
-  const sizeValue = getImageSizeValue(model, aspectRatio);
-
-  const requestData: Record<string, unknown> = {
-    model: model,
-    prompt,
-    n: 1,
-    size: sizeValue,
-    stream: false,
-  };
-
+  // 请求体与联合图生图共用同一个构造（含 size / resolution 的解析与告警）
+  // 参考图先压缩：这条通路过去完全没压，2.4MB 的 body 是「慢」的唯一强相关变量
+  const refsForRequest = await compressReferenceImagesForImagesEndpoint(referenceImages);
+  const requestData = buildImagesRequestBody({ model, prompt, aspectRatio, resolution, referenceImages: refsForRequest });
   if (referenceImages && referenceImages.length > 0) {
     console.log('[ImageGenerator] Adding reference images:', referenceImages.length);
-    requestData.image_urls = referenceImages;
   }
 
-  console.log('[ImageGenerator] Submitting image task:', {
-    model: requestData.model,
-    size: requestData.size,
-    resolution: requestData.resolution,
-    hasImageUrls: !!requestData.image_urls,
-  });
+  // 注意：日志写成**单字符串**。Chromium 把渲染进程 console 转发到 stderr 时
+  // 多参数对象会被压成 "[object Object]"，关键字段（size/model）全部丢失，
+  // 事后复盘时等于没记。
+  console.log('[ImageGenerator] Submitting image task: '
+    + JSON.stringify({
+      model: requestData.model,
+      size: requestData.size,
+      resolution: requestData.resolution,
+      hasImageUrls: !!requestData.image_urls,
+      bodyBytes: describePayload(requestData),
+    }));
 
-  try {
-    const data = await retryOperation(async () => {
+  let requestStartedAt = Date.now();
+  let usedFallbackSize = false;
+  let data: any;
+
+  /**
+   * 尺寸回落：把分辨率请求放大到 2048 之后（见 getMaxPixelEdge），
+   * 少数端点是照官方规格硬校验的，会直接 400。这种情况自动退回 1K 再发一次，
+   * 而不是让用户对着一个莫名其妙的报错发呆。尺寸不支持的拒绝不产生费用。
+   */
+  const attemptWithBody = (body: Record<string, unknown>) => retryOperation(async () => {
       // 每次重试独立创建 AbortController，避免共享 controller 在重试时已超时
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 60000);
+      requestStartedAt = Date.now();
+      const timeoutId = setTimeout(() => controller.abort(), IMAGE_SUBMIT_TIMEOUT_MS);
 
       // 每次重试动态取当前 key（利用 keyManager rotate 后的新 key）
       const currentApiKey = keyManager?.getCurrentKey?.() || apiKey;
@@ -584,13 +903,13 @@ async function submitImageTask(
       const rootBase = getRootBaseUrl(baseUrl);
       const endpoint = `${rootBase}${imagePaths.submit}`;
       try {
-        const response = await fetch(endpoint, {
+        const response = await fetchWithFallback(endpoint, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             'Authorization': `Bearer ${currentApiKey}`,
           },
-          body: JSON.stringify(requestData),
+          body: JSON.stringify(body),
           signal: controller.signal,
         });
 
@@ -651,7 +970,11 @@ async function submitImageTask(
         console.warn(`[ImageGenerator] Retryable error, retrying in ${delay}ms... (Attempt ${attempt}/3)`);
       },
     });
-    console.log('[ImageGenerator] API response:', data);
+
+  try {
+    data = await attemptWithBody(requestData);
+
+    console.log(`[ImageGenerator] API response (${((Date.now() - requestStartedAt) / 1000).toFixed(1)}s):`, data);
 
     const extractedImage = extractImageResponseValue(data);
     if (extractedImage) return { imageUrl: extractedImage };
@@ -693,7 +1016,28 @@ async function submitImageTask(
     return { taskId, pollUrl };
   } catch (error) {
     if (error instanceof Error) {
-      if (error.name === 'AbortError') throw new Error('API 请求超时');
+      if (error.name === 'AbortError') {
+        throw new Error(
+          `API 请求超时（已等待 ${IMAGE_SUBMIT_TIMEOUT_MS / 1000} 秒），`
+          + '该图片模型或中转站响应过慢，可改用更快的图片模型',
+        );
+      }
+      // 尺寸被端点拒绝 → 退回 1K 再发一次（不产生费用的失败，值得自动兜底）
+      const status = (error as Error & { status?: number }).status ?? 0;
+      const requestedSize = String(requestData.size ?? '');
+      if (!usedFallbackSize && isSizeRejection(status, error.message) && requestedSize !== resolveImageSizeRequest(model, aspectRatio, '1K').size) {
+        const fallbackSize = resolveImageSizeRequest(model, aspectRatio, '1K').size;
+        console.warn(
+          `[ImageGenerator] 端点拒绝尺寸 ${requestedSize}（HTTP ${status}），`
+          + `自动退回 ${fallbackSize} 重试一次`,
+        );
+        usedFallbackSize = true;
+        const fallbackBody = buildImagesRequestBody({ model, prompt, aspectRatio, resolution: '1K', referenceImages });
+        const retryData = await attemptWithBody(fallbackBody);
+        const retryImage = extractImageResponseValue(retryData);
+        if (retryImage) return { imageUrl: retryImage };
+        throw new Error(`端点不支持尺寸 ${requestedSize}，退回 ${fallbackSize} 后仍未取得图片`);
+      }
       throw error;
     }
     throw new Error('调用图片生成 API 时发生未知错误');
@@ -703,17 +1047,39 @@ async function submitImageTask(
 /**
  * Poll task status until completion
  */
+/** 可中断的等待：signal 触发时立即以 AbortError 结束，而不是傻等到下一轮 */
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('用户已取消', 'AbortError'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException('用户已取消', 'AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 async function pollTaskStatus(
   taskId: string,
   apiKey: string,
   baseUrl: string,
   onProgress?: (progress: number) => void,
   customPollUrl?: string,
+  /** 传入后「停止生成」能真正打断轮询，而不是等它自己跑满 4 分钟 */
+  signal?: AbortSignal,
 ): Promise<string> {
   const maxAttempts = 120;
   const pollInterval = 2000;
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (signal?.aborted) throw new DOMException('用户已取消', 'AbortError');
     const progress = Math.min(Math.floor((attempt / maxAttempts) * 100), 99);
     onProgress?.(progress);
 
@@ -722,15 +1088,21 @@ async function pollTaskStatus(
       const url = new URL(rawUrl);
       url.searchParams.set('_ts', Date.now().toString());
 
-      const response = await fetch(url.toString(), {
+      const response = await fetchWithFallback(url.toString(), {
         method: 'GET',
         headers: {
           'Authorization': `Bearer ${apiKey}`,
           'Cache-Control': 'no-cache',
         },
+        signal,
       });
 
       if (!response.ok) {
+        // 鉴权/权限类错误重试无意义，直接抛出真实原因，
+        // 否则会白白轮询 120 次（约 4 分钟）后报一个误导性的「图片生成超时」
+        if (response.status === 401 || response.status === 403) {
+          throw new Error(`轮询鉴权失败 (${response.status})，请检查 API Key`);
+        }
         if (response.status === 404) throw new Error('Task not found');
         throw new Error(`Failed to check task status: ${response.status}`);
       }
@@ -767,14 +1139,19 @@ async function pollTaskStatus(
         throw new Error(rawError ? String(rawError) : 'Task failed');
       }
 
-      await new Promise(resolve => setTimeout(resolve, pollInterval));
+      await sleepAbortable(pollInterval, signal);
     } catch (error) {
-      if (error instanceof Error && 
-          (error.message.includes('Task failed') || error.message.includes('no URL') || error.message.includes('Task not found'))) {
+      // 取消与终态错误必须冒泡，不能被下面的「重试」吞掉
+      if (error instanceof Error && error.name === 'AbortError') throw error;
+      if (error instanceof Error &&
+          (error.message.includes('Task failed') ||
+           error.message.includes('no URL') ||
+           error.message.includes('Task not found') ||
+           error.message.includes('轮询鉴权失败'))) {
         throw error;
       }
       console.error(`[ImageGenerator] Poll attempt ${attempt} failed:`, error);
-      await new Promise(resolve => setTimeout(resolve, pollInterval));
+      await sleepAbortable(pollInterval, signal);
     }
   }
 
@@ -822,30 +1199,25 @@ export async function submitGridImageRequest(params: {
   const imagePaths = getImageEndpointPaths(endpointTypes || []);
   const rootBase = getRootBaseUrl(normalizedBase);
   const endpoint = `${rootBase}${imagePaths.submit}`;
-  const requestBody: Record<string, unknown> = {
-    model,
-    prompt,
-    n: 1,
-  };
-  if (needsPixelSize(model)) {
-    requestBody.size = getImageSizeValue(model, aspectRatio);
-  } else {
-    requestBody.aspect_ratio = aspectRatio;
-  }
-  if (resolution) {
-    requestBody.resolution = resolution;
-  }
-  if (referenceImages && referenceImages.length > 0) {
-    requestBody.image_urls = referenceImages;
-  }
+  // 与逐视角生图共用同一个请求体构造，避免两条路径再次漂移；
+  // 参考图同样先压缩（见 compressReferenceImagesForImagesEndpoint）
+  const refsForGridRequest = await compressReferenceImagesForImagesEndpoint(referenceImages);
+  const requestBody = buildImagesRequestBody({ model, prompt, aspectRatio, resolution, referenceImages: refsForGridRequest });
 
-  console.log('[GridImageAPI] Submitting to', endpoint);
+  console.log('[GridImageAPI] Submitting to ' + JSON.stringify({
+    endpoint,
+    model,
+    size: requestBody.size,
+    resolution: requestBody.resolution,
+    bodyBytes: describePayload(requestBody),
+  }));
+  const gridRequestStartedAt = Date.now();
 
   const data = await retryOperation(async () => {
     // 每次重试动态取当前 key（利用 keyManager rotate 后的新 key）
     const currentApiKey = keyManager?.getCurrentKey?.() || apiKey;
     if (signal?.aborted) throw new Error('用户已取消');
-    const response = await fetch(endpoint, {
+    const response = await fetchWithFallback(endpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -878,7 +1250,7 @@ export async function submitGridImageRequest(params: {
     baseDelay: 3000,
     retryOn429: true,
   });
-  console.log('[GridImageAPI] Response received');
+  console.log(`[GridImageAPI] Response received（用时 ${((Date.now() - gridRequestStartedAt) / 1000).toFixed(1)}s）`);
 
   const extractedImage = extractImageResponseValue(data);
   if (extractedImage) return { imageUrl: extractedImage };
@@ -921,7 +1293,7 @@ export async function submitGridImageRequest(params: {
   if (!imageUrl && taskId) {
     console.log('[GridImageAPI] Got taskId without imageUrl, polling...', taskId);
     const pollUrl = `${rootBase}${imagePaths.poll(taskId)}`;
-    const polledUrl = await pollTaskStatus(taskId, params.keyManager?.getCurrentKey?.() || apiKey, normalizedBase, undefined, pollUrl);
+    const polledUrl = await pollTaskStatus(taskId, params.keyManager?.getCurrentKey?.() || apiKey, normalizedBase, undefined, pollUrl, params.signal);
     return { imageUrl: polledUrl, taskId };
   }
 
@@ -960,7 +1332,7 @@ async function submitViaKlingImages(
 
   const data = await retryOperation(async () => {
     const currentApiKey = keyManager?.getCurrentKey?.() || apiKey;
-    const response = await fetch(`${rootBase}/${nativePath}`, {
+    const response = await fetchWithFallback(`${rootBase}/${nativePath}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${currentApiKey}` },
       body: JSON.stringify(body),
@@ -999,7 +1371,7 @@ async function submitViaKlingImages(
   for (let i = 0; i < maxAttempts; i++) {
     await new Promise(r => setTimeout(r, pollInterval));
     const currentApiKey = keyManager?.getCurrentKey?.() || apiKey;
-    const pollResp = await fetch(pollUrl, {
+    const pollResp = await fetchWithFallback(pollUrl, {
       headers: { 'Authorization': `Bearer ${currentApiKey}` },
     });
     if (!pollResp.ok) continue;
@@ -1060,20 +1432,10 @@ export async function imageUrlToBase64(url: string): Promise<string> {
       return await convertBlobToBase64(blob);
     }
   } catch (error) {
-    console.warn('[ImageGenerator] Direct fetch failed, trying proxy:', error);
+    console.warn('[ImageGenerator] Direct fetch failed:', error);
   }
-  
-  // Fallback: use our API proxy to fetch the image
-  try {
-    const proxyUrl = `/api/proxy-image?url=${encodeURIComponent(url)}`;
-    const response = await fetch(proxyUrl);
-    if (!response.ok) {
-      throw new Error(`Proxy fetch failed: ${response.status}`);
-    }
-    const blob = await response.blob();
-    return await convertBlobToBase64(blob);
-  } catch (error) {
-    console.warn('[ImageGenerator] Proxy fetch also failed:', error);
-    throw error;
-  }
+
+  // 直接请求是唯一路径：Next.js 时代的 /api/proxy-image 路由在本 electron-vite 运行时不存在，
+  // CORS/网络失败在此显式抛出（旧代码里那个兜底请求必然 404，纯死代码）。
+  throw new Error(`Image fetch failed (CORS or network): ${url}`);
 }

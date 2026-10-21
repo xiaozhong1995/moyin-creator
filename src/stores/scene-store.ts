@@ -11,6 +11,7 @@ import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
 import { createSplitStorage } from '@/lib/project-storage';
 import { saveImageToLocal, isElectron } from '@/lib/image-storage';
+import type { SceneViewpointData } from '@/types/script';
 import { useProjectStore } from '@/stores/project-store';
 
 // ==================== Types ====================
@@ -51,7 +52,8 @@ export interface Scene {
   viewpointName?: string;     // 视角名称（如 '餐桌区', '沙发区' 等）
   shotIds?: string[];         // 关联的分镜 ID 列表
   isViewpointVariant?: boolean; // 是否是视角变体
-  
+  scriptSceneId?: string;     // 来源剧本场景 ID（用于从场景库反向定位剧本场景）
+
   // === 专业场景设计字段 ===
   architectureStyle?: string;  // 建筑风格
   colorPalette?: string;       // 色彩基调
@@ -59,6 +61,67 @@ export interface Scene {
   lightingDesign?: string;     // 光影设计
   keyProps?: string[];         // 关键道具
   spatialLayout?: string;      // 空间布局
+
+  /**
+   * 联合图（多视角合在一张画布上的原图）。
+   * 视角子场景就是从它切出来的，所以补跑失败视角时它也是「原图还在不在」的依据。
+   */
+  contactSheetImage?: string;
+  /** 视角列表（父场景专用；每个视角对应一个 isViewpointVariant 子场景） */
+  viewpoints?: SceneViewpointData[];
+
+  /**
+   * 单图模式（场景概念图）最后一次实际发送的英文提示词。
+   * 供右侧详情面板展示「这张图是怎么生成的」，也作为单独重新生成的编辑起点。
+   */
+  lastImagePrompt?: string;
+  /**
+   * 父场景：视角 id → 该视角实际使用的英文提示词。
+   * 逐视角生图/联合图保存时落盘；旧数据没有时按生成规则现场推导。
+   */
+  viewpointPrompts?: Record<string, string>;
+  /** 视角子场景：生成这张图时实际使用的英文提示词（父场景 viewpointPrompts 的副本） */
+  viewpointPrompt?: string;
+  /**
+   * 历史图片版本：每次重新生成覆盖前，把当前图归档到这里（可恢复）。
+   * 保证「重新生成」永远不丢原图。
+   */
+  imageHistory?: Array<{
+    url: string;
+    prompt?: string;
+    at: number;
+  }>;
+
+  /**
+   * 逐视角 2K 生图的结局。
+   * 失败时会退回联合图切割（每格只剩 426×240 这类尺寸），必须持久记下来并在卡片上显示，
+   * 否则用户只会看到"依旧很模糊"，不知道逐视角根本没生效。
+   */
+  hdGeneration?: {
+    /** partial = 部分视角成功、其余仍为切割小图（可用，但需要人工注意） */
+    status: 'ok' | 'partial' | 'failed' | 'skipped';
+    message: string;
+    at: number;
+    /**
+     * 仍停留在切割小图（即逐视角生成失败）的视角 id 列表。
+     * 有了它才可能「只补跑失败的那几张」，而不必重跑整张联合图 + 全部视角
+     * ——那要再花约 19 分钟和 7 张图的额度。旧记录没有这个字段，视为未知。
+     */
+    failedViewpointIds?: string[];
+    /**
+     * 本批实际用的并发数，以及**实测**客户端峰值在飞请求数。
+     * 只记「配置了几」是不够的：必须能看出「到底同时发出去几条」。
+     * 峰值 ≤1 而配置 4，就说明并发根本没生效（曾因偏好写入被丢弃而真实发生过）。
+     */
+    concurrency?: number;
+    peakInFlight?: number;
+    /** 单张平均耗时（毫秒，含排队等待） */
+    avgMs?: number;
+    /** 锚图耗时（0 张参考图）——与视角图（带参考图）对照，判断慢在参考图还是模型 */
+    anchorMs?: number;
+    /** 逐张耗时，事后定位「慢在哪一张」 */
+    timings?: Array<{ name: string; ms: number; refs: number }>;
+  };
 }
 
 export type SceneGenerationStatus = 'idle' | 'generating' | 'completed' | 'error';
@@ -68,6 +131,62 @@ export interface SceneGenerationPrefs {
   contactSheetLayout: '2x2' | '3x3';
   contactSheetAspectRatio: '16:9' | '9:16';
   orthographicAspectRatio: '16:9' | '9:16';
+  /**
+   * 联合图切割后如何产出视角子场景：
+   * - 'per-viewpoint'（默认）：每个视角单独调一次 2K 生图，先出锚图再用它锁一致性。
+   *   分辨率不再被格子数除，代价是 API 调用次数 = 视角数 + 1。
+   * - 'split'：直接用联合图切割小图，仅 1 次调用；但每格分辨率 = 总分辨率 / 格子数，
+   *   九宫格下每格只剩整图面积的 1/9，会明显模糊（历史默认行为）。
+   */
+  viewpointHdMode?: 'split' | 'per-viewpoint';
+  /**
+   * 逐视角生图的并发数（锚图始终先单独出，之后剩下的视角按这个数量并发）。
+   *
+   * 默认 2。**调大不一定更快**：实测某中转站对同一 key 是串行处理的
+   * （6 张 1116 秒 ≈ 单张 186 秒 × 6），此时调大只会让排队更长、更容易撞超时。
+   * 每批跑完都会做一次并发体检并记录实测并行度，据此再决定要不要动这个值。
+   */
+  viewpointConcurrency?: number;
+  /**
+   * 逐视角生图是否附带「构图参考图」（联合图对应格）。
+   *
+   * 默认 true：它能把每个视角的构图锁到原本规划的那一格上。
+   * 但它同时也是一张额外的参考图 —— 实测**带 2 张参考图**的单张耗时约为
+   * **不带参考图的锚图**的 4 倍（锚图约 45 秒 vs 视角约 186 秒），
+   * 所以「关掉它换速度」是一个值得 A/B 一次的选项：跑一批看并发体检给出的单张耗时即可判断。
+   */
+  viewpointUseFramingRefs?: boolean;
+  /**
+   * 逐视角单张的分辨率。
+   *
+   * '2K'（默认，2048x1152）：这才是用户点「逐视角 2K」想要的清晰度。
+   *   实测单张约 65 秒（同端点 1280x720 约 27 秒，像素 2.56 倍）。
+   * '1K'（1280x720）：单张约 27 秒，省时间省额度，适合先试构图再定稿。
+   *
+   * 之所以要留这个开关：把 gpt-image 的上限从 1K 放开到 2K 之后，
+   * 拿到的确实是真 2K，但每张也慢了 2.4 倍 —— 这个取舍必须由用户决定，
+   * 不能替他们默默选掉。
+   */
+  viewpointResolution?: '1K' | '2K';
+}
+
+/**
+ * 偏好对象是否完全一致 —— **逐字段**比较，不能用白名单。
+ *
+ * 历史 bug：这里曾经把 5 个字段逐个写死在 && 链里，于是任何**新加**的偏好
+ * （逐视角并发数、是否带构图参考图）都参与不了「有没有变化」的判断：
+ * 改了之后 unchanged 仍然为 true，整个写入被 `return state` 丢掉。
+ * 表现就是「我把并发调成 4，UI 上高亮也变了，但设置其实没生效，
+ * 而且面板一旦重新同步就悄悄退回 2」——非常难查。
+ */
+function generationPrefsEqual(a: SceneGenerationPrefs, b: SceneGenerationPrefs): boolean {
+  const keys = new Set<string>([...Object.keys(a), ...Object.keys(b)]);
+  const ra = a as unknown as Record<string, unknown>;
+  const rb = b as unknown as Record<string, unknown>;
+  for (const key of keys) {
+    if (ra[key] !== rb[key]) return false;
+  }
+  return true;
 }
 
 interface SceneState {
@@ -126,6 +245,7 @@ const defaultGenerationPrefs: SceneGenerationPrefs = {
   contactSheetLayout: '3x3',
   contactSheetAspectRatio: '16:9',
   orthographicAspectRatio: '16:9',
+  viewpointHdMode: 'per-viewpoint',
 };
 
 const normalizeGenerationPrefs = (
@@ -251,10 +371,25 @@ export const useSceneStore = create<SceneStore>()(
       },
 
       deleteScene: (id) => {
-        set((state) => ({
-          scenes: state.scenes.filter((scene) => scene.id !== id),
-          selectedSceneId: state.selectedSceneId === id ? null : state.selectedSceneId,
-        }));
+        // 级联删除：同时移除所有后代（视角子场景、四视图子场景等），
+        // 避免删除父场景后留下 parentSceneId 指向空值的孤儿数据
+        set((state) => {
+          const toDelete = new Set<string>([id]);
+          let changed = true;
+          while (changed) {
+            changed = false;
+            for (const scene of state.scenes) {
+              if (scene.parentSceneId && toDelete.has(scene.parentSceneId) && !toDelete.has(scene.id)) {
+                toDelete.add(scene.id);
+                changed = true;
+              }
+            }
+          }
+          return {
+            scenes: state.scenes.filter((scene) => !toDelete.has(scene.id)),
+            selectedSceneId: state.selectedSceneId && toDelete.has(state.selectedSceneId) ? null : state.selectedSceneId,
+          };
+        });
       },
 
       moveToFolder: (sceneId, folderId) => {
@@ -352,28 +487,18 @@ export const useSceneStore = create<SceneStore>()(
             ...state.generationPrefs,
             ...prefs,
           };
-          const projectPrefsUnchanged = activeProjectId
-            ? (() => {
-                const currentProjectPrefs = state.generationPrefsByProject[activeProjectId];
-                if (!currentProjectPrefs) return false;
-                return (
-                  currentProjectPrefs.generationMode === nextPrefs.generationMode &&
-                  currentProjectPrefs.contactSheetLayout === nextPrefs.contactSheetLayout &&
-                  currentProjectPrefs.contactSheetAspectRatio === nextPrefs.contactSheetAspectRatio &&
-                  currentProjectPrefs.orthographicAspectRatio === nextPrefs.orthographicAspectRatio
-                );
-              })()
-            : true;
+          const currentProjectPrefs = activeProjectId
+            ? state.generationPrefsByProject[activeProjectId]
+            : undefined;
+          const projectPrefsUnchanged = currentProjectPrefs
+            ? generationPrefsEqual(currentProjectPrefs, nextPrefs)
+            : false;
           const nextPrefsByProject = { ...state.generationPrefsByProject };
           if (activeProjectId) {
             nextPrefsByProject[activeProjectId] = nextPrefs;
           }
           const unchanged =
-            nextPrefs.generationMode === state.generationPrefs.generationMode &&
-            nextPrefs.contactSheetLayout === state.generationPrefs.contactSheetLayout &&
-            nextPrefs.contactSheetAspectRatio === state.generationPrefs.contactSheetAspectRatio &&
-            nextPrefs.orthographicAspectRatio === state.generationPrefs.orthographicAspectRatio &&
-            projectPrefsUnchanged;
+            generationPrefsEqual(nextPrefs, state.generationPrefs) && projectPrefsUnchanged;
           if (unchanged) return state;
           return { generationPrefs: nextPrefs, generationPrefsByProject: nextPrefsByProject };
         });

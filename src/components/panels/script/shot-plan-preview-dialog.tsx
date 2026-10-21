@@ -11,21 +11,33 @@ interface ShotPlanPreviewDialogProps {
   run: ShotPlanningRun | null;
   existingShotCount: number;
   onOpenChange: (open: boolean) => void;
-  onApprove: (note: string) => Promise<void>;
+  /** qualityOverride=true 表示用户已明确确认「跳过质量检查强制应用」 */
+  onApprove: (note: string, qualityOverride?: boolean) => Promise<void>;
 }
 
 export function ShotPlanPreviewDialog({ open, run, existingShotCount, onOpenChange, onApprove }: ShotPlanPreviewDialogProps) {
   const [note, setNote] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [overrideAcknowledged, setOverrideAcknowledged] = useState(false);
   if (!run) return null;
 
   const currentShots = run.previewShots;
   const totalDuration = currentShots.reduce((total, shot) => total + (shot.duration || 0), 0);
-  const approve = async () => {
+  const errorIssues = (run.review?.issues || []).filter(issue => issue.severity === 'error');
+  const blockedShotCount = new Set(errorIssues.map(issue => issue.plannedShotId).filter(Boolean)).size;
+  const qualityPassed = Boolean(run.canApply && run.review?.passed);
+  // 草案模式（用户在面板上选了「AI 草案」）＝ 规划前就已知情，不需要再勾一次确认
+  const draftMode = run.draftMode === true;
+  const needsOverride = !qualityPassed && !draftMode;
+  // 质量未通过时，必须由用户显式勾选确认才解锁写入 —— 但至少要留出这条出口，
+  // 否则整轮规划既无法落地、也无从修正。
+  const canSubmit = needsOverride ? (!submitting && overrideAcknowledged) : !submitting;
+  const approve = async (qualityOverride: boolean) => {
     setSubmitting(true);
     try {
-      await onApprove(note.trim());
+      await onApprove(note.trim(), qualityOverride);
       setNote('');
+      setOverrideAcknowledged(false);
     } finally {
       setSubmitting(false);
     }
@@ -84,9 +96,44 @@ export function ShotPlanPreviewDialog({ open, run, existingShotCount, onOpenChan
           </div>
         </ScrollArea>
         <Textarea value={note} onChange={event => setNote(event.target.value)} maxLength={500} placeholder="审批备注（可选）" className="min-h-[56px] text-sm" />
+        {!qualityPassed && (
+          draftMode ? (
+            <div className="space-y-1 border border-amber-500/60 bg-amber-500/5 p-3 text-xs">
+              <p className="font-medium text-amber-600">
+                草案模式：已按你的选择跳过质量门禁（{errorIssues.length} 项 error，仅供知悉）。
+              </p>
+              <p className="text-muted-foreground">直接应用可能产生时间线不连续、缺尾帧提示词等问题，可在应用后逐条修改。</p>
+            </div>
+          ) : (
+            <div className="space-y-2 border border-destructive/60 bg-destructive/5 p-3 text-xs">
+              <p className="font-medium text-destructive">
+                有 {blockedShotCount} / {currentShots.length} 个镜头未通过质量检查（共 {errorIssues.length} 项 error）。
+              </p>
+              <p className="text-muted-foreground">
+                写入后其余镜头可正常使用，未通过的镜头会在分镜列表里标为「待修订」，可逐条人工修改 —— 不需要重跑整集。
+              </p>
+              <label className="flex cursor-pointer items-start gap-2">
+                <input
+                  type="checkbox"
+                  className="mt-0.5"
+                  checked={overrideAcknowledged}
+                  onChange={event => setOverrideAcknowledged(event.target.checked)}
+                />
+                <span>我已查看上述问题，确认写入（未通过的镜头标为待修订）</span>
+              </label>
+            </div>
+          )
+        )}
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)} disabled={submitting}>保留预览</Button>
-          <Button onClick={() => void approve()} disabled={!run.canApply || submitting}><Check className="h-4 w-4" />确认并替换本集分镜</Button>
+          <Button
+            onClick={() => void approve(needsOverride)}
+            disabled={!canSubmit}
+            variant={needsOverride ? 'destructive' : 'default'}
+          >
+            <Check className="h-4 w-4" />
+            {needsOverride ? `确认并替换本集分镜（${blockedShotCount} 个待修订）` : '确认并替换本集分镜'}
+          </Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

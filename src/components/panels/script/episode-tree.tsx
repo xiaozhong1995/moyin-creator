@@ -42,6 +42,7 @@ import {
   Clapperboard,
   Play,
   Timer,
+  Images,
 } from "lucide-react";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import type { TrailerDuration, TrailerConfig } from "@/stores/director-store";
@@ -138,6 +139,8 @@ interface EpisodeTreeProps {
   onCalibrateScenes?: () => void;  // 全局校准所有场景
   onCalibrateEpisodeScenes?: (episodeIndex: number) => void;  // 校准单集场景
   sceneCalibrationStatus?: 'idle' | 'calibrating' | 'completed' | 'error';
+  // 按集批量生成场景背景（联合图→切割→子场景）
+  onGenerateEpisodeSceneBackgrounds?: (episodeId: string) => void;
   // 预告片相关
   trailerConfig?: TrailerConfig | null;
   onGenerateTrailer?: (duration: TrailerDuration) => void;
@@ -194,6 +197,8 @@ export function EpisodeTree({
   onCalibrateScenes,
   onCalibrateEpisodeScenes,
   sceneCalibrationStatus,
+  // 按集批量生成场景背景
+  onGenerateEpisodeSceneBackgrounds,
   // 预告片相关
   trailerConfig,
   onGenerateTrailer,
@@ -957,6 +962,21 @@ export function EpisodeTree({
                           )}
                         </DropdownMenuItem>
                       )}
+                      {onGenerateEpisodeSceneBackgrounds && (
+                        <DropdownMenuItem
+                          onClick={() => {
+                            const count = (episode.sceneIds || []).length;
+                            const hint = count > 0
+                              ? `将为第 ${episode.index} 集的 ${count} 个场景排队生成场景背景（联合图 → 切割 → 子场景），在场景面板自动串行执行，每张联合图消耗一次生图 API。继续？`
+                              : `第 ${episode.index} 集还没有场景条目，将尝试从剧本内容重新解析恢复。继续？`;
+                            if (confirm(hint)) {
+                              onGenerateEpisodeSceneBackgrounds(episode.id);
+                            }
+                          }}
+                        >
+                          <Images className="h-3 w-3 mr-2" />生成本集场景背景
+                        </DropdownMenuItem>
+                      )}
                       <DropdownMenuItem onClick={() => handleAddScene(episode.id)}>
                         <Plus className="h-3 w-3 mr-2" />新建场景
                       </DropdownMenuItem>
@@ -1056,22 +1076,54 @@ export function EpisodeTree({
                                     return status === "completed";
                                   return status !== "completed";
                                 })
-                                .map((shot) => (
+                                .map((shot) => {
+                                  // 列表行只显示「景别 - 动作前 20 字」时，AI 规划出来的画面/视频提示词
+                                  // 和时间片段在列表上完全不可见，看起来就像落库后变简陋了。
+                                  // 这里优先展示最贴近视频生成的文本，并把时间片段数量标出来。
+                                  const promptPreview =
+                                    shot.videoPromptZh ||
+                                    shot.visualDescription ||
+                                    shot.imagePromptZh ||
+                                    shot.actionSummary ||
+                                    "";
+                                  return (
                                   <div key={shot.id} className="flex items-center group">
                                     <button
                                       onClick={() => onSelectItem(shot.id, "shot")}
+                                      title={[promptPreview, shot.startState || shot.endState ? `起止：${shot.startState || '—'} → ${shot.endState || '—'}` : ""].filter(Boolean).join("\n")}
                                       className={cn(
-                                        "flex-1 flex items-center gap-2 px-2 py-1 rounded hover:bg-muted text-left",
+                                        "flex-1 flex items-start gap-2 px-2 py-1 rounded hover:bg-muted text-left",
                                         selectedItemId === shot.id &&
                                           selectedItemType === "shot" &&
                                           "bg-primary/10"
                                       )}
                                     >
-                                      <span className="text-xs font-mono text-muted-foreground w-5">
+                                      <span className="text-xs font-mono text-muted-foreground w-5 shrink-0 pt-0.5">
                                         {String(shot.index).padStart(2, "0")}
                                       </span>
-                                      <span className="text-xs flex-1 truncate">
-                                        {shot.shotSize || "镜头"} - {shot.actionSummary?.slice(0, 20)}...
+                                      <span className="flex-1 min-w-0">
+                                        <span className="flex items-center gap-1">
+                                          <span className="text-xs truncate">{shot.shotSize || "镜头"}</span>
+                                          {shot.duration ? (
+                                            <span className="shrink-0 text-[10px] text-muted-foreground">{shot.duration}s</span>
+                                          ) : null}
+                                          {shot.promptTimeline?.length ? (
+                                            <span
+                                              className="shrink-0 rounded bg-muted px-1 text-[10px] text-muted-foreground"
+                                              title={shot.promptTimeline.map(phase => `${phase.range || '整段'} ${phase.action}`).join("\n")}
+                                            >
+                                              {shot.promptTimeline.length} 段
+                                            </span>
+                                          ) : null}
+                                          {shot.planning?.reviewStatus === "blocked" ? (
+                                            <span className="shrink-0 rounded border border-destructive/60 px-1 text-[10px] text-destructive" title={(shot.planning.reviewIssues || []).map(issue => issue.message).join("\n") || "AI 质检判定该镜头存在 error 级问题"}>
+                                              待修订
+                                            </span>
+                                          ) : null}
+                                        </span>
+                                        <span className="block text-[11px] text-muted-foreground truncate">
+                                          {promptPreview || "（无提示词，可重新规划或手动填写）"}
+                                        </span>
                                       </span>
                                       <StatusIcon
                                         status={getShotCompletionStatus(shot)}
@@ -1089,7 +1141,8 @@ export function EpisodeTree({
                                       <Trash2 className="h-3 w-3" />
                                     </Button>
                                   </div>
-                                ))}
+                                  );
+                                })}
                             </div>
                           )}
                         </div>

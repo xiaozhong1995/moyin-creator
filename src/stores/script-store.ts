@@ -1,11 +1,11 @@
-﻿// Copyright (c) 2025 hotflow2024
+// Copyright (c) 2025 hotflow2024
 // Licensed under AGPL-3.0-or-later. See LICENSE for details.
 // Commercial licensing available. See COMMERCIAL_LICENSE.md.
 import { create } from "zustand";
 import { persist, createJSONStorage } from "zustand/middleware";
 import { createProjectScopedStorage } from "@/lib/project-storage";
 import type { ScriptData, Shot, Episode, ScriptScene, ScriptCharacter, EpisodeRawScript, ProjectBackground, PromptLanguage, CalibrationStrictness, FilteredCharacterRecord, SeriesMeta } from "@/types/script";
-import { repairEpisodeSceneAssignments } from "@/lib/script/scene-episode-assignment";
+import { repairEpisodeSceneAssignments, repairEpisodeSceneAssignmentsWithRemap } from "@/lib/script/scene-episode-assignment";
 
 export type ParseStatus = "idle" | "parsing" | "ready" | "error";
 export type ShotListStatus = "idle" | "generating" | "ready" | "error";
@@ -389,17 +389,33 @@ export const useScriptStore = create<ScriptStore>()(
 
       setScriptData: (projectId, data) => {
         get().ensureProject(projectId);
-        const normalizedData = data ? repairEpisodeSceneAssignments(data) : data;
-        set((state) => ({
-          projects: {
-            ...state.projects,
-            [projectId]: {
-              ...state.projects[projectId],
-              scriptData: normalizedData,
-              updatedAt: Date.now(),
+        const normalized = data
+          ? repairEpisodeSceneAssignmentsWithRemap(data)
+          : { data, sceneIdRemap: new Map<string, string>() };
+        const normalizedData = normalized.data;
+        const sceneIdRemap = normalized.sceneIdRemap;
+        set((state) => {
+          const project = state.projects[projectId];
+          // scene id 改名后必须同步分镜的 sceneRefId，否则分镜会静默挂到别的场景上，
+          // 场景删除时的清理判断也会错删/漏删。
+          const nextShots = sceneIdRemap.size > 0 && project?.shots?.length
+            ? project.shots.map(shot => {
+                const nextRef = sceneIdRemap.get(String(shot.sceneRefId));
+                return nextRef ? { ...shot, sceneRefId: nextRef } : shot;
+              })
+            : project?.shots;
+          return {
+            projects: {
+              ...state.projects,
+              [projectId]: {
+                ...project,
+                scriptData: normalizedData,
+                shots: nextShots,
+                updatedAt: Date.now(),
+              },
             },
-          },
-        }));
+          };
+        });
       },
 
       setParseStatus: (projectId, status, error) => {
@@ -434,12 +450,22 @@ export const useScriptStore = create<ScriptStore>()(
       replaceEpisodeShots: (projectId, episodeId, expectedUpdatedAt, shots) => {
         const project = get().projects[projectId];
         if (!project || project.updatedAt !== expectedUpdatedAt) return false;
+        // 双重命中清理：历史数据里解析路径产出的 Shot 没有 episodeId，
+        // 只按 episodeId 过滤会让旧分镜残留（undefined !== 'ep_1' 恒真）。
+        // 因此同时用「本集场景 sceneRefId」兜底，旧数据也能被正确替换。
+        const episodeSceneIds = new Set(
+          (project.scriptData?.episodes.find(episode => episode.id === episodeId)?.sceneIds || [])
+            .map(String)
+        );
+        const belongsToEpisode = (shot: { episodeId?: string; sceneRefId?: string }) =>
+          shot.episodeId === episodeId
+          || (episodeSceneIds.size > 0 && episodeSceneIds.has(String(shot.sceneRefId)));
         set((state) => ({
           projects: {
             ...state.projects,
             [projectId]: {
               ...state.projects[projectId],
-              shots: [...state.projects[projectId].shots.filter(shot => shot.episodeId !== episodeId), ...shots],
+              shots: [...state.projects[projectId].shots.filter(shot => !belongsToEpisode(shot)), ...shots],
               updatedAt: Date.now(),
             },
           },

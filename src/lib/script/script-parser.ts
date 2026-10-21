@@ -626,6 +626,20 @@ export async function generateShotList(
 
   const lang = options.language || scriptData.language || '中文';
   const allShots: Shot[] = [];
+
+  /**
+   * 反查分镜所属集。
+   * 历史缺陷：解析路径产出的 Shot 完全没有 episodeId，而「按集替换分镜」只按
+   * episodeId 过滤，导致 re-parse / AI 分镜应用后新旧分镜并存且无法自愈。
+   */
+  const episodeIdBySceneId = new Map<string, string>();
+  for (const episode of scriptData.episodes || []) {
+    for (const sceneId of episode.sceneIds || []) {
+      episodeIdBySceneId.set(String(sceneId), episode.id);
+    }
+  }
+  const resolveEpisodeId = (sceneRefId: string): string | undefined =>
+    episodeIdBySceneId.get(String(sceneRefId));
   
   // 计算每个场景应该生成的分镜数
   const totalScenes = scriptData.scenes.length;
@@ -755,6 +769,8 @@ ${scriptData.characters.map(c => `- ${c.name}: ${c.personality || ''} ${c.appear
           id: `shot_${sceneIndex}_${sceneShots.length}`,
           index: sceneShots.length + 1,
           sceneRefId: String(scene.id),
+          // 必须带上所属集：否则「按集替换分镜」永远删不掉这些镜头
+          episodeId: resolveEpisodeId(String(scene.id)),
           actionSummary: s.actionSummary || '',
           visualDescription: s.visualDescription || '',
           cameraMovement: s.cameraMovement,
@@ -817,10 +833,11 @@ ${scriptData.characters.map(c => `- ${c.name}: ${c.personality || ''} ${c.appear
     }
   }
 
-  // Re-index shots to be sequential
+  // 只重排 index，保留 push 时分配的稳定 id。
+  // 旧实现把 id 改成 `shot-${idx+1}`：一来流式阶段按下标编号、并发返回顺序不定，
+  // 同一镜头前后 id 会不一致；二来这些 id 每次重新生成都被复用，旧状态会"粘"到新镜头上。
   let finalShots = allShots.map((s, idx) => ({
     ...s,
-    id: `shot-${idx + 1}`,
     index: idx + 1,
   }));
 
@@ -847,10 +864,9 @@ ${scriptData.characters.map(c => `- ${c.name}: ${c.personality || ''} ${c.appear
       selectedShots.push(...sceneShots.slice(0, shotsNeededPerScene));
     }
 
-    // 截取到目标数量并重新编号
+    // 截取到目标数量并重排 index（id 保持稳定，不重新生成）
     finalShots = selectedShots.slice(0, targetShotCount).map((s, idx) => ({
       ...s,
-      id: `shot-${idx + 1}`,
       index: idx + 1,
     }));
   }

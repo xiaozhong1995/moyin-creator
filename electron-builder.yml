@@ -21,6 +21,10 @@ extraResources:
     to: skill-templates
     filter:
       - "**/*.md"
+  - from: resources/monoform
+    to: monoform
+    filter:
+      - "**/*"
 
 asar: true
 asarUnpack:

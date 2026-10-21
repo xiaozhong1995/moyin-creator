@@ -21,6 +21,7 @@ import { SClassView } from "@/components/panels/sclass";
 import { CharactersView } from "@/components/panels/characters";
 import { ScenesView } from "@/components/panels/scenes";
 import { FreedomView } from "@/components/panels/freedom";
+import { H3StudioView } from "@/components/panels/h3";
 import { MediaView } from "@/components/panels/media";
 import { SettingsPanel } from "@/components/panels/SettingsPanel";
 import { ExportView } from "@/components/panels/export";
@@ -44,7 +45,7 @@ export function Layout() {
 
   // Full-screen views (no resizable panels)
   // 这些板块有自己的多栏布局，不需要全局的预览和属性面板
-  const fullScreenTabs = ["export", "settings", "overview", "script", "characters", "scenes", "freedom", "assets"];
+  const fullScreenTabs = ["export", "settings", "overview", "script", "characters", "scenes", "freedom", "assets", "h3studio"];
   if (fullScreenTabs.includes(activeTab)) {
     return (
       <div className="h-full flex bg-background">
@@ -58,6 +59,7 @@ export function Layout() {
           {activeTab === "characters" && <CharactersView />}
           {activeTab === "scenes" && <ScenesView />}
           {activeTab === "freedom" && <FreedomView />}
+          {activeTab === "h3studio" && <H3StudioView />}
           {activeTab === "assets" && <AssetsView />}
         </div>
       </div>

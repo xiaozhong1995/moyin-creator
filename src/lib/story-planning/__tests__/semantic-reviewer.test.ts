@@ -72,10 +72,94 @@ describe('semantic prompt review', () => {
 
     expect(review.issues.map(issue => issue.code)).toContain('VIDEO_PROMPT_DELIVERED_MOTION_INSUFFICIENT');
     expect(review.passed).toBe(false);
-    expect(String(vi.mocked(callFeatureAPI).mock.calls[0]?.[1])).toContain('实际交付给视频模型');
+    expect(String(vi.mocked(callFeatureAPI).mock.calls[0]?.[1])).toContain('B. 视频');
     expect(String(vi.mocked(callFeatureAPI).mock.calls[0]?.[2])).toContain(prompts.bundles[0].videoPromptZh);
     expect(String(vi.mocked(callFeatureAPI).mock.calls[0]?.[2])).not.toContain('promptSections');
     expect(String(vi.mocked(callFeatureAPI).mock.calls[0]?.[2])).not.toContain('promptQuality');
+    expect(String(vi.mocked(callFeatureAPI).mock.calls[0]?.[2])).toContain('sequenceReview');
+    expect(String(vi.mocked(callFeatureAPI).mock.calls[0]?.[2])).toContain('shotPurpose');
+    expect(String(vi.mocked(callFeatureAPI).mock.calls[0]?.[1])).toContain('VIDEO_PROMPT_DELIVERED_REDUNDANT_SHOT');
+    // 首帧提示词同属成片输入，必须一并送审
+    expect(String(vi.mocked(callFeatureAPI).mock.calls[0]?.[1])).toContain('IMAGE_PROMPT_DELIVERED_');
+    expect(String(vi.mocked(callFeatureAPI).mock.calls[0]?.[2])).toContain(prompts.bundles[0].imagePromptZh);
+  });
+
+  it('sends end-frame prompts, endState and the needsEndFrame flag to the semantic review', async () => {
+    // 回归：尾帧提示词此前根本没有进入质检输入，模型看不到它，
+    // 于是"尾帧是否体现了 endState、是不是首帧的同义改写"永远判不出来。
+    const endFramePrompts = {
+      bundles: [{
+        ...prompts.bundles[0],
+        endFramePromptZh: '中近景，甲停在门前，双手垂在身侧。顶灯暖黄柔光，右侧墙面落入阴影。',
+        endFramePrompt: 'Medium close-up; Jia stops at the doorway, arms at his sides, warm ceiling light with the right wall in shadow.',
+      }],
+    };
+    const endFrameShots = {
+      totalDuration: 12,
+      shots: [{ ...shots.shots[0], needsEndFrame: true, endState: '停在门前' }],
+    };
+    vi.mocked(callFeatureAPI).mockResolvedValue(JSON.stringify({
+      meta: metadata, status: 'validated',
+      data: {
+        passed: false,
+        score: 60,
+        issues: [{
+          code: 'END_FRAME_PROMPT_DELIVERED_STATE_MISMATCH', severity: 'error', plannedShotId: 'shot_1',
+          field: 'endFramePromptZh', message: 'endState 是"停在门前"，尾帧却仍写成走动的中间态。',
+        }],
+        autoFixes: [],
+      },
+      warnings: [],
+    }));
+
+    const review = await reviewPromptSemantics({
+      projectId: 'project_1', shots: endFrameShots as never, prompts: endFramePrompts as never, metadata,
+    });
+
+    const systemPrompt = String(vi.mocked(callFeatureAPI).mock.calls[0]?.[1]);
+    const userPrompt = String(vi.mocked(callFeatureAPI).mock.calls[0]?.[2]);
+    expect(systemPrompt).toContain('C. 尾帧');
+    expect(systemPrompt).toContain('END_FRAME_PROMPT_DELIVERED_');
+    // 尾帧提示词、endState、needsEndFrame 都必须进入输入
+    expect(userPrompt).toContain(endFramePrompts.bundles[0].endFramePromptZh);
+    expect(userPrompt).toContain(endFramePrompts.bundles[0].endFramePrompt);
+    expect(userPrompt).toContain('"needsEndFrame":true');
+    expect(userPrompt).toContain('停在门前');
+    expect(review.issues[0].code).toBe('END_FRAME_PROMPT_DELIVERED_STATE_MISMATCH');
+    expect(review.passed).toBe(false);
+  });
+
+  it('accepts run-level issues that cannot be attributed to a single shot', async () => {
+    // 回归护栏：schema 曾强制每个 issue 必填 plannedShotId，模型一旦输出一条
+    // 无法定位到镜头的观察，整轮规划就会因 Zod 校验失败而作废。
+    vi.mocked(callFeatureAPI).mockResolvedValue(JSON.stringify({
+      meta: metadata, status: 'validated',
+      data: {
+        passed: true, score: 90,
+        issues: [{ code: 'IMAGE_PROMPT_DELIVERED_GLOBAL_TENDENCY', severity: 'warning', message: '多镜首帧光线描述偏同质化' }],
+        autoFixes: [],
+      },
+      warnings: [],
+    }));
+
+    const review = await reviewPromptSemantics({ projectId: 'project_1', shots, prompts, metadata });
+    expect(review.issues[0].code).toBe('IMAGE_PROMPT_DELIVERED_GLOBAL_TENDENCY');
+    expect(review.issues[0].plannedShotId).toBeUndefined();
+  });
+
+  it('still rejects an invented shot id', async () => {
+    const invalid = JSON.stringify({
+      meta: metadata, status: 'validated',
+      data: {
+        passed: false, score: 50,
+        issues: [{ code: 'VIDEO_PROMPT_DELIVERED_X', severity: 'error', plannedShotId: 'shot_not_in_plan', field: 'videoPrompt', message: 'x' }],
+        autoFixes: [],
+      },
+      warnings: [],
+    });
+    vi.mocked(callFeatureAPI).mockResolvedValueOnce(invalid).mockResolvedValueOnce(invalid);
+    await expect(reviewPromptSemantics({ projectId: 'project_1', shots, prompts, metadata }))
+      .rejects.toThrow('AI 规划结果格式无效');
   });
 
   it('fails only after a repaired semantic response remains outside review scope', async () => {
@@ -129,7 +213,7 @@ describe('semantic prompt review', () => {
     await expect(reviewPromptSemantics({ projectId: 'project_1', shots, prompts, metadata }))
       .resolves.toMatchObject({ passed: false, issues: [{ plannedShotId: 'shot_1' }] });
     expect(vi.mocked(callFeatureAPI)).toHaveBeenCalledTimes(2);
-    expect(String(vi.mocked(callFeatureAPI).mock.calls[1]?.[1])).toContain('实际交付给视频模型');
+    expect(String(vi.mocked(callFeatureAPI).mock.calls[1]?.[1])).toContain('B. 视频');
     expect(String(vi.mocked(callFeatureAPI).mock.calls[1]?.[2])).toContain(prompts.bundles[0].videoPromptZh);
     expect(String(vi.mocked(callFeatureAPI).mock.calls[1]?.[2])).toContain('shot_1');
   });

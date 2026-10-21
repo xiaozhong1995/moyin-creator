@@ -90,6 +90,9 @@ export function classifyModelByName(modelName: string): ModelCapability[] {
     'dall-e', 'dalle', 'flux', 'midjourney', 'niji', 'imagen', 'cogview',
     'gpt-image', 'ideogram', 'sd3', 'stable-diffusion', 'sdxl',
     'playground', 'recraft', 'kolors', 'seedream',
+    // Nano Banana 系列：gemini-nano-banana-2.x / nano-banana-2 / fal-ai/nano-banana 等，
+    // 名字里没有 "image"，但都是图片生成模型（与 resolveImageApiFormat 的 banana 分支保持一致）
+    'banana',
   ];
   if (imageGenPatterns.some(p => name.includes(p))) return ['image_generation'];
   // "xxx-image-preview" 类（如 gemini-3-pro-image-preview）
@@ -179,7 +182,11 @@ export function resolveImageApiFormat(endpointTypes: string[] | undefined, model
       return 'kling_image';
     }
     // Gemini image models → chat completions 多模态
-    if (name.includes('gemini') && (name.includes('image') || name.includes('imagen'))) {
+    // （Nano Banana 系列叫 gemini-nano-banana-2.x，名字里没有 "image"，
+    //   实测（2026-09-25）走 /v1/chat/completions 22 秒出图；若按名字回落到
+    //   openai_images 会被发到错误的端点直接失败。）
+    if ((name.includes('gemini') && (name.includes('image') || name.includes('imagen')))
+        || name.includes('banana')) {
       return 'openai_chat';
     }
     // GPT image, flux, dall-e, ideogram, sd, recraft → standard images API

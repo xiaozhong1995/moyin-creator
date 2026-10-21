@@ -83,7 +83,7 @@ export function StoryboardPreview({ onBack, onSplitComplete }: StoryboardPreview
         // Persist to local-image:// to survive store serialization (base64 gets stripped)
         const singlePersist = await persistSceneImage(storyboardImage, 1, 'first');
         const singleScene = {
-          id: 1,
+          id: 0,
           sceneName: '',
           sceneLocation: '',
           imageDataUrl: singlePersist.localPath,
@@ -140,8 +140,9 @@ export function StoryboardPreview({ onBack, onSplitComplete }: StoryboardPreview
         resolution: storyboardConfig.resolution === '1K' ? '2K' : storyboardConfig.resolution,
         sceneCount: storyboardConfig.sceneCount,
         options: {
-          filterEmpty: true,
-          threshold: 30,
+          // filterEmpty 必须关闭：旧的「中心近黑 + 90% 均匀」判定会把合法的夜景/暗调
+          // 分镜当成空格删掉，而且删除后按下标重新编号，后续分镜整体错位。
+          filterEmpty: false,
           edgeMarginPercent: 0.03, // 3% edge crop for separator line tolerance
         },
       });
@@ -150,11 +151,22 @@ export function StoryboardPreview({ onBack, onSplitComplete }: StoryboardPreview
         throw new Error("切割结果为空，请检查图片是否正确");
       }
 
+      // 方阵网格的格数可能多于场景数（如 6 场景用 3x3 = 9 格），多出来的格是
+      // 提示词约定的占位灰块。按阅读顺序只取前 sceneCount 格，避免造出多余分镜。
+      const usedCells = splitResults
+        .slice()
+        .sort((a, b) => (a.row - b.row) || (a.col - b.col))
+        .slice(0, storyboardConfig.sceneCount || splitResults.length);
+
+      if (usedCells.length < storyboardConfig.sceneCount) {
+        toast.warning(`画面只切出 ${usedCells.length} 格，少于设定的 ${storyboardConfig.sceneCount} 个场景`);
+      }
+
       // Convert split results to SplitScene format
       // Persist each split image to local-image:// so they survive store serialization
       // (base64 data URLs get stripped by partialize to avoid huge JSON files)
-      const splitScenes = await Promise.all(splitResults.map(async (result: SplitResult, index: number) => {
-        const sceneId = index + 1;
+      const splitScenes = await Promise.all(usedCells.map(async (result: SplitResult, index: number) => {
+        const sceneId = index;
         const persistResult = await persistSceneImage(result.dataUrl, sceneId, 'first', 'shots');
         return {
           id: sceneId,

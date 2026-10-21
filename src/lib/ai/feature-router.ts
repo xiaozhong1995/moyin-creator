@@ -223,6 +223,60 @@ export function getFeatureNotConfiguredMessage(feature: AIFeature): string {
   return `请先在设置中为「${featureName}」功能绑定 API 供应商`;
 }
 
+/**
+ * 场景生图的绑定解析链：先「场景生成」，未绑定才回落「角色生成」。
+ *
+ * 为什么需要这个链：「场景生成」（scene_generation）在设置里一直是可绑定的
+ * （AI_FEATURES 里有它、设置面板也给了入口），但场景生图的历史代码一律直接读
+ * `character_generation`，于是这个绑定改了也没有任何效果 —— 用户把「场景生成」
+ * 指向 gemini-3-pro-image-preview 想拿真 2K，实际发出去的仍然是「角色生成」
+ * 绑定的 gpt-image-2，永远只能拿到 1280x720。这里把它接通，并保留回落到
+ * 「角色生成」的老行为，避免只绑了角色生成的用户突然生不出图。
+ */
+export const SCENE_IMAGE_FEATURE_CHAIN: readonly AIFeature[] = ['scene_generation', 'character_generation'];
+
+/**
+ * 解析场景生图应当使用的供应商绑定。
+ * 返回 null 表示「场景生成」与「角色生成」都没有可用绑定。
+ */
+export function getSceneImageFeatureConfig(): FeatureConfig | null {
+  for (const feature of SCENE_IMAGE_FEATURE_CHAIN) {
+    const config = getFeatureConfig(feature);
+    if (config) {
+      if (feature !== SCENE_IMAGE_FEATURE_CHAIN[0]) {
+        console.log(
+          `[FeatureRouter] 场景生图回落到「${config.featureName}」(${config.model})：「场景生成」未绑定。`
+          + '若想给场景单独指定模型（例如真 2K 的 gemini-3-pro-image-preview），请在设置里绑定「场景生成」。',
+        );
+      }
+      return config;
+    }
+  }
+  console.warn('[FeatureRouter] 场景生图无可用绑定：「场景生成」与「角色生成」均为空');
+  return null;
+}
+
+/** 场景生图未配置时的提示（指出两个入口，避免用户只改了一个） */
+export function getSceneImageNotConfiguredMessage(): string {
+  return '请先在设置中为「场景生成」绑定一个图片模型（未绑定时会回落到「角色生成」）';
+}
+
+/**
+ * 只看一眼场景生图会用哪个模型，**不推进多模型轮询索引**。
+ *
+ * getFeatureConfig 在多模型绑定时每次调用都会把轮询指针往后拨一格，
+ * 拿它来「问一下模型名」会凭空吃掉一个调度位，导致真正发请求时轮到了另一个模型。
+ * 这里只读第一个绑定，供尺寸体检这类旁路判断使用。
+ */
+export function peekSceneImageModel(): string | undefined {
+  const store = useAPIConfigStore.getState();
+  for (const feature of SCENE_IMAGE_FEATURE_CHAIN) {
+    const first = store.getProvidersForFeature(feature)[0];
+    if (first?.model) return first.model;
+  }
+  return undefined;
+}
+
 // ==================== 统一 API 调用入口 ====================
 
 import { callChatAPI } from '@/lib/script/script-parser';

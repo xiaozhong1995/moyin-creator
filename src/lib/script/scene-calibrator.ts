@@ -380,6 +380,13 @@ export async function calibrateScenes(
 - 例如灵堂、葬礼、守灵、遗像、棺材必须保持肃穆/哀伤/压抑，不得写成温馨、欢乐或喜庆。
 - 不得因为对白中出现“笑容”等 incidental 词，改变场景的主要语义。
 
+【纯环境空镜硬约束（极重要）】
+场景概念图是“可复用的环境参考”，将与其他角色参考图分开使用，因此视觉提示词中**绝不允许出现人物**：
+- 禁止出现任何角色名（如剧本中的主角/配角名字）、任何人物描写（外貌、服装、年龄、动作、姿态）。
+- 原始场景内容中的“某某拖着行李箱走进来”等人物动作，只能转写为环境痕迹（如“路口放着一枚被遗忘的行李箱”“地上有新鲜脚印”），不得写出人物本身。
+- 允许保留有人类活动痕迹的道具与氛围（烛光、白布、餐桌摆设），但画面中必须空无一人。
+- visualPromptZh 和 visualPromptEn 都必须遵守此约束。
+
 请以JSON格式返回分析结果。`;
 
   // 共享的背景上下文
@@ -430,7 +437,7 @@ ${sceneList}
 2. 必须返回 name、location、atmosphere、architectureStyle、lightingDesign、colorPalette、keyProps、spatialLayout、eraDetails、visualPromptZh、visualPromptEn
 3. atmosphere 必须服从语义锚点和禁止氛围约束
 4. keyProps 必须从原始场景内容和动作描写中提取
-5. visualPromptZh 必须是100-180字的空间化中文视觉描述；visualPromptEn 必须是50-80词的英文生图提示词
+5. visualPromptZh 必须是100-180字的空间化中文视觉描述；visualPromptEn 必须是50-80词的英文生图提示词。两者都必须是纯环境空镜：不得包含任何人物、角色名、人物外貌或人物动作；原文中的人物动作只能转写为环境痕迹（遗留物品、脚印、摆设等）
 6. 合并建议放在 mergeRecords
 
 请返回JSON格式：
@@ -448,8 +455,8 @@ ${sceneList}
       "spatialLayout": "空间布局",
       "eraDetails": "时代特征",
       "atmosphere": "氛围",
-      "visualPromptZh": "包含空间结构、材质、光线、色彩和构图的详细中文视觉描述",
-      "visualPromptEn": "Detailed English scene prompt with setting, architecture, lighting, props, mood and composition"
+      "visualPromptZh": "包含空间结构、材质、光线、色彩和构图的详细中文视觉描述，纯环境空镜，不出现任何人物",
+      "visualPromptEn": "Detailed English scene prompt with setting, architecture, lighting, props, mood and composition. Environment only — no people, no characters"
     }
   ],
   "mergeRecords": [],

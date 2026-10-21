@@ -40,7 +40,7 @@ import {
   DialogTitle,
   DialogFooter,
 } from "@/components/ui/dialog";
-import { 
+import {
   FolderPlus,
   Folder,
   ChevronRight,
@@ -57,11 +57,19 @@ import {
   Search,
   Loader2,
   Eye,
+  Wand2,
+  CheckSquare,
+  Square,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { toast } from "sonner";
 import { useResolvedImageUrl } from "@/hooks/use-resolved-image-url";
 import { ImagePreviewModal } from "@/components/panels/director/media-preview-modal";
+import { regenerateImageHd } from "@/lib/scene/hd-regeneration";
+import { findScriptSceneForLibraryScene } from "@/lib/scene/script-scene-link";
+import { saveImageToLocal } from "@/lib/image-storage";
+import { buildPendingSceneDataFromScriptScene } from "@/lib/script/scene-jump-data";
+import { getStyleTokens, DEFAULT_STYLE_ID } from "@/lib/constants/visual-styles";
 
 type ViewMode = "grid" | "list";
 
@@ -83,11 +91,12 @@ export function SceneGallery({ onSceneSelect, selectedSceneId }: SceneGalleryPro
     moveToFolder,
     getFolderById,
     selectScene,
+    updateScene,
     contactSheetTasks,
   } = useSceneStore();
   const { resourceSharing } = useAppSettingsStore();
   const { activeProjectId } = useProjectStore();
-  const { activeEpisodeIndex } = useMediaPanelStore();
+  const { activeEpisodeIndex, enqueuePendingScenes } = useMediaPanelStore();
   const scriptProject = useActiveScriptProject();
 
   // 集作用域过滤
@@ -104,6 +113,13 @@ export function SceneGallery({ onSceneSelect, selectedSceneId }: SceneGalleryPro
   const [renamingFolder, setRenamingFolder] = useState<SceneFolder | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const [previewImageUrl, setPreviewImageUrl] = useState<string | null>(null);
+
+  // 2K 高清化：勾选子场景批量/单个重生成
+  const [hdSelectMode, setHdSelectMode] = useState(false);
+  const [hdSelectedIds, setHdSelectedIds] = useState<Set<string>>(new Set());
+  const [hdRegenStatus, setHdRegenStatus] = useState<Record<string, 'generating' | 'done' | 'error'>>({});
+  const [hdRegeneratedIds, setHdRegeneratedIds] = useState<Set<string>>(new Set());
+  const [hdRegenProgress, setHdRegenProgress] = useState<{ current: number; total: number } | null>(null);
 
   const visibleFolders = useMemo(() => {
     if (resourceSharing.shareScenes) return folders;
@@ -282,7 +298,144 @@ export function SceneGallery({ onSceneSelect, selectedSceneId }: SceneGalleryPro
     }
   };
 
+  // 单场景重新生成联合图：找到剧本场景 → 清理旧子场景 → 入队由场景面板自动执行
+  const handleRegenerateSceneContactSheet = (scene: Scene) => {
+    const scriptScenes = scriptProject?.scriptData?.scenes || [];
+    // 统一走 script-scene-link（scriptSceneId → 精确名称 → 包含匹配），
+    // 避免各处各写一份、匹配规则漂移
+    const scriptScene = findScriptSceneForLibraryScene(scene, scriptScenes);
+
+    if (!scriptScene || !scriptScene.viewpoints || scriptScene.viewpoints.length === 0) {
+      toast.error('未找到该场景的剧本视角数据，请从剧本面板对该场景执行"去场景库生成背景"');
+      return;
+    }
+
+    const children = childScenesMap.get(scene.id) || [];
+    if (children.length > 0 && !confirm(`场景「${scene.name}」下有 ${children.length} 个子场景，重新生成将先删除它们。继续？`)) {
+      return;
+    }
+    for (const child of children) {
+      deleteScene(child.id);
+    }
+
+    try {
+      const effStyleId = scene.styleId || DEFAULT_STYLE_ID;
+      const episode = scene.linkedEpisodeId
+        ? scriptProject?.scriptData?.episodes.find(ep => ep.id === scene.linkedEpisodeId)
+        : undefined;
+      const item = buildPendingSceneDataFromScriptScene({
+        scene: scriptScene,
+        shots: scriptProject?.shots || [],
+        styleId: effStyleId,
+        styleTokens: getStyleTokens(effStyleId),
+        promptLanguage: scriptProject?.promptLanguage || 'zh',
+        sourceEpisodeIndex: episode?.index,
+        sourceEpisodeId: episode?.id,
+        targetParentSceneId: scene.id,
+      });
+      enqueuePendingScenes([item]);
+      toast.success(`场景「${scene.name}」已排队重新生成联合图（${scriptScene.viewpoints.length} 个视角），生成进度见卡片`);
+    } catch (err) {
+      console.error('[SceneGallery] 重新生成联合图失败:', err);
+      toast.error((err as Error).message);
+    }
+  };
+
+  // 2K 高清化：当前可见、可重生成的视角子场景
+  const hdCandidates = useMemo(() =>
+    currentScenes
+      .map(({ scene }) => scene)
+      .filter(s => s.isViewpointVariant && s.parentSceneId && s.referenceImage),
+    [currentScenes]
+  );
+  const hdBusy = Object.values(hdRegenStatus).some(s => s === 'generating');
+
+  const toggleHdSelect = (sceneId: string) => {
+    setHdSelectedIds(prev => {
+      const next = new Set(prev);
+      if (next.has(sceneId)) next.delete(sceneId);
+      else next.add(sceneId);
+      return next;
+    });
+  };
+
+  const toggleHdSelectMode = () => {
+    setHdSelectMode(prev => !prev);
+    setHdSelectedIds(new Set());
+  };
+
+  /**
+   * 重新生成子场景图片为 2K 高清（以当前图片为参考，保持构图），直接回写子场景
+   */
+  const handleHdRegenerate = async (sceneIds: string[]) => {
+    const targets = sceneIds
+      .map(id => scenes.find(s => s.id === id))
+      .filter((s): s is Scene => !!s && !!s.referenceImage);
+    if (targets.length === 0) return;
+
+    setHdRegenProgress({ current: 0, total: targets.length });
+    let successCount = 0;
+    let failCount = 0;
+
+    for (let i = 0; i < targets.length; i++) {
+      const scene = targets[i];
+      setHdRegenProgress({ current: i + 1, total: targets.length });
+      setHdRegenStatus(prev => ({ ...prev, [scene.id]: 'generating' }));
+      try {
+        // 子场景通常不带场景描述/道具，回退到父场景
+        const parent = scene.parentSceneId ? scenes.find(s => s.id === scene.parentSceneId) : undefined;
+        const newImage = await regenerateImageHd(scene.referenceImage!, {
+          sceneName: scene.name,
+          location: scene.location || parent?.location,
+          sceneDescription: parent?.visualPrompt || parent?.notes,
+          viewpointName: scene.viewpointName,
+          keyProps: scene.keyProps?.length ? scene.keyProps : parent?.keyProps,
+          time: scene.time || parent?.time,
+          atmosphere: scene.atmosphere || parent?.atmosphere,
+          colorPalette: parent?.colorPalette,
+          lightingDesign: parent?.lightingDesign,
+          styleId: scene.styleId || parent?.styleId,
+        });
+        const safeName = (scene.name || 'scene').replace(/[^a-zA-Z0-9\u4e00-\u9fa5]/g, '_');
+        const localPath = await saveImageToLocal(newImage, 'scenes', `${safeName}_2k_${Date.now()}.png`);
+        // 覆盖前把当前图归档到历史图片（可恢复），重生成永远不丢原图
+        const historyEntry = scene.referenceImage
+          ? { url: scene.referenceImage, ...(scene.viewpointPrompt ? { prompt: scene.viewpointPrompt } : {}), at: Date.now() }
+          : null;
+        updateScene(scene.id, {
+          ...(historyEntry ? { imageHistory: [historyEntry, ...(scene.imageHistory || [])] } : {}),
+          referenceImage: localPath,
+        } as any);
+        setHdRegeneratedIds(prev => new Set(prev).add(scene.id));
+        setHdRegenStatus(prev => ({ ...prev, [scene.id]: 'done' }));
+        successCount++;
+      } catch (error) {
+        console.error('[HdRegen] 子场景2K重生成失败:', scene.id, error);
+        setHdRegenStatus(prev => ({ ...prev, [scene.id]: 'error' }));
+        failCount++;
+      }
+      // 串行限速：多项之间稍作间隔
+      if (i < targets.length - 1) {
+        await new Promise(resolve => setTimeout(resolve, 1000));
+      }
+    }
+
+    if (failCount === 0) {
+      toast.success(`已重新生成 ${successCount} 个子场景的 2K 高清图`);
+    } else {
+      toast.warning(`重生成完成：成功 ${successCount} 个，失败 ${failCount} 个`);
+    }
+    setHdRegenProgress(null);
+  };
+
   const handleSceneClick = (scene: Scene) => {
+    // 高清化勾选模式：点击切换勾选，不进入编辑
+    if (hdSelectMode) {
+      if (scene.isViewpointVariant && scene.parentSceneId && scene.referenceImage) {
+        toggleHdSelect(scene.id);
+      }
+      return;
+    }
     if (selectedSceneId === scene.id) {
       selectScene(null);
       onSceneSelect(null);
@@ -354,6 +507,15 @@ export function SceneGallery({ onSceneSelect, selectedSceneId }: SceneGalleryPro
               </Button>
             </div>
           )}
+          <Button
+            variant={hdSelectMode ? "secondary" : "ghost"}
+            size="sm"
+            className="h-8 px-2"
+            title="勾选视角子场景，批量重生成 2K 高清图"
+            onClick={toggleHdSelectMode}
+          >
+            <Wand2 className="h-3.5 w-3.5" />
+          </Button>
           <Button
             variant="outline"
             size="sm"
@@ -456,6 +618,7 @@ export function SceneGallery({ onSceneSelect, selectedSceneId }: SceneGalleryPro
                       moveToFolder(scene.id, folderId);
                       toast.success("场景已移动");
                     }}
+                    onRegenerateContactSheet={depth === 0 ? () => handleRegenerateSceneContactSheet(scene) : undefined}
                   >
                     <SceneCard
                       scene={scene}
@@ -469,6 +632,12 @@ export function SceneGallery({ onSceneSelect, selectedSceneId }: SceneGalleryPro
                       onToggleExpand={() => toggleExpand(scene.id)}
                       onImagePreview={(url) => setPreviewImageUrl(url)}
                       generatingTask={contactSheetTasks[scene.id]}
+                      hdSelectMode={hdSelectMode}
+                      hdEligible={!!(scene.isViewpointVariant && scene.parentSceneId && scene.referenceImage)}
+                      hdSelected={hdSelectedIds.has(scene.id)}
+                      hdRegenStatus={hdRegenStatus[scene.id]}
+                      hdRegenerated={hdRegeneratedIds.has(scene.id)}
+                      onHdRegenerate={() => handleHdRegenerate([scene.id])}
                     />
                   </SceneContextMenu>
                 );
@@ -491,6 +660,51 @@ export function SceneGallery({ onSceneSelect, selectedSceneId }: SceneGalleryPro
           )
         )}
       </ScrollArea>
+
+      {/* 2K 高清化操作条 */}
+      {hdSelectMode && (
+        <div className="border-t p-2 flex items-center gap-2">
+          <span className="text-xs text-muted-foreground flex-1 truncate">
+            勾选视角子场景，以原图为参考重生成 2K 高清图（已选 {hdSelectedIds.size} 个）
+          </span>
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-7 text-xs"
+            disabled={hdCandidates.length === 0}
+            onClick={() =>
+              setHdSelectedIds(
+                hdSelectedIds.size === hdCandidates.length
+                  ? new Set()
+                  : new Set(hdCandidates.map(s => s.id))
+              )
+            }
+          >
+            {hdSelectedIds.size === hdCandidates.length && hdCandidates.length > 0 ? '取消全选' : '全选'}
+          </Button>
+          <Button
+            size="sm"
+            className="h-7 text-xs"
+            disabled={hdSelectedIds.size === 0 || hdBusy}
+            onClick={() => handleHdRegenerate([...hdSelectedIds])}
+          >
+            {hdBusy ? (
+              <>
+                <Loader2 className="h-3 w-3 mr-1 animate-spin" />
+                重生成中{hdRegenProgress ? ` (${hdRegenProgress.current}/${hdRegenProgress.total})` : ''}...
+              </>
+            ) : (
+              <>
+                <Wand2 className="h-3 w-3 mr-1" />
+                重生成 2K ({hdSelectedIds.size})
+              </>
+            )}
+          </Button>
+          <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={toggleHdSelectMode}>
+            取消
+          </Button>
+        </div>
+      )}
 
       {/* Image preview lightbox */}
       {previewImageUrl && (
@@ -561,6 +775,12 @@ function SceneCard({
   onToggleExpand,
   onImagePreview,
   generatingTask,
+  hdSelectMode = false,
+  hdEligible = false,
+  hdSelected = false,
+  hdRegenStatus,
+  hdRegenerated = false,
+  onHdRegenerate,
 }: {
   scene: Scene;
   isSelected: boolean;
@@ -573,6 +793,12 @@ function SceneCard({
   onToggleExpand?: () => void;
   onImagePreview?: (url: string) => void;
   generatingTask?: { status: string; progress: number; message?: string };
+  hdSelectMode?: boolean;                           // 2K 高清化勾选模式
+  hdEligible?: boolean;                             // 是否可勾选重生成（视角子场景且有图）
+  hdSelected?: boolean;                             // 是否已勾选
+  hdRegenStatus?: 'generating' | 'done' | 'error';  // 2K 重生成状态
+  hdRegenerated?: boolean;                          // 是否已完成 2K 重生成
+  onHdRegenerate?: () => void;                      // 单个 2K 重生成
 }) {
   const timeLabel = TIME_PRESETS.find(t => t.id === scene.time)?.label || scene.time;
   const atmosphereLabel = ATMOSPHERE_PRESETS.find(a => a.id === scene.atmosphere)?.label || scene.atmosphere;
@@ -592,6 +818,7 @@ function SceneCard({
           "rounded-md border cursor-pointer transition-all p-2",
           "hover:border-foreground/30",
           isSelected && "border-primary ring-1 ring-primary",
+          hdSelectMode && hdEligible && hdSelected && "border-primary ring-1 ring-primary",
           depth > 0 && "border-dashed border-muted-foreground/50"
         )}
         onClick={onClick}
@@ -627,6 +854,28 @@ function SceneCard({
           ) : (
             <MapPin className="h-8 w-8 text-muted-foreground" />
           )}
+          {/* 逐视角生图结局角标：失败时退回切割小图，必须让用户看得见 */}
+          {!isVariant && scene.hdGeneration && scene.hdGeneration.status !== 'ok' && (
+            <div
+              className={cn(
+                "absolute top-1 left-1 z-10 max-w-[calc(100%-0.5rem)] truncate rounded px-1 py-0.5 text-[8px] font-medium text-white",
+                scene.hdGeneration.status === 'failed' ? "bg-red-500"
+                  : scene.hdGeneration.status === 'partial' ? "bg-amber-500" : "bg-zinc-500"
+              )}
+              title={scene.hdGeneration.message}
+            >
+              {scene.hdGeneration.status === 'failed' ? '⚠ 逐视角失败'
+                : scene.hdGeneration.status === 'partial' ? '⚠ 逐视角部分失败' : '切割模式'}
+            </div>
+          )}
+          {!isVariant && scene.hdGeneration?.status === 'ok' && (
+            <div
+              className="absolute top-1 left-1 z-10 rounded bg-green-600 px-1 py-0.5 text-[8px] font-medium text-white"
+              title={scene.hdGeneration.message}
+            >
+              {scene.hdGeneration.message}
+            </div>
+          )}
           {/* 联合图生成中遮罩 */}
           {generatingTask && generatingTask.status !== 'done' && (
             <div className="absolute inset-0 bg-black/60 flex flex-col items-center justify-center gap-1 z-10">
@@ -645,6 +894,56 @@ function SceneCard({
                 </>
               )}
             </div>
+          )}
+          {/* 2K 重生成中遮罩 */}
+          {hdRegenStatus === 'generating' && (
+            <div className="absolute inset-0 bg-black/60 flex flex-col items-center justify-center gap-1 z-10">
+              <Loader2 className="h-6 w-6 text-white animate-spin" />
+              <span className="text-white text-[10px]">2K 重生成中...</span>
+            </div>
+          )}
+          {/* 勾选框（高清化模式，仅视角子场景） */}
+          {hdSelectMode && hdEligible && (
+            <button
+              className={cn(
+                "absolute top-1 right-1 z-10 rounded p-0.5 bg-black/50 text-white transition-colors hover:bg-black/70",
+                hdSelected && "bg-primary text-primary-foreground"
+              )}
+              title={hdSelected ? "取消选择" : "选择进行 2K 重生成"}
+              onClick={(e) => { e.stopPropagation(); onClick(); }}
+            >
+              {hdSelected ? <CheckSquare className="h-3.5 w-3.5" /> : <Square className="h-3.5 w-3.5" />}
+            </button>
+          )}
+          {/* 2K 重生成状态角标 */}
+          {hdRegenStatus === 'done' && hdRegenerated && (
+            <div className="absolute bottom-1 left-1 z-10 bg-green-500 text-white text-[8px] px-1 py-0.5 rounded font-medium">
+              2K
+            </div>
+          )}
+          {hdRegenStatus === 'error' && (
+            <button
+              className="absolute bottom-1 left-1 z-10 bg-red-500 hover:bg-red-600 text-white text-[8px] px-1 py-0.5 rounded font-medium"
+              title="重生成失败，点击重试"
+              onClick={(e) => { e.stopPropagation(); onHdRegenerate?.(); }}
+            >
+              失败·重试
+            </button>
+          )}
+          {/* 单个 2K 重生成按钮 */}
+          {!hdSelectMode && hdEligible && depth > 0 && (
+            <button
+              className="absolute bottom-1 right-1 z-10 bg-black/60 hover:bg-black/80 text-white rounded p-1 transition-colors disabled:opacity-60"
+              title="重新生成为 2K 高清"
+              disabled={hdRegenStatus === 'generating'}
+              onClick={(e) => { e.stopPropagation(); onHdRegenerate?.(); }}
+            >
+              {hdRegenStatus === 'generating' ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <Wand2 className="h-3 w-3" />
+              )}
+            </button>
           )}
           {/* 子场景标识 */}
           {depth > 0 && (
@@ -722,6 +1021,7 @@ function SceneCard({
         "rounded-md border cursor-pointer transition-all p-2 flex items-center gap-2",
         "hover:border-foreground/30",
         isSelected && "border-primary ring-1 ring-primary",
+        hdSelectMode && hdEligible && hdSelected && "border-primary ring-1 ring-primary",
         depth > 0 && "border-dashed border-muted-foreground/50"
       )}
       onClick={onClick}
@@ -741,6 +1041,20 @@ function SceneCard({
       ) : (
         <div className="w-4" /> // 占位
       )}
+
+      {/* 勾选框（高清化模式） */}
+      {hdSelectMode && hdEligible && (
+        <button
+          className={cn(
+            "rounded p-0.5 text-muted-foreground flex-shrink-0 hover:text-foreground",
+            hdSelected && "text-primary"
+          )}
+          title={hdSelected ? "取消选择" : "选择进行 2K 重生成"}
+          onClick={(e) => { e.stopPropagation(); onClick(); }}
+        >
+          {hdSelected ? <CheckSquare className="h-4 w-4" /> : <Square className="h-4 w-4" />}
+        </button>
+      )}
       
       <div className="w-16 h-10 rounded bg-muted flex items-center justify-center overflow-hidden flex-shrink-0 relative">
         {displayImage ? (
@@ -754,6 +1068,12 @@ function SceneCard({
         )}
         {/* 列表视图生成中遮罩 */}
         {generatingTask && generatingTask.status !== 'done' && generatingTask.status !== 'error' && (
+          <div className="absolute inset-0 bg-black/60 flex items-center justify-center">
+            <Loader2 className="h-4 w-4 text-white animate-spin" />
+          </div>
+        )}
+        {/* 2K 重生成中遮罩 */}
+        {hdRegenStatus === 'generating' && (
           <div className="absolute inset-0 bg-black/60 flex items-center justify-center">
             <Loader2 className="h-4 w-4 text-white animate-spin" />
           </div>
@@ -789,6 +1109,32 @@ function SceneCard({
           </>
         ) : (
           <span className="bg-blue-100 text-blue-700 px-1 py-0.5 rounded">视角</span>
+        )}
+        {hdRegenStatus === 'done' && hdRegenerated && (
+          <span className="bg-green-500 text-white px-1 py-0.5 rounded font-medium">2K</span>
+        )}
+        {hdRegenStatus === 'error' && (
+          <button
+            className="bg-red-500 hover:bg-red-600 text-white px-1 py-0.5 rounded font-medium"
+            title="重生成失败，点击重试"
+            onClick={(e) => { e.stopPropagation(); onHdRegenerate?.(); }}
+          >
+            失败·重试
+          </button>
+        )}
+        {!hdSelectMode && hdEligible && depth > 0 && (
+          <button
+            className="text-muted-foreground hover:text-foreground disabled:opacity-60"
+            title="重新生成为 2K 高清"
+            disabled={hdRegenStatus === 'generating'}
+            onClick={(e) => { e.stopPropagation(); onHdRegenerate?.(); }}
+          >
+            {hdRegenStatus === 'generating' ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Wand2 className="h-3.5 w-3.5" />
+            )}
+          </button>
         )}
       </div>
     </div>
@@ -832,17 +1178,27 @@ function SceneContextMenu({
   folders,
   onDelete,
   onMove,
+  onRegenerateContactSheet,
 }: {
   scene: Scene;
   children: React.ReactNode;
   folders: SceneFolder[];
   onDelete: () => void;
   onMove: (folderId: string | null) => void;
+  /** 重新生成联合图（仅父场景提供） */
+  onRegenerateContactSheet?: () => void;
 }) {
   return (
     <ContextMenu>
       <ContextMenuTrigger>{children}</ContextMenuTrigger>
       <ContextMenuContent>
+        {onRegenerateContactSheet && (
+          <ContextMenuItem onClick={onRegenerateContactSheet}>
+            <Wand2 className="h-4 w-4 mr-2" />
+            重新生成联合图
+          </ContextMenuItem>
+        )}
+        {onRegenerateContactSheet && <ContextMenuSeparator />}
         <ContextMenuSub>
           <ContextMenuSubTrigger>
             <FolderInput className="h-4 w-4 mr-2" />

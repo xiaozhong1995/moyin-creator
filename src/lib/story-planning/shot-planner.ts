@@ -7,6 +7,30 @@ import { ShotPlanSchema, assertNonEmptyPlanningItems, type SceneUnderstanding, t
 import type { PlanningSceneInput } from './types';
 
 const MAX_BEATS_PER_SHOT_REQUEST = 3;
+const DEFAULT_SCENE_SHOT_BUDGET = 8;
+const DEFAULT_MAX_SHOT_DURATION = 15; // schema 硬上限的兜底值；正常由模型在 sceneBudget 自定
+
+/**
+ * 解析本场镜头预算：优先用模型在节拍规划时自定的 shotCountTarget，
+ * 模型没输出时才退回兜底公式（仅防御，不参与正常路径）。
+ */
+export function resolveSceneShotBudget(beatPlan: { sceneBudget?: { shotCountTarget?: number } | null; beats?: unknown[] }): number {
+  const modelTarget = beatPlan.sceneBudget?.shotCountTarget;
+  if (typeof modelTarget === 'number' && Number.isInteger(modelTarget) && modelTarget > 0) {
+    return modelTarget;
+  }
+  const beatCount = Array.isArray(beatPlan.beats) ? beatPlan.beats.length : 0;
+  return Math.min(DEFAULT_SCENE_SHOT_BUDGET, Math.max(4, beatCount + 2));
+}
+
+/** 单镜时长上限：模型自定的 maxShotDuration，缺失时退回兜底值（不阻断）。 */
+export function resolveMaxShotDuration(beatPlan: { sceneBudget?: { maxShotDuration?: number } | null }): number {
+  const modelMax = beatPlan.sceneBudget?.maxShotDuration;
+  if (typeof modelMax === 'number' && Number.isFinite(modelMax) && modelMax > 0 && modelMax <= DEFAULT_MAX_SHOT_DURATION) {
+    return modelMax;
+  }
+  return DEFAULT_MAX_SHOT_DURATION;
+}
 
 export function splitStoryBeatsForShotPlanning<T>(beats: T[], maxBeats = MAX_BEATS_PER_SHOT_REQUEST): T[][] {
   if (!Number.isInteger(maxBeats) || maxBeats < 1) {
@@ -84,6 +108,10 @@ export async function planSceneShots(
   });
 
   const batches = splitStoryBeatsForShotPlanning(beats.data.beats);
+  // 预算来源：模型在节拍规划时自定的 sceneBudget（决策归模型），公式仅兜底。
+  const shotBudget = resolveSceneShotBudget(beats.data);
+  const maxShotDuration = resolveMaxShotDuration(beats.data);
+  const mergePolicy = beats.data.sceneBudget?.mergePolicy;
   const plannedShots: ShotPlan['shots'] = [];
   const rawResponses: string[] = [];
 
@@ -94,10 +122,19 @@ export async function planSceneShots(
       beats: { ...beats.data, beats: batches[batchIndex] },
       previousShots: plannedShots.slice(-2).map(shot => ({
         id: shot.id,
+        action: shot.action,
+        shotPurpose: shot.shotPurpose,
         endState: shot.endState,
         continuity: shot.continuity,
       })),
       batch: { index: batchIndex + 1, total: batches.length },
+      shotBudget: {
+        targetTotal: shotBudget,
+        alreadyPlanned: plannedShots.length,
+        remaining: Math.max(0, shotBudget - plannedShots.length),
+        maxShotDuration,
+        mergePolicy: mergePolicy ?? null,
+      },
     };
     const batchMeta = createArtifactMeta({
       ...meta,
@@ -105,7 +142,7 @@ export async function planSceneShots(
       sourceHash: await canonicalHash(batchPayload),
     });
     const result = await callStructured<ShotPlan>({
-      systemPrompt: `${skill.content}\n本次只处理当前节拍批次，最多生成 3 个镜头；单个镜头严格不超过 15 秒。连续动作如果超过 15 秒，必须按动作阶段拆分成多个镜头，每段都有独立的 action、startState、endState，并通过 previousShotId 串联；不要把每句对白机械拆成镜头。整场最终目标为 6-8 个镜头。\nReturn an ArtifactEnvelope with data matching shot-plan.`,
+      systemPrompt: `${skill.content}\n本次只处理当前节拍批次；批次只是处理上限，不是镜头预算。整场镜头预算由你在节拍规划中自定的 payload.shotBudget.targetTotal 决定，本批最多生成 payload.shotBudget.remaining 镜；单个镜头时长不超过你在节拍规划中自定的 payload.shotBudget.maxShotDuration 秒（你的 mergePolicy：${mergePolicy ?? '未声明'}）。连续动作如果超过单镜上限，必须按动作阶段拆分成多个镜头，每段都有独立的 action、startState、endState，并通过 previousShotId 串联。每镜必须带来新的剧情信息、动作阶段、视角信息或情绪转折；同一连续讲述中的手势和反应优先放在同一镜头，不要逐句拆分。相邻镜头若只是景别变化、重复氛围或重复静态凝视，应合并。预算未用满也不要补造镜头。\nReturn an ArtifactEnvelope with data matching shot-plan.`,
       userPrompt: JSON.stringify({ meta: batchMeta, payload: batchPayload }),
       schema: ShotPlanSchema,
       metadata: batchMeta,

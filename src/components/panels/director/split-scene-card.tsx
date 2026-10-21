@@ -87,6 +87,11 @@ export interface SplitSceneCardProps {
   scene: SplitScene;
   /** 提示词语言设置（来自剧本面板），决定编辑/显示哪个语言字段 */
   promptLanguage?: PromptLanguage;
+  /**
+   * 该分镜在列表中的显示序号（从 0 开始）。
+   * scene.id 是稳定身份、删除后不再重编号，因此编号显示必须由数组下标承担。
+   */
+  index?: number;
   // 三层提示词更新回调
   onUpdateImagePrompt: (id: number, prompt: string, promptZh?: string) => void;
   onUpdateVideoPrompt: (id: number, prompt: string, promptZh?: string) => void;
@@ -130,6 +135,7 @@ export interface SplitSceneCardProps {
 
 export function SplitSceneCard({
   scene,
+  index,
   promptLanguage = 'zh',
   onUpdateImagePrompt,
   onUpdateVideoPrompt,
@@ -173,6 +179,8 @@ export function SplitSceneCard({
   const endFrameInputRef = useRef<HTMLInputElement>(null);
   const firstFrameInputRef = useRef<HTMLInputElement>(null);
   const { setPreviewItem } = usePreviewStore();
+  // 显示序号：优先用列表下标（id 已变为稳定身份、删除后不再重编号）
+  const displayIndex = typeof index === 'number' ? index : scene.id;
 
   // Compute effective display URLs: imageDataUrl → imageHttpUrl fallback
   // (partialize strips data: base64 on save; imageHttpUrl may survive as external URL)
@@ -215,21 +223,21 @@ export function SplitSceneCard({
         // 中文 / 中英文：更新 promptZh，保留 prompt 不变
         onUpdateImagePrompt(scene.id, scene.imagePrompt, editPromptValue);
       }
-      toast.success(`分镜 ${scene.id + 1} 首帧${langLabel}提示词已更新`);
+      toast.success(`分镜 ${displayIndex + 1} 首帧${langLabel}提示词已更新`);
     } else if (editingPrompt === 'video') {
       if (promptLanguage === 'en') {
         onUpdateVideoPrompt(scene.id, editPromptValue, scene.videoPromptZh);
       } else {
         onUpdateVideoPrompt(scene.id, scene.videoPrompt, editPromptValue);
       }
-      toast.success(`分镜 ${scene.id + 1} 视频${langLabel}提示词已更新`);
+      toast.success(`分镜 ${displayIndex + 1} 视频${langLabel}提示词已更新`);
     } else if (editingPrompt === 'endFrame') {
       if (promptLanguage === 'en') {
         onUpdateEndFramePrompt(scene.id, editPromptValue, scene.endFramePromptZh);
       } else {
         onUpdateEndFramePrompt(scene.id, scene.endFramePrompt, editPromptValue);
       }
-      toast.success(`分镜 ${scene.id + 1} 尾帧${langLabel}提示词已更新`);
+      toast.success(`分镜 ${displayIndex + 1} 尾帧${langLabel}提示词已更新`);
     }
     setEditingPrompt('none');
   };
@@ -248,7 +256,7 @@ export function SplitSceneCard({
     reader.onload = (event) => {
       const dataUrl = event.target?.result as string;
       onUploadImage?.(scene.id, dataUrl);
-      toast.success(`分镜 ${scene.id + 1} 首帧已上传`);
+      toast.success(`分镜 ${displayIndex + 1} 首帧已上传`);
     };
     reader.readAsDataURL(file);
     e.target.value = '';
@@ -267,7 +275,7 @@ export function SplitSceneCard({
       if (!scene.needsEndFrame) {
         onUpdateNeedsEndFrame(scene.id, true);
       }
-      toast.success(`分镜 ${scene.id + 1} 尾帧已上传`);
+      toast.success(`分镜 ${displayIndex + 1} 尾帧已上传`);
     };
     reader.readAsDataURL(file);
     e.target.value = '';
@@ -276,13 +284,13 @@ export function SplitSceneCard({
   // 移除尾帧
   const handleRemoveEndFrame = () => {
     onUpdateEndFrame(scene.id, null);
-    toast.success(`分镜 ${scene.id + 1} 尾帧已移除`);
+    toast.success(`分镜 ${displayIndex + 1} 尾帧已移除`);
   };
 
   // 移除首帧
   const handleRemoveImage = () => {
     onRemoveImage?.(scene.id);
-    toast.success(`分镜 ${scene.id + 1} 首帧已移除`);
+    toast.success(`分镜 ${displayIndex + 1} 首帧已移除`);
   };
 
   // 下载图片
@@ -333,7 +341,7 @@ export function SplitSceneCard({
     const dragData = {
       id: scene.videoMediaId || `scene-${scene.id}-video`,
       type: 'video',
-      name: `分镜 ${scene.id + 1} - AI视频`,
+      name: `分镜 ${displayIndex + 1} - AI视频`,
       url: scene.videoUrl,
       thumbnailUrl: scene.imageDataUrl,
       duration: 5,
@@ -344,7 +352,7 @@ export function SplitSceneCard({
     
     const dragImage = document.createElement('div');
     dragImage.className = 'bg-primary text-white px-2 py-1 rounded text-xs';
-    dragImage.textContent = `分镜 ${scene.id + 1} 视频`;
+    dragImage.textContent = `分镜 ${displayIndex + 1} 视频`;
     dragImage.style.position = 'absolute';
     dragImage.style.top = '-1000px';
     document.body.appendChild(dragImage);
@@ -378,7 +386,7 @@ export function SplitSceneCard({
       {/* 分镜编号和控制栏 */}
       <div className="flex items-center justify-between px-3 py-1.5 bg-muted/30 border-b">
         <div className="flex items-center gap-2">
-          <span className="text-sm font-bold text-muted-foreground">分镜 #{scene.id + 1}</span>
+          <span className="text-sm font-bold text-muted-foreground">分镜 #{displayIndex + 1}</span>
           {(scene.sceneName || scene.sceneLocation) && (
             <TooltipProvider>
               <Tooltip>
@@ -413,7 +421,7 @@ export function SplitSceneCard({
             </AlertDialogTrigger>
             <AlertDialogContent>
               <AlertDialogHeader>
-                <AlertDialogTitle>删除分镜 #{scene.id + 1}？</AlertDialogTitle>
+                <AlertDialogTitle>删除分镜 #{displayIndex + 1}？</AlertDialogTitle>
                 <AlertDialogDescription>
                   此操作将删除该分镜的所有内容，无法撤销。
                 </AlertDialogDescription>
@@ -480,7 +488,7 @@ export function SplitSceneCard({
               onClick={() => {
                 setSelectedFrameTarget('start');
                 if (hasImage && resolvedImageUrl) {
-                  setPreviewItem({ type: 'image', url: resolvedImageUrl, name: `分镜 ${scene.id + 1} 首帧` });
+                  setPreviewItem({ type: 'image', url: resolvedImageUrl, name: `分镜 ${displayIndex + 1} 首帧` });
                 } else {
                   firstFrameInputRef.current?.click();
                 }
@@ -490,7 +498,7 @@ export function SplitSceneCard({
                 <>
                   <img
                     src={resolvedImageUrl || ''}
-                    alt={`分镜 ${scene.id + 1} 首帧`}
+                    alt={`分镜 ${displayIndex + 1} 首帧`}
                     className="w-full h-full object-cover"
                     loading="lazy"
                     decoding="async"
@@ -516,7 +524,7 @@ export function SplitSceneCard({
                     </button>
                     <button
                       type="button"
-                      onClick={(e) => { e.stopPropagation(); e.preventDefault(); handleDownloadImage(resolvedImageUrl || scene.imageDataUrl, `分镜${scene.id + 1}_首帧.png`); }}
+                      onClick={(e) => { e.stopPropagation(); e.preventDefault(); handleDownloadImage(resolvedImageUrl || scene.imageDataUrl, `分镜${displayIndex + 1}_首帧.png`); }}
                       className="p-0.5 rounded bg-black/50 text-white hover:bg-blue-600"
                       title="下载首帧"
                     >
@@ -640,7 +648,7 @@ export function SplitSceneCard({
               onClick={() => {
                 setSelectedFrameTarget('end');
                 if (hasEndFrame && resolvedEndFrameUrl) {
-                  setPreviewItem({ type: 'image', url: resolvedEndFrameUrl, name: `分镜 ${scene.id + 1} 尾帧` });
+                  setPreviewItem({ type: 'image', url: resolvedEndFrameUrl, name: `分镜 ${displayIndex + 1} 尾帧` });
                 } else {
                   endFrameInputRef.current?.click();
                 }
@@ -650,7 +658,7 @@ export function SplitSceneCard({
                 <>
                   <img
                     src={resolvedEndFrameUrl || ''}
-                    alt={`分镜 ${scene.id + 1} 尾帧`}
+                    alt={`分镜 ${displayIndex + 1} 尾帧`}
                     className="w-full h-full object-cover"
                     loading="lazy"
                     decoding="async"
@@ -676,7 +684,7 @@ export function SplitSceneCard({
                     </button>
                     <button
                       type="button"
-                      onClick={(e) => { e.stopPropagation(); e.preventDefault(); handleDownloadImage(resolvedEndFrameUrl || scene.endFrameImageUrl!, `分镜${scene.id + 1}_尾帧.png`); }}
+                      onClick={(e) => { e.stopPropagation(); e.preventDefault(); handleDownloadImage(resolvedEndFrameUrl || scene.endFrameImageUrl!, `分镜${displayIndex + 1}_尾帧.png`); }}
                       className="p-0.5 rounded bg-black/50 text-white hover:bg-blue-600"
                       title="下载尾帧"
                     >
@@ -854,7 +862,7 @@ export function SplitSceneCard({
             <div className="flex items-center gap-1">
               <div 
                 className="flex-1 aspect-video max-w-[120px] bg-muted rounded overflow-hidden cursor-pointer relative"
-                onClick={() => setPreviewItem({ type: 'video', url: scene.videoUrl!, name: `分镜 ${scene.id + 1} 视频` })}
+                onClick={() => setPreviewItem({ type: 'video', url: scene.videoUrl!, name: `分镜 ${displayIndex + 1} 视频` })}
                 draggable={!!canDragVideo}
                 onDragStart={handleVideoDragStart}
               >
@@ -1095,6 +1103,20 @@ export function SplitSceneCard({
                   </div>
                 )}
               </div>
+              {/* 动作时间线段：来自分镜规划的分段结构，导入后曾经整段丢失 */}
+              {scene.promptTimeline?.length ? (
+                <div className="mt-1.5 space-y-0.5 rounded border border-green-500/20 bg-green-500/5 p-1.5">
+                  <div className="text-[10px] font-medium text-green-600 dark:text-green-400">
+                    动作时间线（{scene.promptTimeline.length} 段）
+                  </div>
+                  {scene.promptTimeline.map((phase, index) => (
+                    <div key={`${phase.range}-${index}`} className="flex gap-1.5 text-[10px]">
+                      <span className="shrink-0 font-mono text-muted-foreground">{phase.range || '整段'}</span>
+                      <span className="flex-1">{phase.action}</span>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
             </div>
           ) : (
             /* 折叠摘要视图：彩色图标标签 + 内容预览 */
@@ -1135,6 +1157,11 @@ export function SplitSceneCard({
                     <span className="ml-1 text-purple-500/50">[{SPECIAL_TECHNIQUE_PRESETS.find(p => p.id === scene.specialTechnique)?.label || scene.specialTechnique}]</span>
                   )}
                   {scene.duration && <span className="ml-1 text-green-500/50">{scene.duration}s</span>}
+                  {scene.promptTimeline?.length ? (
+                    <span className="ml-1 text-green-500/50" title={scene.promptTimeline.map(phase => `${phase.range || '整段'} ${phase.action}`).join("\n")}>
+                      [{scene.promptTimeline.length} 段]
+                    </span>
+                  ) : null}
                 </span>
               </p>
             </div>

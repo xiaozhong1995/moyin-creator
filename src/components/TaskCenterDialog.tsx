@@ -44,16 +44,18 @@ export function TaskCenterDialog() {
     setOpen(false);
   };
 
-  const handleApprovePreview = async (note: string) => {
+  const handleApprovePreview = async (note: string, qualityOverride = false) => {
     if (!previewRun || !projectId) return;
     try {
-      const applied = applyEpisodeShotPlan(projectId, previewRun.runId, {
+      const applied = await applyEpisodeShotPlan(projectId, previewRun.runId, {
         runId: previewRun.runId,
         approvedBy: 'user',
         approvedAt: Date.now(),
         projectVersion: previewRun.projectVersion,
         sourceHash: previewRun.sourceHash,
         note: note || undefined,
+        // 质检未通过时由预览窗显式确认后透传，否则 applyEpisodeShotPlan 会拒绝写入
+        qualityOverride: qualityOverride || undefined,
       });
       setPreviewRun(applied);
       setPreviewOpen(false);
@@ -105,8 +107,13 @@ export function TaskCenterDialog() {
                 </details>
               </div>
               <span className="text-xs text-muted-foreground">{task.progress.current}/{task.progress.total}</span>
-              {task.status === 'paused' && task.kind === 'story-planning' && getPendingPreview(task.id) && (
-                <Button size="icon" variant="ghost" title="查看并确认分镜预览" onClick={() => handleOpenPreview(task.id)}>
+              {['paused', 'failed'].includes(task.status) && task.kind === 'story-planning' && getPendingPreview(task.id) && (
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  title={task.status === 'paused' ? '查看并确认分镜预览' : '质量检查未通过，但仍可查看并强制应用'}
+                  onClick={() => handleOpenPreview(task.id)}
+                >
                   <Eye className="h-4 w-4" />
                 </Button>
               )}

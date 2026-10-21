@@ -8,7 +8,7 @@
  * Scene creation controls: name, location, time, atmosphere, style, generate
  */
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import {
   useSceneStore,
   type Scene,
@@ -20,12 +20,18 @@ import { useScriptStore, useActiveScriptProject } from "@/stores/script-store";
 import type { PromptLanguage } from "@/types/script";
 import { useProjectStore } from "@/stores/project-store";
 import { useMediaStore } from "@/stores/media-store";
-import { getFeatureConfig, getFeatureNotConfiguredMessage } from "@/lib/ai/feature-router";
-import { generateSceneImage as generateSceneImageAPI, submitGridImageRequest } from "@/lib/ai/image-generator";
+import { getSceneImageFeatureConfig, getSceneImageNotConfiguredMessage } from "@/lib/ai/feature-router";
+import { generateSceneImage as generateSceneImageAPI, submitGridImageRequest, checkResolutionSupport } from "@/lib/ai/image-generator";
 import { generateContactSheetPrompt, generateMultiPageContactSheetData, type SceneViewpoint } from "@/lib/script/scene-viewpoint-generator";
 import type { PendingViewpointData, ContactSheetPromptSet } from "@/stores/media-panel-store";
 import { splitStoryboardImage } from "@/lib/storyboard/image-splitter";
+import { ensureEnvironmentOnlyPrompt } from "@/lib/scene/environment-prompt";
 import { saveImageToLocal, readImageAsBase64 } from "@/lib/image-storage";
+import { regenerateImageHd } from "@/lib/scene/hd-regeneration";
+import { generateViewpointImages, buildViewpointPromptForViewpoint, type ViewpointLike, type ViewpointSceneLike } from "@/lib/scene/viewpoint-image-generator";
+import { retryFailedViewpoints, regenerateViewpoints } from "@/lib/scene/retry-failed-viewpoints";
+import { findShotsForLibraryScene } from "@/lib/scene/script-scene-link";
+import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -56,10 +62,21 @@ import {
   LayoutGrid,
   ImagePlus,
   X,
+  Wand2,
+  CheckSquare,
+  Square,
+  FileText,
 } from "lucide-react";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { toast } from "sonner";
 import { StylePicker } from "@/components/ui/style-picker";
+import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+  DialogFooter,
+} from "@/components/ui/dialog";
 import { 
   VISUAL_STYLE_PRESETS, 
   STYLE_CATEGORIES,
@@ -73,6 +90,13 @@ interface GenerationPanelProps {
   selectedScene: Scene | null;
   onSceneCreated?: (id: string) => void;
 }
+
+/**
+ * 逐视角独立生图的**默认**分辨率。
+ * 实测（2026-09-25）该中转站的 gpt-image-2 会如实返回 2048x1152（真 2K），
+ * 所以默认给 2K；嫌慢可在面板上切到 1K。
+ */
+const VIEWPOINT_HD_RESOLUTION_DEFAULT: '1K' | '2K' = '2K';
 
 export function GenerationPanel({ selectedScene, onSceneCreated }: GenerationPanelProps) {
   const {
@@ -155,10 +179,152 @@ export function GenerationPanel({ selectedScene, onSceneCreated }: GenerationPan
   const [pendingContactSheetPrompts, setPendingContactSheetPrompts] = useState<ContactSheetPromptSet[]>([]);
   const [currentPageIndex, setCurrentPageIndex] = useState(0);
   const [contactSheetAspectRatio, setContactSheetAspectRatio] = useState<'16:9' | '9:16'>(generationPrefs.contactSheetAspectRatio);
+  // 视角产出方式：逐视角独立 2K（默认，清晰）/ 联合图切割（1 次调用，但每格会被格子数除分辨率）
+  const [viewpointHdMode, setViewpointHdMode] = useState<'split' | 'per-viewpoint'>(
+    generationPrefs.viewpointHdMode ?? 'per-viewpoint',
+  );
   // 批量四视图状态
   const [savedChildSceneIds, setSavedChildSceneIds] = useState<string[]>([]); // 刚保存的子场景 ID
 
+  // 切割结果 2K 高清重生成状态
+  const [selectedSplitIds, setSelectedSplitIds] = useState<Set<string>>(new Set());
+  const [splitRegenStatus, setSplitRegenStatus] = useState<Record<string, 'generating' | 'done' | 'error'>>({});
+  const [regeneratedSplitIds, setRegeneratedSplitIds] = useState<Set<string>>(new Set());
+  const [splitRegenProgress, setSplitRegenProgress] = useState<{ current: number; total: number } | null>(null);
+
+  // 单视角提示词查看/编辑 + 单独重生成（某一张不合要求时只重出这一张）
+  const [promptDialogViewpointId, setPromptDialogViewpointId] = useState<string | null>(null);
+  const [promptDialogText, setPromptDialogText] = useState('');
+  const [isRegeneratingViewpoint, setIsRegeneratingViewpoint] = useState(false);
+
+  // 补跑「逐视角 2K」里失败的那几张（只补失败的，不重跑联合图）
+  const [isRetryingViewpoints, setIsRetryingViewpoints] = useState(false);
+  const [viewpointRetryMessage, setViewpointRetryMessage] = useState<string | null>(null);
+  /** 上一次逐视角生成的并发体检结论（端点串行 vs 模型慢，解法完全不同） */
+  const [lastParallelismVerdict, setLastParallelismVerdict] = useState<string | null>(null);
+
+  const [viewpointConcurrency, setViewpointConcurrency] = useState<number>(
+    generationPrefs.viewpointConcurrency ?? 2,
+  );
+  /** 逐视角单张分辨率：2K 清晰但单张约 65 秒，1K 快（约 27 秒） */
+  const [viewpointResolution, setViewpointResolution] = useState<'1K' | '2K'>(
+    generationPrefs.viewpointResolution ?? VIEWPOINT_HD_RESOLUTION_DEFAULT,
+  );
+  /** 逐视角是否附带构图参考图（关掉更快，但构图只靠文字描述） */
+  const [viewpointUseFramingRefs, setViewpointUseFramingRefs] = useState<boolean>(
+    generationPrefs.viewpointUseFramingRefs ?? true,
+  );
+
   const isGenerating = generationStatus === 'generating';
+
+  /**
+   * 当前绑定的图片模型能否满足逐视角 2K。
+   * 提前暴露「模型根本给不了 2K」这件事，避免用户点了生成、花了额度、拿到一张 1280x720。
+   */
+  const viewportModelResolutionWarning = useMemo(() => {
+    if (viewpointHdMode !== 'per-viewpoint') return null;
+    const boundModel = getSceneImageFeatureConfig()?.models?.[0];
+    return checkResolutionSupport(boundModel, viewpointResolution);
+  }, [viewpointHdMode, viewpointResolution]);
+
+  /** 已经跑过逐视角、且有视角停留在切割小图的父场景 */
+  const hdFailedViewpointCount = selectedScene?.hdGeneration?.failedViewpointIds?.length ?? 0;
+  const hdNeedsRetry = selectedScene?.hdGeneration?.status === 'partial'
+    || selectedScene?.hdGeneration?.status === 'failed';
+  /** 是「有视角子场景的父场景」——只有它才有失败视角可补 */
+  const isViewpointParentScene = Boolean(selectedScene?.contactSheetImage && (selectedScene?.viewpoints?.length ?? 0) > 0);
+
+  /**
+   * 补跑失败的逐视角图。
+   *
+   * 单张失败（中转站排队/限流）时那张会退回切割小图（联合图切 3x3 只剩 426x240），
+   * 而重跑整张联合图 + 全部视角要再花约 19 分钟和 7 张图额度，代价完全不成比例。
+   */
+  const handleRetryFailedViewpoints = async () => {
+    if (!selectedScene) {
+      toast.error('请先选择一个场景');
+      return;
+    }
+    setIsRetryingViewpoints(true);
+    setViewpointRetryMessage('正在检查需要补跑的视角...');
+    try {
+      const result = await retryFailedViewpoints({
+        parentSceneId: selectedScene.id,
+        resolution: viewpointResolution,
+        aspectRatio: contactSheetAspectRatio,
+        concurrency: viewpointConcurrency,
+        onProgress: (m) => setViewpointRetryMessage(m),
+      });
+      if (result.requested === 0) {
+        toast.success(result.message);
+      } else if (result.failed.length === 0) {
+        toast.success(result.message, { duration: 8000 });
+      } else {
+        // 仍然失败：把原因写进 message，用户能直接看到为什么
+        toast.warning(result.message, { duration: 15000 });
+      }
+      if (result.skipped.length > 0) {
+        toast.warning(`有 ${result.skipped.length} 个视角没有对应子场景，未能回写：${result.skipped.join('、')}`, { duration: 10000 });
+      }
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      console.error('[ViewpointRetry] 补跑失败视角出错:', error);
+      toast.error(`补跑失败视角出错：${msg}`, { duration: 15000 });
+    } finally {
+      setIsRetryingViewpoints(false);
+      setViewpointRetryMessage(null);
+    }
+  };
+
+  /**
+   * 「补跑失败的视角」这一块 UI。
+   *
+   * 之前它只写在「多视角联合图」子模式里，而那个模式要先点「生成多视角联合图」
+   * 才会出现 —— 于是真正需要它的人（看到一个父场景里某几张糊了）根本找不到按钮。
+   * 现在抽成函数，在**普通模式和联合图模式都渲染**（两个模式都可能被选中场景触发）。
+   */
+  const renderViewpointRetryBlock = () => {
+    if (!isViewpointParentScene) return null;
+    return (
+      <div className="space-y-1.5">
+        <Button
+          variant={hdNeedsRetry ? 'default' : 'outline'}
+          size="sm"
+          className="w-full"
+          disabled={isRetryingViewpoints || isGeneratingContactSheet}
+          onClick={() => { void handleRetryFailedViewpoints(); }}
+          title="只为停留在切割小图的视角重新出图；沿用原锚图，保证与已成功的视角一致"
+        >
+          {isRetryingViewpoints ? (
+            <>
+              <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+              补跑中...
+            </>
+          ) : (
+            <>
+              <RotateCcw className="h-4 w-4 mr-2" />
+              {hdFailedViewpointCount > 0
+                ? `重试失败的 ${hdFailedViewpointCount} 个视角`
+                : '检查并补跑模糊的视角'}
+            </>
+          )}
+        </Button>
+        {isRetryingViewpoints && viewpointRetryMessage && (
+          <p className="text-[11px] leading-snug text-muted-foreground">{viewpointRetryMessage}</p>
+        )}
+        {!isRetryingViewpoints && hdNeedsRetry && selectedScene?.hdGeneration?.message && (
+          <p className="text-[11px] leading-snug text-amber-600">
+            {selectedScene.hdGeneration.message}
+          </p>
+        )}
+        {!isRetryingViewpoints && !hdNeedsRetry && (
+          <p className="text-[11px] leading-snug text-muted-foreground">
+            若某个视角明显比同场景其他视角糊（仍是从联合图切下来的小图），点这里单独补跑那几张，不会重跑联合图。
+          </p>
+        )}
+      </div>
+    );
+  };
 
   // Keep local UI state in sync with persisted preferences (project switch / rehydrate)
   useEffect(() => {
@@ -166,11 +332,19 @@ export function GenerationPanel({ selectedScene, onSceneCreated }: GenerationPan
     setContactSheetLayout(generationPrefs.contactSheetLayout);
     setContactSheetAspectRatio(generationPrefs.contactSheetAspectRatio);
     setOrthographicAspectRatio(generationPrefs.orthographicAspectRatio);
+    setViewpointHdMode(generationPrefs.viewpointHdMode ?? 'per-viewpoint');
+    setViewpointConcurrency(generationPrefs.viewpointConcurrency ?? 2);
+    setViewpointUseFramingRefs(generationPrefs.viewpointUseFramingRefs ?? true);
+    setViewpointResolution(generationPrefs.viewpointResolution ?? VIEWPOINT_HD_RESOLUTION_DEFAULT);
   }, [
     generationPrefs.generationMode,
     generationPrefs.contactSheetLayout,
     generationPrefs.contactSheetAspectRatio,
     generationPrefs.orthographicAspectRatio,
+    generationPrefs.viewpointHdMode,
+    generationPrefs.viewpointConcurrency,
+    generationPrefs.viewpointUseFramingRefs,
+    generationPrefs.viewpointResolution,
   ]);
 
   // Persist key mode/layout/aspect preferences to avoid panel-switch state loss
@@ -180,12 +354,20 @@ export function GenerationPanel({ selectedScene, onSceneCreated }: GenerationPan
       contactSheetLayout,
       contactSheetAspectRatio,
       orthographicAspectRatio,
+      viewpointHdMode,
+      viewpointConcurrency,
+      viewpointUseFramingRefs,
+      viewpointResolution,
     });
   }, [
     generationMode,
     contactSheetLayout,
     contactSheetAspectRatio,
     orthographicAspectRatio,
+    viewpointHdMode,
+    viewpointConcurrency,
+    viewpointUseFramingRefs,
+    viewpointResolution,
     setGenerationPrefs,
   ]);
 
@@ -623,9 +805,9 @@ ${gridItemsZh}
       return;
     }
 
-    const featureConfig = getFeatureConfig('character_generation');
+    const featureConfig = getSceneImageFeatureConfig();
     if (!featureConfig) {
-      toast.error(getFeatureNotConfiguredMessage('character_generation'));
+      toast.error(getSceneImageNotConfiguredMessage());
       return;
     }
 
@@ -650,9 +832,11 @@ ${gridItemsZh}
 
     try {
       // 获取该场景下所有分镜的动作描写，提取关键道具
-      const sceneShots = allShots.filter(shot => 
-        shot.sceneRefId === selectedScene?.id ||
-        shot.sceneId === selectedScene?.id
+      // 注意：场景库 id 与剧本场景 id 不是同一空间，必须经 script-scene-link 解析
+      const sceneShots = findShotsForLibraryScene(
+        selectedScene,
+        currentProject?.scriptData?.scenes,
+        allShots,
       );
       const actionDescriptions = sceneShots
         .map(shot => shot.actionSummary)
@@ -662,7 +846,14 @@ ${gridItemsZh}
       console.log('[SceneGeneration] 找到', sceneShots.length, '个分镜用于场景:', selectedScene?.name);
       console.log('[SceneGeneration] 动作描写:', actionDescriptions);
       
-      const prompt = buildScenePrompt({ ...selectedScene, location, time, atmosphere, styleId }, actionDescriptions);
+      const rawScenePrompt = buildScenePrompt({ ...selectedScene, location, time, atmosphere, styleId }, actionDescriptions);
+      // 纯环境空镜保障：提示词含角色名时自动剥离人物描写
+      const { prompt: scenePromptClean, cleaned: scenePromptCleaned, matchedNames: cleanedNames } = await ensureEnvironmentOnlyPrompt(rawScenePrompt);
+      if (scenePromptCleaned) {
+        console.log('[SceneGeneration] 已从场景提示词移除人物描写:', cleanedNames);
+        toast.info(`场景提示词包含角色（${cleanedNames.join('、')}），已自动移除人物，保持纯环境参考`);
+      }
+      const prompt = scenePromptClean;
       const stylePreset = styleId ? getStyleById(styleId) : null;
       const isRealistic = stylePreset?.category === 'real';
       const negativePrompt = isRealistic
@@ -679,6 +870,8 @@ ${gridItemsZh}
 
       setPreviewUrl(result.imageUrl);
       setPreviewSceneId(targetId);
+      // 记录这张图实际发送的提示词：右侧详情面板展示 + 单独重新生成的编辑起点
+      updateScene(targetId, { lastImagePrompt: prompt } as any);
       setGenerationStatus('completed');
       toast.success("场景概念图生成完成，请预览确认");
     } catch (error) {
@@ -751,10 +944,11 @@ ${gridItemsZh}
       return;
     }
 
-    // 获取该场景的分镜
-    const sceneShots = allShots.filter(shot => 
-      shot.sceneRefId === selectedScene.id ||
-      shot.sceneId === selectedScene.id
+    // 获取该场景的分镜（场景库 id ≠ 剧本场景 id，需经解析函数关联）
+    const sceneShots = findShotsForLibraryScene(
+      selectedScene,
+      currentProject?.scriptData?.scenes,
+      allShots,
     );
 
     if (sceneShots.length === 0) {
@@ -849,9 +1043,9 @@ ${gridItemsZh}
       return;
     }
 
-    const featureConfig = getFeatureConfig('character_generation');
+    const featureConfig = getSceneImageFeatureConfig();
     if (!featureConfig) {
-      toast.error(getFeatureNotConfiguredMessage('character_generation'));
+      toast.error(getSceneImageNotConfiguredMessage());
       return;
     }
 
@@ -907,6 +1101,10 @@ ${gridItemsZh}
       } else if (!finalPrompt.includes('Negative constraints:')) {
         finalPrompt += `\nNegative constraints: ${negativePrompt}`;
       }
+
+      // 纯环境空镜保障
+      const envCheckedSheet = await ensureEnvironmentOnlyPrompt(finalPrompt);
+      finalPrompt = envCheckedSheet.prompt;
 
       setContactSheetProgress(20);
 
@@ -1217,12 +1415,199 @@ ${gridItemsZh}
       }
       
       setSplitViewpointImages(viewpointImagesMap);
+      setSelectedSplitIds(new Set());
+      setSplitRegenStatus({});
+      setRegeneratedSplitIds(new Set());
       toast.success(`已切割为 ${Object.keys(viewpointImagesMap).length} 个视角图片`);
     } catch (error) {
       console.error('[ContactSheet] 切割失败:', error);
       toast.error("切割失败，请检查图片格式");
     } finally {
       setIsSplitting(false);
+    }
+  };
+
+  /** 切割结果勾选切换 */
+  const toggleSplitSelection = (vpId: string) => {
+    setSelectedSplitIds(prev => {
+      const next = new Set(prev);
+      if (next.has(vpId)) next.delete(vpId);
+      else next.add(vpId);
+      return next;
+    });
+  };
+
+  /**
+   * 重新生成切割结果为 2K 高清图（以切割小图为参考，保持构图）
+   * 支持单个或批量，串行执行避免限流
+   */
+  const handleRegenerateSplit = async (viewpointIds: string[]) => {
+    const ids = viewpointIds.filter(id => splitViewpointImages[id]?.imageUrl);
+    if (ids.length === 0) return;
+
+    const sceneName = name || selectedScene?.name || '';
+    const sceneLocation = location || selectedScene?.location || '';
+    const sceneDescription = visualPrompt || selectedScene?.visualPrompt || selectedScene?.notes || '';
+    const sceneTime = time || selectedScene?.time;
+    const sceneAtmosphere = atmosphere || selectedScene?.atmosphere;
+
+    const currentPageVps = pendingViewpoints.filter(v => v.pageIndex === currentPageIndex);
+    const viewpointsToUse = currentPageVps.length > 0 ? currentPageVps : extractedViewpoints;
+    const vpInfoById = new Map<string, SceneViewpoint | PendingViewpointData>();
+    for (const vp of viewpointsToUse) {
+      vpInfoById.set(vp.id, vp);
+    }
+
+    let successCount = 0;
+    let failCount = 0;
+    setSplitRegenProgress({ current: 0, total: ids.length });
+
+    for (let i = 0; i < ids.length; i++) {
+      const vpId = ids[i];
+      const vp = vpInfoById.get(vpId);
+      const vpDescription = vp && 'description' in vp ? (vp.description || vp.descriptionEn || '') : '';
+      setSplitRegenProgress({ current: i + 1, total: ids.length });
+      setSplitRegenStatus(prev => ({ ...prev, [vpId]: 'generating' }));
+      try {
+        const newImage = await regenerateImageHd(splitViewpointImages[vpId].imageUrl, {
+          sceneName,
+          location: sceneLocation,
+          sceneDescription,
+          viewpointName: vp?.name,
+          viewpointDescription: vpDescription,
+          keyProps: vp?.keyProps,
+          time: sceneTime,
+          atmosphere: sceneAtmosphere,
+          colorPalette: selectedScene?.colorPalette,
+          lightingDesign: selectedScene?.lightingDesign,
+          styleId,
+          aspectRatio: contactSheetAspectRatio,
+        });
+        setSplitViewpointImages(prev => ({ ...prev, [vpId]: { ...prev[vpId], imageUrl: newImage } }));
+        setRegeneratedSplitIds(prev => new Set(prev).add(vpId));
+        setSplitRegenStatus(prev => ({ ...prev, [vpId]: 'done' }));
+        successCount++;
+      } catch (error) {
+        console.error('[HdRegen] 2K重生成失败:', vpId, error);
+        setSplitRegenStatus(prev => ({ ...prev, [vpId]: 'error' }));
+        failCount++;
+      }
+      // 串行限速：多项之间稍作间隔
+      if (i < ids.length - 1) {
+        await new Promise(resolve => setTimeout(resolve, 1000));
+      }
+    }
+
+    if (failCount === 0) {
+      toast.success(`已重新生成 ${successCount} 张 2K 高清图`);
+    } else {
+      toast.warning(`重生成完成：成功 ${successCount} 张，失败 ${failCount} 张`);
+    }
+    setSplitRegenProgress(null);
+  };
+
+  /** 当前页的视角列表（提示词构建/展示用，与逐视角生图同源） */
+  const getCurrentPageViewpoints = (): Array<SceneViewpoint | PendingViewpointData> => {
+    const currentPageVps = pendingViewpoints.filter(v => v.pageIndex === currentPageIndex);
+    return currentPageVps.length > 0 ? currentPageVps : extractedViewpoints;
+  };
+
+  /** 场景/表单快照 → ViewpointSceneLike（与 generateViewpointImages 接收的字段一致） */
+  const toViewpointSceneLike = (sceneLike: Partial<Scene> | null | undefined): ViewpointSceneLike => ({
+    name: sceneLike?.name || name,
+    location: sceneLike?.location || location,
+    visualPrompt: sceneLike?.visualPrompt || visualPrompt,
+    notes: sceneLike?.notes || notes,
+    time: sceneLike?.time || time,
+    atmosphere: sceneLike?.atmosphere || atmosphere,
+    architectureStyle: sceneLike?.architectureStyle,
+    colorPalette: sceneLike?.colorPalette,
+    eraDetails: sceneLike?.eraDetails,
+    lightingDesign: sceneLike?.lightingDesign,
+    spatialLayout: sceneLike?.spatialLayout,
+    keyProps: sceneLike?.keyProps,
+    tags: sceneLike?.tags,
+  });
+
+  /**
+   * 取某个视角当前应展示的提示词：
+   * 优先用已落盘/单独重生成时保存的那份，否则按与生图完全相同的规则现场推导。
+   */
+  const getViewpointPrompt = (vpId: string): string => {
+    const saved = selectedScene?.viewpointPrompts?.[vpId];
+    if (saved) return saved;
+    const vpList = getCurrentPageViewpoints();
+    const vp = vpList.find(v => v.id === vpId);
+    if (!vp) return '';
+    return buildViewpointPromptForViewpoint(
+      toViewpointSceneLike(selectedScene),
+      vpList as ViewpointLike[],
+      vp as ViewpointLike,
+      { aspectRatio: contactSheetAspectRatio, styleId, withAnchorRef: true, withFramingRef: false },
+    );
+  };
+
+  /** 打开某张视角图的提示词查看/编辑弹窗 */
+  const handleOpenViewpointPrompt = (vp: SceneViewpoint | PendingViewpointData) => {
+    setPromptDialogViewpointId(vp.id);
+    setPromptDialogText(getViewpointPrompt(vp.id));
+  };
+
+  /**
+   * 单独重新生成一张视角图（只重出这一张，不影响其他视角/不重跑联合图）。
+   * 使用用户编辑后的提示词；锚图沿用父场景封面，构图参考沿用当前这一格。
+   */
+  const handleRegenerateSingleViewpoint = async () => {
+    if (!selectedScene) {
+      toast.error('请先选择父场景');
+      return;
+    }
+    if (!promptDialogViewpointId) return;
+    const promptText = promptDialogText.trim();
+    if (!promptText) {
+      toast.error('提示词不能为空');
+      return;
+    }
+    // 覆盖前确认：若该视角已保存过，原图会先归档到「历史图片」，可随时恢复
+    if (!confirm('重新生成将覆盖当前这张视角图（如已保存，原图会自动归档到历史图片，可恢复）。是否继续？')) {
+      return;
+    }
+    setIsRegeneratingViewpoint(true);
+    try {
+      const result = await regenerateViewpoints({
+        parentSceneId: selectedScene.id,
+        viewpointIds: [promptDialogViewpointId],
+        aspectRatio: contactSheetAspectRatio,
+        resolution: viewpointResolution,
+        concurrency: 1,
+        promptOverrides: { [promptDialogViewpointId]: promptText },
+        framingRefs: splitViewpointImages[promptDialogViewpointId]
+          ? { [promptDialogViewpointId]: splitViewpointImages[promptDialogViewpointId].imageUrl }
+          : undefined,
+      });
+      // 更新切割预览里的这一格（子场景尚未保存时 regenerateViewpoints 不会回写 store）
+      const newUrl = result.images[promptDialogViewpointId];
+      if (newUrl) {
+        setSplitViewpointImages(prev => {
+          if (!prev[promptDialogViewpointId]) return prev;
+          return {
+            ...prev,
+            [promptDialogViewpointId]: { ...prev[promptDialogViewpointId], imageUrl: newUrl },
+          };
+        });
+      }
+      if (result.failed.length === 0) {
+        toast.success('已单独重新生成这张视角图');
+      } else {
+        toast.warning(`单独重生成失败：${result.failed.map(f => f.error).join('；')}`, { duration: 10000 });
+      }
+      setPromptDialogViewpointId(null);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      console.error('[ViewpointRegen] 单独重生成失败:', error);
+      toast.error(`单独重生成出错：${msg}`, { duration: 10000 });
+    } finally {
+      setIsRegeneratingViewpoint(false);
     }
   };
 
@@ -1279,17 +1664,12 @@ ${gridItemsZh}
     }
     
     // === 补全未分配的分镜 shotIds ===
-    // 找到当前场景的所有分镜
-    const sceneName = parentScene.name || parentScene.location || '';
-    const sceneShots = allShots.filter(shot => {
-      // 通过 sceneRefId 或场景名称匹配
-      const scriptScenes = currentProject?.scriptData?.scenes || [];
-      const matchedScene = scriptScenes.find(s => 
-        s.name === sceneName || s.location === sceneName ||
-        (s.name && sceneName.includes(s.name)) || (s.location && sceneName.includes(s.location))
-      );
-      return matchedScene && shot.sceneRefId === matchedScene.id;
-    });
+    // 找到当前场景的所有分镜（统一走 script-scene-link，避免 id 空间错配）
+    const sceneShots = findShotsForLibraryScene(
+      { name: parentScene.name, location: parentScene.location, scriptSceneId: parentScene.scriptSceneId },
+      currentProject?.scriptData?.scenes,
+      allShots,
+    );
     
     if (sceneShots.length > 0) {
       // 收集已分配的分镜 ID
@@ -1324,6 +1704,21 @@ ${gridItemsZh}
     
     // 子场景保存在和父场景相同的文件夹中，通过 parentSceneId 关联
     const targetFolderId = parentScene.folderId;
+
+    // 每个视角的提示词台账：优先用户编辑/单独重生成时落盘的，否则按生成规则现场推导。
+    // 保存后每个子场景都会带上自己的提示词（右侧详情可看/可再单独重生成）。
+    const latestParent = useSceneStore.getState().scenes.find(s => s.id === parentScene.id);
+    const savedPromptMap = latestParent?.viewpointPrompts || parentScene.viewpointPrompts || {};
+    const promptMap: Record<string, string> = {};
+    const vpListForPrompts = viewpointsToUse as unknown as ViewpointLike[];
+    for (const vp of vpListForPrompts) {
+      promptMap[vp.id] = savedPromptMap[vp.id] || buildViewpointPromptForViewpoint(
+        toViewpointSceneLike(parentScene),
+        vpListForPrompts,
+        vp,
+        { aspectRatio: contactSheetAspectRatio, styleId: parentScene.styleId || styleId, withAnchorRef: true, withFramingRef: false },
+      );
+    }
     
     console.log('[ContactSheet] 保存视角图片（始终新建）:', {
       parentSceneId: parentScene.id,
@@ -1365,6 +1760,8 @@ ${gridItemsZh}
         viewpointName: vp.name,
         shotIds: vp.shotIds,
         isViewpointVariant: true,
+        // 这张图实际用的提示词（右侧详情面板展示 + 单独重生成的编辑起点）
+        viewpointPrompt: promptMap[vp.id],
       } as any);
       createdVariantIds.push(variantId);
 
@@ -1414,6 +1811,7 @@ ${gridItemsZh}
     updateScene(parentScene.id, {
       contactSheetImage: localContactSheet,
       viewpoints: viewpointsData,
+      viewpointPrompts: { ...(parentScene.viewpointPrompts || {}), ...promptMap },
     } as any);
 
     console.log('[ContactSheet] 保存完成（始终新建）:', {
@@ -1450,22 +1848,34 @@ ${gridItemsZh}
   /**
    * 一键自动流水线：生成联合图 → 切割 → 保存子场景
    * 任务在后台运行，用户可以继续设置下一个生成任务
+   * @param opts.parentSceneId 批量/重生成时强制复用的父场景 ID（不传则按 selectedScene/新建逻辑）
+   * @param opts.scriptSceneId 新建父场景时写入的来源剧本场景 ID
+   * @returns 流水线完成后 resolve（成功 true / 失败 false），供批量队列串行推进
    */
-  const handleAutoGenerateContactSheet = async () => {
+  const handleAutoGenerateContactSheet = async (opts?: { parentSceneId?: string; scriptSceneId?: string }): Promise<boolean> => {
     if (!contactSheetPrompt) {
       toast.error("请先生成提示词");
-      return;
+      return false;
     }
 
-    const featureConfig = getFeatureConfig('character_generation');
+    const featureConfig = getSceneImageFeatureConfig();
     if (!featureConfig) {
-      toast.error(getFeatureNotConfiguredMessage('character_generation'));
-      return;
+      toast.error(getSceneImageNotConfiguredMessage());
+      return false;
+    }
+
+    // 批量/重生成：解析强制复用的父场景（其字段优先于表单快照）
+    const overrideScene = opts?.parentSceneId
+      ? useSceneStore.getState().scenes.find(s => s.id === opts.parentSceneId)
+      : undefined;
+    if (opts?.parentSceneId && !overrideScene) {
+      toast.error('目标场景不存在，可能已被删除');
+      return false;
     }
 
     // 快照当前所有必要的状态（确保后台运行时不受 UI 状态变化影响）
     const snapshotPrompt = contactSheetPrompt;
-    const snapshotStyleId = styleId;
+    const snapshotStyleId = overrideScene?.styleId || styleId;
     const snapshotAspectRatio = contactSheetAspectRatio;
     const snapshotLayout = contactSheetLayout;
     const snapshotViewpoints = [...(pendingViewpoints.length > 0 ? pendingViewpoints.filter(v => v.pageIndex === currentPageIndex) : extractedViewpoints)];
@@ -1483,19 +1893,21 @@ ${gridItemsZh}
       currentPageIndex,
     });
 
-    const snapshotName = name.trim() || selectedScene?.name || '未命名场景';
-    const snapshotLocation = location.trim() || selectedScene?.location || snapshotName;
-    const snapshotTime = time || selectedScene?.time || 'day';
-    const snapshotAtmosphere = atmosphere || selectedScene?.atmosphere || 'peaceful';
-    const snapshotVisualPrompt = visualPrompt || selectedScene?.visualPrompt;
-    const snapshotTags = [...tags];
-    const snapshotNotes = notes;
-    const snapshotFolderId = currentFolderId;
-    const snapshotProjectId = resourceProjectId;
+    const snapshotName = overrideScene?.name || name.trim() || selectedScene?.name || '未命名场景';
+    const snapshotLocation = overrideScene?.location || location.trim() || selectedScene?.location || snapshotName;
+    const snapshotTime = overrideScene?.time || time || selectedScene?.time || 'day';
+    const snapshotAtmosphere = overrideScene?.atmosphere || atmosphere || selectedScene?.atmosphere || 'peaceful';
+    const snapshotVisualPrompt = overrideScene?.visualPrompt || visualPrompt || selectedScene?.visualPrompt;
+    const snapshotTags = overrideScene?.tags || [...tags];
+    const snapshotNotes = overrideScene?.notes ?? notes;
+    const snapshotFolderId = overrideScene?.folderId ?? currentFolderId;
+    const snapshotProjectId = overrideScene?.projectId ?? resourceProjectId;
 
     // 立即创建或复用父场景
     let parentSceneId: string;
-    if (selectedScene) {
+    if (overrideScene) {
+      parentSceneId = overrideScene.id;
+    } else if (selectedScene) {
       parentSceneId = selectedScene.id;
     } else {
       parentSceneId = addScene({
@@ -1509,6 +1921,7 @@ ${gridItemsZh}
         visualPrompt: snapshotVisualPrompt,
         tags: snapshotTags.length > 0 ? snapshotTags : undefined,
         notes: snapshotNotes?.trim() || undefined,
+        scriptSceneId: opts?.scriptSceneId,
       });
       selectScene(parentSceneId);
       onSceneCreated?.(parentSceneId);
@@ -1525,14 +1938,15 @@ ${gridItemsZh}
     setSplitViewpointImages({});
     setIsGeneratingContactSheet(false);
 
-    // 后台异步执行整个流水线
+    // 后台异步执行整个流水线（包装为 Promise，供批量队列串行等待）
+    return new Promise<boolean>((resolve) => {
     (async () => {
       try {
         // ==================== 阶段 1: 生成联合图 ====================
         // 获取 API 配置 — 与导演面板一致使用 submitGridImageRequest
-        const autoFeatureConfig = getFeatureConfig('character_generation');
+        const autoFeatureConfig = getSceneImageFeatureConfig();
         if (!autoFeatureConfig) {
-          throw new Error(getFeatureNotConfiguredMessage('character_generation'));
+          throw new Error(getSceneImageNotConfiguredMessage());
         }
         const apiKey = autoFeatureConfig.apiKey;
         const baseUrl = autoFeatureConfig.baseUrl?.replace(/\/+$/, '') || '';
@@ -1588,6 +2002,9 @@ ${gridItemsZh}
             finalPrompt += `\nNegative constraints: ${negativePrompt}`;
           }
         }
+
+        // 纯环境空镜保障
+        finalPrompt = (await ensureEnvironmentOnlyPrompt(finalPrompt)).prompt;
 
         setContactSheetTask(parentSceneId, { status: 'generating', progress: 30, message: '正在调用 AI 生成...' });
 
@@ -1744,15 +2161,189 @@ ${gridItemsZh}
           console.log('[AutoContactSheet] 回退后映射数量:', Object.keys(viewpointImagesMap).length);
         }
 
-        // ==================== 阶段 3: 保存子场景 ====================
-        setContactSheetTask(parentSceneId, { status: 'saving', progress: 80, message: '正在保存视角...' });
-
+        // ==================== 阶段 2.5: 逐视角独立 2K 生成（可选，默认开启）====================
+        // 联合图切割每格分辨率 = 总分辨率 / 格子数（九宫格下只剩 1/9 面积），且生图端点常把
+        // 2K 请求静默降级成 1K。改为每个视角单独出图：先做一张锚图，再用它锁住其余视角的
+        // 空间/物件/材质/光照/风格，分辨率不再被格子数除。
         const { scenes: currentScenes } = useSceneStore.getState();
         const parentScene = currentScenes.find(s => s.id === parentSceneId);
         if (!parentScene) {
           throw new Error('父场景已被删除');
         }
         const parentSceneName = parentScene.name || parentScene.location;
+
+        // 锚图相关：本次新生成的锚图数据（专用锚图才需要单独存盘），以及它挂在哪张视角上
+        let hdAnchorDataUrl: string | null = null;
+        let hdAnchorViewpointId: string | null = null;
+        // 逐视角生成的结果，用于写回父场景并在卡片上持久显示（成功/失败/未启用）
+        let hdGenerationFailure: string | null = null;
+        let hdGenerationSucceeded = 0;
+        let hdGenerationElapsedMs = 0;
+        let hdGenerationFailures: Array<{ viewpointId: string; name: string; error: string }> = [];
+        let hdGenerationRecovered = 0;
+        /** 视角 id → 本次实际使用的提示词（保存子场景 + 父场景台账；切割模式回退现场推导） */
+        let promptsByVpId: Record<string, string> = {};
+        /** 锚图提示词：父场景封面（锚图）用的就是它，落盘后右侧详情也能看/改 */
+        let hdAnchorPrompt: string | null = null;
+        /** 并发体检的紧凑结论，写进 hdGeneration.message 供事后复盘 */
+        let hdGenerationSpeedNote = '';
+        /** 体检明细：配置并发 / 实测峰值在飞 / 单张耗时，落盘后可直接复盘 */
+        let hdGenerationDiagnostics: {
+          concurrency?: number;
+          peakInFlight?: number;
+          avgMs?: number;
+          anchorMs?: number;
+          timings?: Array<{ name: string; ms: number; refs: number }>;
+        } = {};
+
+        if (viewpointHdMode === 'per-viewpoint') {
+          const vpList = effectiveViewpoints.map(vp => ({
+            id: vp.id,
+            name: vp.name,
+            nameEn: vp.nameEn,
+            keyProps: vp.keyProps,
+            keyPropsEn: vp.keyPropsEn,
+            gridIndex: vp.gridIndex,
+          }));
+          // 切割格作为「构图参考图」——只提供机位构图，不提供像素细节
+          const framingRefs: Record<string, string> = {};
+          for (const [vpId, data] of Object.entries(viewpointImagesMap)) {
+            framingRefs[vpId] = data.imageUrl;
+          }
+
+          setContactSheetTask(parentSceneId, {
+            status: 'splitting',
+            progress: 70,
+            message: `正在逐视角生成 2K 高清图（共 ${vpList.length} 个视角）...`,
+          });
+
+          const previousRef = parentScene.referenceImage;
+          let vpGen: Awaited<ReturnType<typeof generateViewpointImages>> | null = null;
+          // 面板侧也计一次时：抛错时 vpGen 为 null，拿不到模块内统计的耗时
+          const hdStartedAt = Date.now();
+          try {
+            vpGen = await generateViewpointImages({
+              scene: {
+                name: parentSceneName,
+                location: parentScene.location,
+                visualPrompt: parentScene.visualPrompt,
+                notes: parentScene.notes,
+                time: parentScene.time,
+                atmosphere: parentScene.atmosphere,
+                architectureStyle: parentScene.architectureStyle,
+                colorPalette: parentScene.colorPalette,
+                eraDetails: parentScene.eraDetails,
+                lightingDesign: parentScene.lightingDesign,
+                spatialLayout: parentScene.spatialLayout,
+                keyProps: parentScene.keyProps,
+                tags: parentScene.tags,
+              },
+              viewpoints: vpList,
+              aspectRatio: snapshotAspectRatio,
+              resolution: viewpointResolution,
+              styleId: parentScene.styleId || snapshotStyleId,
+              anchorImage: previousRef,
+              // 关掉构图参考图时传空对象：少一张参考图，单张能快多少由并发体检给出数字
+              framingRefs: viewpointUseFramingRefs ? framingRefs : {},
+              concurrency: viewpointConcurrency,
+              onProgress: (p) => {
+                setContactSheetTask(parentSceneId, {
+                  status: 'splitting',
+                  progress: Math.min(78, 70 + Math.round((p.completed / Math.max(1, p.total)) * 8)),
+                  message: p.message,
+                });
+              },
+            });
+          } catch (hdError) {
+            // 逐视角生成整体失败（例如锚图超时）时降级为切割结果，不让整条流水线前功尽弃。
+            // 但这必须**醒目且持久**：整个功能的意义就是"别再糊"，若只弹一条 4 秒的 warning，
+            // 用户只会看到"依旧很模糊"，完全不知道它根本没生效（实测就是这么发生的）。
+            const msg = hdError instanceof Error ? hdError.message : String(hdError);
+            console.error('[AutoContactSheet] 逐视角 2K 生成失败，降级为切割结果:', hdError);
+            hdGenerationElapsedMs = Date.now() - hdStartedAt;
+            hdGenerationFailure = `${msg}（逐视角链路已耗时 ${Math.round(hdGenerationElapsedMs / 1000)} 秒）`;
+            toast.error(`逐视角 2K 生成失败，已退回联合图切割结果：${msg}`, { duration: 15000 });
+          }
+
+          if (vpGen) {
+            const hdIds = Object.keys(vpGen.images);
+            hdGenerationSucceeded = hdIds.length;
+            hdGenerationElapsedMs = vpGen.elapsedMs || (Date.now() - hdStartedAt);
+            hdGenerationFailures = vpGen.failures.map(f => ({
+              viewpointId: f.viewpointId,
+              name: f.name,
+              error: f.error,
+            }));
+            hdGenerationRecovered = vpGen.recoveredViewpointIds.length;
+            // 每张视角图实际用的提示词（含锚图顶替成片的视角）→ 落盘给子场景/父场景台账
+            promptsByVpId = { ...vpGen.prompts };
+            // 锚图提示词 → 作为父场景封面的「概念图生成提示词」
+            hdAnchorPrompt = vpGen.anchorPrompt ?? null;
+            console.log('[AutoContactSheet] 逐视角 2K 生成完成:', {
+              requested: vpList.length,
+              succeeded: hdIds.length,
+              failed: vpGen.failures.length,
+              parallelism: vpGen.parallelism,
+              warnings: vpGen.warnings,
+            });
+            // 并发体检结论要持久留在界面上：它决定了「下次该不该调并发」
+            if (vpGen.parallelism) {
+              // 结论与明细都要留下：结论给人看，明细给复盘用
+              setLastParallelismVerdict(
+                [vpGen.parallelism.verdict, vpGen.costComparison].filter(Boolean).join(' '),
+              );
+              const p = vpGen.parallelism;
+              hdGenerationSpeedNote = ` · 配置并发 ${p.concurrentCount}，实测峰值 ${p.peakInFlight} 条在飞`
+                + `，单张约 ${Math.round(p.avgMs / 1000)} 秒`;
+              hdGenerationDiagnostics = {
+                concurrency: p.concurrentCount,
+                peakInFlight: p.peakInFlight,
+                avgMs: p.avgMs,
+                anchorMs: vpGen.anchorMs,
+                timings: (vpGen.timings ?? []).map((t) => ({
+                  name: t.name,
+                  ms: Math.max(0, t.endedAt - t.startedAt),
+                  refs: t.refCount ?? 0,
+                })),
+              };
+            }
+
+            // 成功的高清图覆盖切割小图；失败的视角保留切割结果兜底
+            for (const vpId of hdIds) {
+              viewpointImagesMap[vpId] = {
+                ...viewpointImagesMap[vpId],
+                imageUrl: vpGen.images[vpId],
+                gridIndex: viewpointImagesMap[vpId]?.gridIndex ?? 0,
+              };
+            }
+
+            // 锚图不一定属于任何视角（没有合适宽景视角时会另生成一张专用锚图），
+            // 它是整个场景最好的「建立镜头」，要留作父场景封面，否则就白白丢掉了。
+            if (vpGen.anchorGenerated && vpGen.anchorImage) {
+              if (vpGen.anchorViewpointId) {
+                // 锚图同时是某个视角的成片：复用它，阶段 3 不再重复存盘
+                hdAnchorViewpointId = vpGen.anchorViewpointId;
+              } else {
+                // 专用锚图：不挂任何视角，需要单独存一份
+                hdAnchorDataUrl = vpGen.anchorImage;
+              }
+            }
+
+            if (vpGen.failures.length > 0) {
+              toast.warning(
+                `${vpGen.failures.length} 个视角 2K 重生成失败，已保留切割小图：`
+                + vpGen.failures.map(f => f.name).join('、'),
+              );
+            }
+            if (vpGen.warnings.length > 0) {
+              toast.warning(vpGen.warnings[0], { duration: 8000 });
+            }
+          }
+        }
+
+        // ==================== 阶段 3: 保存子场景 ====================
+        setContactSheetTask(parentSceneId, { status: 'saving', progress: 80, message: '正在保存视角...' });
+
         const targetFolderId = parentScene.folderId;
         const createdVariantIds: string[] = [];
 
@@ -1762,14 +2353,11 @@ ${gridItemsZh}
           shotIds: [...(vp.shotIds || [])],
         }));
 
-        const sceneShots = allShots.filter(shot => {
-          const scriptScenes = currentProject?.scriptData?.scenes || [];
-          const matchedScene = scriptScenes.find(s => 
-            s.name === parentSceneName || s.location === parentSceneName ||
-            (s.name && parentSceneName.includes(s.name)) || (s.location && parentSceneName.includes(s.location))
-          );
-          return matchedScene && shot.sceneRefId === matchedScene.id;
-        });
+        const sceneShots = findShotsForLibraryScene(
+          { name: parentSceneName, location: parentScene.location, scriptSceneId: parentScene.scriptSceneId },
+          currentProject?.scriptData?.scenes,
+          allShots,
+        );
 
         if (sceneShots.length > 0) {
           const assignedShotIds = new Set(viewpointsToSave.flatMap(vp => vp.shotIds || []));
@@ -1782,6 +2370,43 @@ ${gridItemsZh}
         }
 
         console.log('[AutoContactSheet] 阶段3: 准备保存子场景, viewpointsToSave:', viewpointsToSave.length, 'viewpointImagesMap条目:', Object.keys(viewpointImagesMap).length);
+
+        // 补齐提示词台账：逐视角拿到了就用逐视角的；切割模式/降级时按同一规则现场推导
+        const vpListForPrompts = viewpointsToSave.map(vp => ({
+          id: vp.id,
+          name: vp.name,
+          nameEn: vp.nameEn,
+          keyProps: vp.keyProps,
+          keyPropsEn: vp.keyPropsEn,
+          gridIndex: vp.gridIndex,
+        }));
+        for (const vp of vpListForPrompts) {
+          if (!promptsByVpId[vp.id]) {
+            promptsByVpId[vp.id] = buildViewpointPromptForViewpoint(
+              {
+                name: parentSceneName,
+                location: parentScene.location,
+                visualPrompt: parentScene.visualPrompt,
+                notes: parentScene.notes,
+                time: parentScene.time,
+                atmosphere: parentScene.atmosphere,
+                architectureStyle: parentScene.architectureStyle,
+                colorPalette: parentScene.colorPalette,
+                eraDetails: parentScene.eraDetails,
+                lightingDesign: parentScene.lightingDesign,
+                spatialLayout: parentScene.spatialLayout,
+                keyProps: parentScene.keyProps,
+                tags: parentScene.tags,
+              },
+              vpListForPrompts,
+              vp,
+              { aspectRatio: snapshotAspectRatio, styleId: parentScene.styleId || snapshotStyleId, withAnchorRef: true, withFramingRef: false },
+            );
+          }
+        }
+
+        // 视角 id → 子场景图在本地的落盘路径（锚图命中视角时复用它当父场景封面，避免重复存盘）
+        const childImagePathByViewpointId: Record<string, string> = {};
 
         for (const vp of viewpointsToSave) {
           const imgData = viewpointImagesMap[vp.id];
@@ -1797,6 +2422,9 @@ ${gridItemsZh}
             'scenes',
             `${safeName}_${Date.now()}.png`
           );
+          if (localPath.startsWith('local-image://')) {
+            childImagePathByViewpointId[vp.id] = localPath;
+          }
 
           const variantId = addScene({
             name: variantName,
@@ -1814,6 +2442,8 @@ ${gridItemsZh}
             viewpointName: vp.name,
             shotIds: vp.shotIds,
             isViewpointVariant: true,
+            // 这张图实际用的提示词（右侧详情面板展示 + 单独重生成的编辑起点）
+            viewpointPrompt: promptsByVpId[vp.id],
           } as any);
           createdVariantIds.push(variantId);
 
@@ -1851,17 +2481,83 @@ ${gridItemsZh}
           }
         }
 
+        // 锚图作为父场景封面：
+        // - 锚图命中了某个宽景视角 → 直接复用那张子场景图，不重复存盘
+        // - 否则是「专用锚图」→ 单独存一份并归档到素材库
+        let localAnchorPath: string | null = null;
+        if (hdAnchorViewpointId && childImagePathByViewpointId[hdAnchorViewpointId]) {
+          localAnchorPath = childImagePathByViewpointId[hdAnchorViewpointId];
+          console.log('[AutoContactSheet] 父场景封面复用锚图所在的视角图:', hdAnchorViewpointId);
+        } else if (hdAnchorDataUrl) {
+          const anchorPath = await saveImageToLocal(
+            hdAnchorDataUrl,
+            'scenes',
+            `anchor-${parentScene.id}_${Date.now()}.png`,
+          );
+          if (anchorPath.startsWith('local-image://')) {
+            localAnchorPath = anchorPath;
+            const anchorAiFolder = getOrCreateCategoryFolder('ai-image');
+            addMediaFromUrl({
+              url: anchorPath,
+              name: `场景锚图-${parentSceneName}`,
+              type: 'image',
+              source: 'ai-image',
+              folderId: anchorAiFolder,
+              projectId: parentScene.projectId ?? snapshotProjectId ?? undefined,
+            });
+          }
+        }
+
         const viewpointsData = viewpointsToSave.map(vp => ({
           id: vp.id,
           name: vp.name,
           nameEn: vp.nameEn,
           shotIds: vp.shotIds,
           keyProps: vp.keyProps,
+          // 英文道具也要落盘：补跑失败视角时物件台账要靠它逐字还原
+          keyPropsEn: vp.keyPropsEn,
           gridIndex: vp.gridIndex,
         }));
         updateScene(parentScene.id, {
           contactSheetImage: localContactSheet,
           viewpoints: viewpointsData,
+          // 每张视角图实际用的提示词台账（右侧详情面板展示 + 单独重生成的编辑起点）
+          viewpointPrompts: { ...(parentScene.viewpointPrompts || {}), ...promptsByVpId },
+          // 锚图提示词作为父场景封面（概念图）的生成提示词
+          ...(hdAnchorPrompt ? { lastImagePrompt: hdAnchorPrompt } : {}),
+          // 逐视角生图的结局写进场景，卡片上会持久显示 —— 避免"糊了但不知道原因"
+          hdGeneration: viewpointHdMode === 'per-viewpoint'
+            ? (hdGenerationFailure
+                ? {
+                    status: 'failed' as const,
+                    message: hdGenerationFailure,
+                    at: Date.now(),
+                    // 整条链路挂了 = 所有视角都还是切割小图，都可补跑
+                    failedViewpointIds: viewpointsToSave.map(v => v.id),
+                    ...hdGenerationDiagnostics,
+                  }
+                : hdGenerationFailures.length > 0
+                  // 部分成功：可用，但必须让用户知道哪几张还是切割小图、以及为什么
+                  ? {
+                      status: 'partial' as const,
+                      message: `逐视角 ${viewpointResolution}：${hdGenerationSucceeded}/${viewpointsToSave.length} 张 · ${Math.round(hdGenerationElapsedMs / 1000)} 秒`
+                        + ` · 未成功：${hdGenerationFailures.map(f => `${f.name}（${f.error}）`).join('；')}`
+                        + hdGenerationSpeedNote,
+                      at: Date.now(),
+                      // 记住失败的是哪几个视角，好让「重试失败视角」只补跑这些
+                      failedViewpointIds: hdGenerationFailures.map(f => f.viewpointId),
+                      ...hdGenerationDiagnostics,
+                    }
+                  : {
+                      status: 'ok' as const,
+                      message: `逐视角 ${viewpointResolution}：${hdGenerationSucceeded}/${viewpointsToSave.length} 张 · ${Math.round(hdGenerationElapsedMs / 1000)} 秒`
+                        + (hdGenerationRecovered > 0 ? `（其中 ${hdGenerationRecovered} 张重试后成功）` : '')
+                        + hdGenerationSpeedNote,
+                      at: Date.now(),
+                      ...hdGenerationDiagnostics,
+                    })
+            : { status: 'skipped' as const, message: '当前为联合图切割模式', at: Date.now() },
+          ...(localAnchorPath ? { referenceImage: localAnchorPath } : {}),
         } as any);
 
         // ==================== 完成 ====================
@@ -1883,6 +2579,7 @@ ${gridItemsZh}
           setContactSheetTask(parentSceneId, null);
         }, 3000);
 
+        resolve(true);
       } catch (error) {
         const err = error as Error;
         console.error('[AutoContactSheet] 自动流水线失败:', err);
@@ -1892,9 +2589,91 @@ ${gridItemsZh}
         setTimeout(() => {
           setContactSheetTask(parentSceneId, null);
         }, 10000);
+        resolve(false);
       }
     })();
+    });
   };
+
+  // ===== 场景批量生成队列消费（剧本「生成本集场景背景」/ 画廊「重新生成联合图」共用）=====
+  const autoGenerateRef = useRef(handleAutoGenerateContactSheet);
+  autoGenerateRef.current = handleAutoGenerateContactSheet;
+  const pendingSceneQueueLength = useMediaPanelStore((s) => s.pendingSceneQueue.length);
+  const sceneQueueRunningRef = useRef(false);
+  useEffect(() => {
+    const runSceneQueueIfNeeded = async () => {
+      if (sceneQueueRunningRef.current) return;
+      if (useMediaPanelStore.getState().pendingSceneQueue.length === 0) return;
+      sceneQueueRunningRef.current = true;
+      let done = 0;
+      let failed = 0;
+      let handled = 0;
+      try {
+        for (;;) {
+          const item = useMediaPanelStore.getState().shiftPendingSceneQueue();
+          if (!item) break;
+          handled++;
+          try {
+            // 填充左栏状态（流水线快照依赖这些状态）
+            setName(item.name || '');
+            setLocation(item.location || '');
+            if (item.time) setTime(item.time);
+            if (item.atmosphere) setAtmosphere(item.atmosphere);
+            if (item.visualPrompt) setVisualPrompt(item.visualPrompt);
+            if (item.tags) setTags(item.tags);
+            if (item.notes) setNotes(item.notes);
+            if (item.styleId) setStyleId(item.styleId);
+            setPendingContactSheetPrompts(item.contactSheetPrompts || []);
+            setPendingViewpoints(item.viewpoints || []);
+            setExtractedViewpoints([]);
+            setSplitViewpointImages({});
+            setContactSheetImage(null);
+
+            const pages = item.contactSheetPrompts?.length ?? 0;
+            if (pages === 0) {
+              console.warn('[SceneQueue] 队列项缺少联合图提示词，跳过:', item.name);
+              failed++;
+              continue;
+            }
+
+            let sceneOk = false;
+            for (let page = 0; page < pages; page++) {
+              const pagePrompt = item.contactSheetPrompts![page];
+              setCurrentPageIndex(page);
+              setContactSheetPrompt(pagePrompt.prompt);
+              setContactSheetPromptZh(pagePrompt.promptZh || null);
+              if (pagePrompt.gridLayout?.rows === 2 && pagePrompt.gridLayout?.cols === 2) {
+                setContactSheetLayout('2x2');
+              } else {
+                setContactSheetLayout('3x3');
+              }
+              const callOpts = item.targetParentSceneId
+                ? { parentSceneId: item.targetParentSceneId }
+                : (page === 0 && item.sourceScriptSceneId ? { scriptSceneId: item.sourceScriptSceneId } : {});
+              const ok = await autoGenerateRef.current(callOpts);
+              if (!ok) break;
+              sceneOk = true;
+            }
+            if (sceneOk) done++; else failed++;
+          } catch (err) {
+            console.error('[SceneQueue] 场景处理异常:', item.name, err);
+            failed++;
+          }
+        }
+        if (handled > 0) {
+          if (failed === 0) toast.success(`批量场景生成完成：${done} 个场景已保存`);
+          else toast.warning(`批量场景生成完成：成功 ${done} 个，失败 ${failed} 个`);
+        }
+      } finally {
+        sceneQueueRunningRef.current = false;
+      }
+      // 执行期间可能又有新任务入队（如用户又点了批量按钮），继续处理
+      if (useMediaPanelStore.getState().pendingSceneQueue.length > 0) {
+        await runSceneQueueIfNeeded();
+      }
+    };
+    void runSceneQueueIfNeeded();
+  }, [pendingSceneQueueLength]);
 
   /**
    * 清除批量四视图状态
@@ -1912,9 +2691,9 @@ ${gridItemsZh}
       return;
     }
 
-    const featureConfig = getFeatureConfig('character_generation');
+    const featureConfig = getSceneImageFeatureConfig();
     if (!featureConfig) {
-      toast.error(getFeatureNotConfiguredMessage('character_generation'));
+      toast.error(getSceneImageNotConfiguredMessage());
       return;
     }
 
@@ -2000,9 +2779,9 @@ No characters, empty environment.`;
           }
         }
 
-        // 生成图片
+        // 生成图片（纯环境空镜保障）
         const result = await generateSceneImageAPI({
-          prompt: promptEn,
+          prompt: (await ensureEnvironmentOnlyPrompt(promptEn)).prompt,
           negativePrompt,
           aspectRatio: orthographicAspectRatio,
           styleId: childScene.styleId || styleId,
@@ -2190,9 +2969,9 @@ ${anchor} 的背面直视镜头。展示后部结构。背景是物体面向的�
       return;
     }
 
-    const featureConfig = getFeatureConfig('character_generation');
+    const featureConfig = getSceneImageFeatureConfig();
     if (!featureConfig) {
-      toast.error(getFeatureNotConfiguredMessage('character_generation'));
+      toast.error(getSceneImageNotConfiguredMessage());
       return;
     }
 
@@ -2760,6 +3539,11 @@ ${anchor} 的背面直视镜头。展示后部结构。背景是物体面向的�
     const currentPageViewpointsWithIndexes = pendingViewpoints
       .filter(v => v.pageIndex === currentPageIndex)
       .sort((a, b) => a.gridIndex - b.gridIndex);
+
+    // 当前页要展示的视角（切割结果/提示词弹窗共用）
+    const currentPageVpsAll = pendingViewpoints.filter(v => v.pageIndex === currentPageIndex);
+    const viewpointsToDisplay = currentPageVpsAll.length > 0 ? currentPageVpsAll : extractedViewpoints;
+    const dialogVp = viewpointsToDisplay.find(v => v.id === promptDialogViewpointId);
     
     return (
       <div className="h-full flex flex-col">
@@ -2901,11 +3685,126 @@ ${anchor} 的背面直视镜头。展示后部结构。背景是物体面向的�
               </div>
             </div>
 
+            {/* 视角产出方式 — 决定切割后每格的分辨率 */}
+            <div className="space-y-1.5">
+              <Label className="text-xs">视角图产出方式</Label>
+              <ToggleGroup
+                type="single"
+                value={viewpointHdMode}
+                onValueChange={(v) => {
+                  if (v === 'split' || v === 'per-viewpoint') setViewpointHdMode(v);
+                }}
+                className="justify-start"
+              >
+                <ToggleGroupItem value="per-viewpoint" className="text-xs px-2.5 h-7 data-[state=on]:bg-primary data-[state=on]:text-primary-foreground">
+                  逐视角 2K（清晰）
+                </ToggleGroupItem>
+                <ToggleGroupItem value="split" className="text-xs px-2.5 h-7 data-[state=on]:bg-primary data-[state=on]:text-primary-foreground">
+                  联合图切割（省额度）
+                </ToggleGroupItem>
+              </ToggleGroup>
+              <p className="text-[11px] leading-snug text-muted-foreground">
+                {viewpointHdMode === 'per-viewpoint'
+                  ? (() => {
+                      const n = Math.max(1, (pendingViewpoints.filter(v => v.pageIndex === currentPageIndex).length || extractedViewpoints.length) || 6);
+                      // 锚图若命中一个宽景视角就直接算作它的成片（n 次）；否则需要额外生成一张专用锚图（n+1 次）
+                      return `每个视角单独出图，先做一张锚图锁住空间/物件/光照/风格，分辨率不被格子数除；消耗 ${n}~${n + 1} 次生图 API，锚图会作为父场景封面展示。`;
+                    })()
+                  : '只切联合图，消耗 1 次生图 API；但每格分辨率 = 总分辨率 ÷ 格子数，九宫格下会明显模糊。'}
+              </p>
+              {viewportModelResolutionWarning && (
+                <p className="text-[11px] leading-snug text-amber-600">
+                  ⚠ {viewportModelResolutionWarning}
+                </p>
+              )}
+            </div>
+
+            {/* 逐视角单张分辨率：真 2K 会慢 2.4 倍，取舍交给用户 */}
+            {viewpointHdMode === 'per-viewpoint' && (
+              <div className="space-y-1.5">
+                <Label className="text-xs">逐视角分辨率</Label>
+                <ToggleGroup
+                  type="single"
+                  value={viewpointResolution}
+                  onValueChange={(v) => {
+                    if (v !== '1K' && v !== '2K') return;
+                    setViewpointResolution(v);
+                    setGenerationPrefs({ viewpointResolution: v });
+                  }}
+                  className="justify-start"
+                >
+                  <ToggleGroupItem value="2K" className="text-xs px-2.5 h-7 data-[state=on]:bg-primary data-[state=on]:text-primary-foreground">
+                    2K 清晰（2048×1152）
+                  </ToggleGroupItem>
+                  <ToggleGroupItem value="1K" className="text-xs px-2.5 h-7 data-[state=on]:bg-primary data-[state=on]:text-primary-foreground">
+                    1K 快（1280×720）
+                  </ToggleGroupItem>
+                </ToggleGroup>
+                <p className="text-[11px] leading-snug text-muted-foreground">
+                  {viewpointResolution === '2K'
+                    ? '实测单张约 65 秒（真 2048×1152）。嫌慢可切 1K 先试构图。'
+                    : '实测单张约 27 秒（1280×720），约为 2K 的一半时间。'}
+                </p>
+              </div>
+            )}
+
+            {/* 逐视角并发数：调大不一定更快，所以附上上一次的实测并行度 */}
+            {viewpointHdMode === 'per-viewpoint' && (
+              <div className="space-y-1.5">
+                <Label className="text-xs">逐视角并发</Label>
+                <ToggleGroup
+                  type="single"
+                  value={String(viewpointConcurrency)}
+                  onValueChange={(v) => {
+                    const n = Number(v);
+                    if (!n) return;
+                    setViewpointConcurrency(n);
+                    setGenerationPrefs({ viewpointConcurrency: n });
+                  }}
+                  className="justify-start"
+                >
+                  {[1, 2, 3, 4].map((n) => (
+                    <ToggleGroupItem
+                      key={n}
+                      value={String(n)}
+                      className="text-xs px-3 h-7 data-[state=on]:bg-primary data-[state=on]:text-primary-foreground"
+                    >
+                      {n}
+                    </ToggleGroupItem>
+                  ))}
+                </ToggleGroup>
+                <p className="text-[11px] leading-snug text-muted-foreground">
+                  锚图始终先单独出一张（后面每个视角都拿它当参考锁一致性），其余视角按这个数量并发。
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !viewpointUseFramingRefs;
+                    setViewpointUseFramingRefs(next);
+                    setGenerationPrefs({ viewpointUseFramingRefs: next });
+                  }}
+                  className="flex items-center gap-1.5 text-[11px] text-muted-foreground hover:text-foreground"
+                >
+                  {viewpointUseFramingRefs ? <CheckSquare className="h-3.5 w-3.5" /> : <Square className="h-3.5 w-3.5" />}
+                  带构图参考图（联合图对应格）——更贴合原构图，但每张多一张参考图
+                </button>
+                {lastParallelismVerdict ? (
+                  <p className="text-[11px] leading-snug text-amber-600">📊 上次实测：{lastParallelismVerdict}</p>
+                ) : (
+                  <p className="text-[11px] leading-snug text-muted-foreground">
+                    跑一批就会做一次并发体检：若实测并行度 ≈1，说明端点在排队串行处理，调大并发只会更慢、更容易超时。
+                  </p>
+                )}
+              </div>
+            )}
+
+            {renderViewpointRetryBlock()}
+
             {/* 一键生成联合图（自动生成→切割→保存） */}
             {!contactSheetImage && (
               <div className="space-y-2">
-                <Button 
-                  onClick={handleAutoGenerateContactSheet} 
+                <Button
+                  onClick={() => { void handleAutoGenerateContactSheet(); }}
                   className="w-full"
                   disabled={isGeneratingContactSheet}
                 >
@@ -3027,24 +3926,41 @@ ${anchor} 的背面直视镜头。展示后部结构。背景是物体面向的�
               // 优先使用 pendingViewpoints，否则用 extractedViewpoints
               const currentPageVps = pendingViewpoints.filter(v => v.pageIndex === currentPageIndex);
               const viewpointsToDisplay = currentPageVps.length > 0 ? currentPageVps : extractedViewpoints;
-              
+
               // 根据宽高比决定切割结果的显示比例
               const aspectClass = contactSheetAspectRatio === '9:16' ? 'aspect-[9/16]' : 'aspect-video';
               // 9:16 竖屏时用 2 列，16:9 横屏时用 3 列
               const gridCols = contactSheetAspectRatio === '9:16' ? 'grid-cols-2' : 'grid-cols-3';
-              
+
+              // 2K 高清重生成相关
+              const regenerableViewpointIds = viewpointsToDisplay.filter(vp => splitViewpointImages[vp.id]?.imageUrl).map(vp => vp.id);
+              const selectedRegenerableIds = regenerableViewpointIds.filter(id => selectedSplitIds.has(id));
+              const allSelected = regenerableViewpointIds.length > 0 && selectedRegenerableIds.length === regenerableViewpointIds.length;
+              const anyGenerating = Object.values(splitRegenStatus).some(s => s === 'generating');
+
               return (
                 <div className="space-y-2">
-                  <Label className="text-xs">切割结果 ({contactSheetAspectRatio})</Label>
+                  <div className="flex items-center justify-between">
+                    <Label className="text-xs">切割结果 ({contactSheetAspectRatio})</Label>
+                    <button
+                      className="text-[10px] text-muted-foreground hover:text-foreground flex items-center gap-1"
+                      onClick={() => setSelectedSplitIds(allSelected ? new Set() : new Set(regenerableViewpointIds))}
+                    >
+                      {allSelected ? <CheckSquare className="h-3 w-3" /> : <Square className="h-3 w-3" />}
+                      {allSelected ? '取消全选' : '全选'}
+                    </button>
+                  </div>
                   <div className={`grid ${gridCols} gap-2`}>
                     {viewpointsToDisplay.map((vp) => {
                       const imgData = splitViewpointImages[vp.id];
+                      const regenStatus = splitRegenStatus[vp.id];
+                      const isSelected = selectedSplitIds.has(vp.id);
                       return (
                         <div key={vp.id} className="space-y-1">
-                          <div className={`relative ${aspectClass} rounded overflow-hidden border bg-muted`}>
+                          <div className={`relative ${aspectClass} rounded overflow-hidden border bg-muted ${isSelected ? 'border-primary ring-1 ring-primary' : ''}`}>
                             {imgData ? (
-                              <img 
-                                src={imgData.imageUrl} 
+                              <img
+                                src={imgData.imageUrl}
                                 alt={vp.name}
                                 className="w-full h-full object-cover"
                               />
@@ -3052,6 +3968,60 @@ ${anchor} 的背面直视镜头。展示后部结构。背景是物体面向的�
                               <div className="w-full h-full flex items-center justify-center">
                                 <ImageIcon className="h-4 w-4 text-muted-foreground" />
                               </div>
+                            )}
+                            {/* 勾选框 */}
+                            {imgData && (
+                              <button
+                                className={cn(
+                                  "absolute top-1 right-1 rounded p-0.5 bg-black/50 text-white transition-colors hover:bg-black/70",
+                                  isSelected && "bg-primary text-primary-foreground"
+                                )}
+                                title={isSelected ? "取消选择" : "选择进行 2K 重生成"}
+                                onClick={() => toggleSplitSelection(vp.id)}
+                              >
+                                {isSelected ? <CheckSquare className="h-3.5 w-3.5" /> : <Square className="h-3.5 w-3.5" />}
+                              </button>
+                            )}
+                            {/* 2K 重生成状态角标 */}
+                            {imgData && regenStatus === 'done' && regeneratedSplitIds.has(vp.id) && (
+                              <div className="absolute top-1 left-1 bg-green-500 text-white text-[8px] px-1 py-0.5 rounded font-medium">
+                                2K
+                              </div>
+                            )}
+                            {imgData && regenStatus === 'error' && (
+                              <button
+                                className="absolute top-1 left-1 bg-red-500 hover:bg-red-600 text-white text-[8px] px-1 py-0.5 rounded font-medium"
+                                title="重生成失败，点击重试"
+                                onClick={() => handleRegenerateSplit([vp.id])}
+                              >
+                                失败·重试
+                              </button>
+                            )}
+                            {/* 单个 2K 重生成按钮 */}
+                            {imgData && (
+                              <button
+                                className="absolute bottom-1 right-1 bg-black/60 hover:bg-black/80 text-white rounded p-1 transition-colors disabled:opacity-60"
+                                title="重新生成为 2K 高清"
+                                disabled={regenStatus === 'generating' || anyGenerating}
+                                onClick={() => handleRegenerateSplit([vp.id])}
+                              >
+                                {regenStatus === 'generating' ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <Wand2 className="h-3 w-3" />
+                                )}
+                              </button>
+                            )}
+                            {/* 查看/编辑这张图的提示词 + 单独重新生成 */}
+                            {imgData && (
+                              <button
+                                className="absolute bottom-1 left-1 bg-black/60 hover:bg-black/80 text-white rounded p-1 transition-colors disabled:opacity-60"
+                                title="查看/编辑这张图的提示词，只重新生成这一张"
+                                disabled={isRegeneratingViewpoint}
+                                onClick={(e) => { e.stopPropagation(); handleOpenViewpointPrompt(vp); }}
+                              >
+                                <FileText className="h-3 w-3" />
+                              </button>
                             )}
                           </div>
                           <div className="text-[10px] text-center text-muted-foreground truncate">
@@ -3061,7 +4031,25 @@ ${anchor} 的背面直视镜头。展示后部结构。背景是物体面向的�
                       );
                     })}
                   </div>
-                  <Button onClick={handleSaveViewpointImages} className="w-full">
+                  <Button
+                    onClick={() => handleRegenerateSplit(selectedRegenerableIds)}
+                    className="w-full"
+                    variant="outline"
+                    disabled={selectedRegenerableIds.length === 0 || anyGenerating}
+                  >
+                    {anyGenerating ? (
+                      <>
+                        <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                        重生成中{splitRegenProgress ? ` (${splitRegenProgress.current}/${splitRegenProgress.total})` : ''}...
+                      </>
+                    ) : (
+                      <>
+                        <Wand2 className="h-4 w-4 mr-2" />
+                        重生成选中 ({selectedRegenerableIds.length}) 为 2K
+                      </>
+                    )}
+                  </Button>
+                  <Button onClick={handleSaveViewpointImages} className="w-full" disabled={anyGenerating}>
                     <Check className="h-4 w-4 mr-2" />
                     保存视角图片到场景
                   </Button>
@@ -3076,6 +4064,66 @@ ${anchor} 的背面直视镜头。展示后部结构。背景是物体面向的�
             💡 点击「生成联合图」后自动完成切割和保存，可连续发起多个任务
           </p>
         </div>
+
+        {/* 单视角提示词查看/编辑 + 单独重新生成 */}
+        <Dialog
+          open={!!promptDialogViewpointId}
+          onOpenChange={(open) => {
+            if (!open && !isRegeneratingViewpoint) setPromptDialogViewpointId(null);
+          }}
+        >
+          <DialogContent className="max-w-2xl">
+            <DialogHeader>
+              <DialogTitle>
+                视角「{dialogVp?.name || ''}」生成提示词
+              </DialogTitle>
+            </DialogHeader>
+            <div className="space-y-2">
+              <Textarea
+                value={promptDialogText}
+                onChange={(e) => setPromptDialogText(e.target.value)}
+                className="min-h-[260px] text-xs resize-y font-mono"
+                placeholder="编辑此提示词后点「单独重新生成此图」，只重出这一张，不影响其他视角（锚图沿用父场景封面保证一致）"
+                disabled={isRegeneratingViewpoint}
+              />
+              <p className="text-[11px] leading-snug text-muted-foreground">
+                💡 提示词为英文（生图请求实际发送的内容）。修改后重新生成会按新文本出图，
+                并自动补上「锚图锁定」指令 —— 锚图沿用父场景封面，构图沿用当前这一格；
+                若已保存过，原图会先归档到历史图片（可恢复）。
+              </p>
+            </div>
+            <DialogFooter>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={!promptDialogText.trim()}
+                onClick={() => {
+                  navigator.clipboard.writeText(promptDialogText);
+                  toast.success('提示词已复制');
+                }}
+              >
+                <Copy className="h-3 w-3 mr-1" />复制
+              </Button>
+              <Button
+                size="sm"
+                disabled={isRegeneratingViewpoint || !promptDialogText.trim()}
+                onClick={() => { void handleRegenerateSingleViewpoint(); }}
+              >
+                {isRegeneratingViewpoint ? (
+                  <>
+                    <Loader2 className="h-4 w-4 mr-1 animate-spin" />
+                    重新生成中...（单张约 1-3 分钟）
+                  </>
+                ) : (
+                  <>
+                    <Wand2 className="h-4 w-4 mr-1" />
+                    单独重新生成此图
+                  </>
+                )}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
       </div>
     );
   }
@@ -3258,6 +4306,9 @@ ${anchor} 的背面直视镜头。展示后部结构。背景是物体面向的�
       {/* Action buttons */}
       <div className="p-3 border-t space-y-2">
         {/* 批量四视图按钮（在保存联合图视角后显示） */}
+        {/* 父场景：某些视角还是切割小图时，就地补跑（不需要先进联合图模式） */}
+        {renderViewpointRetryBlock()}
+
         {savedChildSceneIds.length > 0 && (
           <div className="p-3 rounded-lg border-2 border-dashed border-primary/50 bg-primary/5 space-y-2">
             <div className="text-xs text-center">

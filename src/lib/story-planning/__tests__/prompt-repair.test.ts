@@ -73,4 +73,78 @@ describe('timeline prompt repair', () => {
     expect(String(vi.mocked(callFeatureAPI).mock.calls[0]?.[2])).toContain(invalidBundle.videoPromptZh);
     expect(String(vi.mocked(callFeatureAPI).mock.calls[0]?.[2])).toContain('requiredEnd":5');
   });
+
+  it('also repairs bundles whose first-frame prompt is deficient, without touching timelines', async () => {
+    const deficient = bundle('shot_1', '0-5 秒，甲走向门。', '0-5s, she walks to the door.');
+    const replacement = {
+      ...deficient,
+      imagePromptZh: '中近景，机位平视。前景是虚焦的门框，中景为甲半身。一盏顶灯提供柔和侧光，右侧落入阴影。整体色调冷灰，低饱和。',
+      imagePrompt: 'Medium close-up at eye level. Foreground is a defocused door frame, midground her torso. A soft ceiling light provides side light while the right side falls into shadow. Cool grey palette, low saturation.',
+    };
+    vi.mocked(callFeatureAPI).mockResolvedValue(JSON.stringify({
+      meta: metadata, status: 'validated', data: { bundles: [replacement] }, warnings: [],
+    }));
+
+    const result = await repairScenePromptTimelines(
+      { projectId: 'project_1', scene: { id: 'scene_1' }, rawScene: { content: '甲走向门。' }, memory: { text: '' } } as never,
+      { meta: { artifactId: 'art_shots' }, data: { totalDuration: 5, shots: [shot('shot_1', 1)] } },
+      { meta: { artifactId: 'art_prompts' }, data: { bundles: [deficient] } },
+      {
+        passed: false, score: 80,
+        issues: [{ code: 'IMAGE_PROMPT_LACKS_ELEMENTS', severity: 'error', plannedShotId: 'shot_1', field: 'imagePromptZh', message: '只写到 1/4 类要素' }],
+        autoFixes: [],
+      },
+      'run_1',
+      'task_1',
+    );
+
+    expect(result?.data.bundles[0].imagePromptZh).toBe(replacement.imagePromptZh);
+    expect(String(vi.mocked(callFeatureAPI).mock.calls[0]?.[2])).toContain('IMAGE_PROMPT_LACKS_ELEMENTS');
+    // 焦点指令写在 systemPrompt 里：只有首帧问题时应注入首帧要求，且不注入时间线约束，
+    // 否则会连带把已经合格的视频提示词改坏。
+    const systemPrompt = String(vi.mocked(callFeatureAPI).mock.calls[0]?.[1]);
+    expect(systemPrompt).toContain('imagePromptIssues');
+    expect(systemPrompt).toContain('七类要素');
+    expect(systemPrompt).not.toContain('timelineRequirements 是逐镜不可变约束');
+  });
+
+  it('also repairs deficient end-frame prompts, and only those shots', async () => {
+    const endFrameShot = { ...shot('shot_1', 1), needsEndFrame: true, endState: '停在门前' };
+    const deficient = { ...bundle('shot_1', '0-5 秒，甲走向门。', '0-5s, she walks to the door.'), endFramePromptZh: '尾帧，安静。', endFramePrompt: 'The end frame.' };
+    const replacement = {
+      ...deficient,
+      endFramePromptZh: '中近景，甲停在门前，双手垂在身侧。顶灯暖黄柔光，右侧墙面落入阴影，前景虚焦的门框保持与首帧一致。整体色调冷灰，低饱和。',
+      endFramePrompt: 'Medium close-up; she stops at the doorway, arms at her sides. Warm ceiling light from above, the right wall in shadow, defocused door frame in the foreground matching the first frame. Cool grey palette, low saturation.',
+    };
+    vi.mocked(callFeatureAPI).mockResolvedValue(JSON.stringify({
+      meta: metadata, status: 'validated', data: { bundles: [replacement] }, warnings: [],
+    }));
+
+    const result = await repairScenePromptTimelines(
+      { projectId: 'project_1', scene: { id: 'scene_1' }, rawScene: { content: '甲走向门。' }, memory: { text: '' } } as never,
+      { meta: { artifactId: 'art_shots' }, data: { totalDuration: 5, shots: [endFrameShot] } },
+      { meta: { artifactId: 'art_prompts' }, data: { bundles: [deficient] } },
+      {
+        passed: false, score: 75,
+        issues: [
+          { code: 'END_FRAME_PROMPT_TOO_SHORT', severity: 'error', plannedShotId: 'shot_1', field: 'endFramePromptZh', message: '尾帧提示词过短' },
+          { code: 'END_FRAME_LACKS_ELEMENTS', severity: 'warning', plannedShotId: 'shot_1', field: 'endFramePromptZh', message: '尾帧只写到 0/4 类要素' },
+        ],
+        autoFixes: [],
+      },
+      'run_1',
+      'task_1',
+    );
+
+    expect(result?.data.bundles[0].endFramePromptZh).toBe(replacement.endFramePromptZh);
+    const systemPrompt = String(vi.mocked(callFeatureAPI).mock.calls[0]?.[1]);
+    const userPrompt = String(vi.mocked(callFeatureAPI).mock.calls[0]?.[2]);
+    // 只有尾帧问题时只注入尾帧要求，不要顺带重写首帧与视频提示词
+    expect(systemPrompt).toContain('endFrameIssues');
+    expect(systemPrompt).toContain('endState');
+    expect(systemPrompt).not.toContain('timelineRequirements 是逐镜不可变约束');
+    expect(systemPrompt).not.toContain('imagePromptIssues 指出的');
+    expect(userPrompt).toContain('END_FRAME_PROMPT_TOO_SHORT');
+    expect(userPrompt).toContain('停在门前');
+  });
 });

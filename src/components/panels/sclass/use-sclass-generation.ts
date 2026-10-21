@@ -37,6 +37,7 @@ import {
   convertToHttpUrl,
   saveVideoLocally,
   isContentModerationError,
+  type VideoFrameRole,
 } from "../director/use-video-generation";
 import {
   buildGroupPrompt,
@@ -101,25 +102,30 @@ export function useSClassGeneration() {
   const prepareImageUrls = useCallback(
     async (
       refs: AssetRef[]
-    ): Promise<Array<{ url: string; role: "first_frame" | "last_frame" }>> => {
+    ): Promise<Array<{ url: string; role: VideoFrameRole }>> => {
       const imageWithRoles: Array<{
         url: string;
-        role: "first_frame" | "last_frame";
+        role: VideoFrameRole;
       }> = [];
 
-      for (let i = 0; i < refs.length; i++) {
-        const ref = refs[i];
+      for (const ref of refs) {
         const httpUrl = await convertToHttpUrl(ref.localUrl, {
           fallbackHttpUrl: ref.httpUrl,
           uploadName: ref.fileName,
         });
-        if (httpUrl) {
-          // 第一张图作为 first_frame，其余作为 last_frame
-          imageWithRoles.push({
-            url: httpUrl,
-            role: i === 0 ? "first_frame" : "last_frame",
-          });
-        }
+        if (!httpUrl) continue;
+        // 角色必须按素材用途判定，**不能**按下标。
+        // refs.images 的构成是 [格子图, ...角色参考图, ...场景参考图]，
+        // 照下标给「除第一张外全是 last_frame」会把角色参考图当成视频末帧发出去
+        // （unified 分支会取到第一张角色立绘作为 metadata.image_end）。
+        const isFirstFrame = ref.purpose === 'first_frame'
+          || ref.purpose === 'grid_image'
+          // purpose 缺失时的旧数据兜底：只有序号 0 有可能是首帧
+          || (ref.purpose === undefined && refs.indexOf(ref) === 0);
+        imageWithRoles.push({
+          url: httpUrl,
+          role: isFirstFrame ? 'first_frame' : 'reference_image',
+        });
       }
 
       return imageWithRoles;

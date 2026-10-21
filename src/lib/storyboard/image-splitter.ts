@@ -555,7 +555,13 @@ export async function splitStoryboardImage(
   // 计算裁剪参数（如果比例不匹配，进行居中裁剪修正）
   let cropX = 0, cropY = 0, cropW = cellWidth, cropH = cellHeight;
   let outputWidth: number, outputHeight: number;
-  
+
+  // 网格应当是方阵（cols === rows），此时整图比例 == 每格比例，下面的居中裁剪
+  // 只会削掉边缘分隔线级别的像素。一旦偏差超出容差，说明布局与画布比例不自洽，
+  // 继续静默裁剪会直接切掉画面（历史上 2 场景丢 50%、10 场景丢 60%），必须告警。
+  const RATIO_TOLERANCE = 0.03;
+  const ratioDeviation = Math.abs(rawRatio - targetRatio) / targetRatio;
+
   if (Math.abs(rawRatio - targetRatio) < 0.01) {
     // 宽高比已经接近目标，直接使用
     outputWidth = cellWidth;
@@ -583,6 +589,16 @@ export async function splitStoryboardImage(
   } else {
     // 9:16
     outputWidth = Math.round(outputHeight * 9 / 16);
+  }
+
+  if (ratioDeviation > RATIO_TOLERANCE) {
+    const keptArea = (outputWidth * outputHeight) / (cellWidth * cellHeight);
+    console.warn(
+      `[ImageSplitter] ⚠ 网格比例与画布比例不自洽：格子 ${cellWidth}x${cellHeight} (${rawRatio.toFixed(3)}) `
+      + `vs 目标 ${targetRatio.toFixed(3)}，偏差 ${(ratioDeviation * 100).toFixed(1)}%。`
+      + `居中裁剪后每格只保留约 ${(keptArea * 100).toFixed(0)}% 的画面。`
+      + ' 应使用方阵网格（cols === rows）以保证整图比例 == 每格比例。',
+    );
   }
   
   // Calculate Safety Margin (Inset) - 在裁剪后的区域内再收缩

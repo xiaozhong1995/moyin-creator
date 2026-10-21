@@ -4,6 +4,7 @@
 import { app, BrowserWindow, ipcMain, protocol, net, dialog, shell } from 'electron'
 import path from 'node:path'
 import fs from 'node:fs'
+import { Readable } from 'node:stream'
 import https from 'node:https'
 import http from 'node:http'
 import os from 'node:os'
@@ -27,6 +28,140 @@ export const MAIN_DIST = path.join(__dirname)
 export const RENDERER_DIST = path.join(__dirname, '../renderer')
 
 process.env.VITE_PUBLIC = VITE_DEV_SERVER_URL ? path.join(process.env.APP_ROOT, 'public') : RENDERER_DIST
+
+// ==================== MONOFORM 白模预演静态服务 ====================
+// 承载 monoform-previs-studio 的构建产物（白模预演编辑器），
+// 供 H3 工作台的全能参考模式以 iframe 方式嵌入。
+// 只监听 127.0.0.1 + 随机端口，不对外网暴露；随应用打包到 resources/monoform。
+const MONOFORM_RESOURCE_DIR = path.join(process.env.APP_ROOT, 'resources', 'monoform')
+const MONOFORM_DEV_SERVER_URL = process.env['MONOFORM_DEV_SERVER_URL'] || ''
+let monoformStaticServer: http.Server | null = null
+let monoformPort = 0
+
+const MONOFORM_MIME: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.svg': 'image/svg+xml',
+  '.glb': 'model/gltf-binary',
+  '.fbx': 'application/octet-stream',
+  '.mp4': 'video/mp4',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.md': 'text/markdown; charset=utf-8',
+  '.ico': 'image/x-icon',
+  '.txt': 'text/plain; charset=utf-8',
+}
+
+function mimeForFile(filePath: string): string {
+  const ext = path.extname(filePath).toLowerCase()
+  return MONOFORM_MIME[ext] || 'application/octet-stream'
+}
+
+/** 在 127.0.0.1 上启动 monoform 静态文件服务（幂等：已启动则复用） */
+function startMonoformStaticServer(): Promise<string | null> {
+  if (monoformStaticServer) {
+    return Promise.resolve(`http://127.0.0.1:${monoformPort}`)
+  }
+  if (!fs.existsSync(MONOFORM_RESOURCE_DIR)) {
+    console.warn('[monoform] 资源目录不存在，白模预演不可用:', MONOFORM_RESOURCE_DIR)
+    return Promise.resolve(null)
+  }
+  monoformStaticServer = http.createServer((req, res) => {
+    try {
+      const urlPath = decodeURIComponent((req.url || '/').split('?')[0])
+      const relative = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '')
+      // 防目录穿越：只允许访问资源目录内部
+      const filePath = path.normalize(path.join(MONOFORM_RESOURCE_DIR, relative))
+      if (!filePath.startsWith(MONOFORM_RESOURCE_DIR + path.sep) && filePath !== MONOFORM_RESOURCE_DIR) {
+        res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' })
+        res.end('Forbidden')
+        return
+      }
+      fs.readFile(filePath, (err, data) => {
+        if (err) {
+          // SPA fallback：不存在的路径回退到 index.html（前端路由）
+          if (err.code === 'ENOENT' || err.code === 'EISDIR') {
+            fs.readFile(path.join(MONOFORM_RESOURCE_DIR, 'index.html'), (err2, indexData) => {
+              if (err2) {
+                res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
+                res.end('Not Found')
+                return
+              }
+              res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+              res.end(indexData)
+            })
+            return
+          }
+          res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' })
+          res.end('Server Error')
+          return
+        }
+        res.writeHead(200, { 'Content-Type': mimeForFile(filePath) })
+        res.end(data)
+      })
+    } catch {
+      res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' })
+      res.end('Server Error')
+    }
+  })
+  return new Promise((resolve) => {
+    monoformStaticServer!.listen(0, '127.0.0.1', () => {
+      const address = monoformStaticServer!.address()
+      if (address && typeof address === 'object') {
+        monoformPort = address.port
+      }
+      resolve(`http://127.0.0.1:${monoformPort}`)
+    })
+  })
+}
+
+/** 停止 monoform 静态服务（应用退出时调用） */
+function stopMonoformStaticServer() {
+  if (monoformStaticServer) {
+    monoformStaticServer.close()
+    monoformStaticServer = null
+    monoformPort = 0
+  }
+}
+
+/**
+ * 获取 monoform 白模预演的基址 URL。
+ * - 渲染进程请求时返回可用的 iframe 地址
+ * - 开发环境可用 MONOFORM_DEV_SERVER_URL 指向 monoform 自己的 Vite dev server
+ */
+async function getMonoformBaseUrl(): Promise<string | null> {
+  if (MONOFORM_DEV_SERVER_URL.trim()) {
+    return MONOFORM_DEV_SERVER_URL.trim()
+  }
+  return startMonoformStaticServer()
+}
+
+/**
+ * 只用 HTTP/1.1 与中转站通信，禁用 QUIC(HTTP/3) 与 HTTP/2。
+ *
+ * 实测（2026-09-25，Chromium netlog 实证）：App 的生图请求会被绑定到
+ * **正在 GOAWAY 的 QUIC 连接池**（`HTTP_STREAM_JOB_BOUND_TO_QUIC_SESSION_POOL_JOB`
+ * 之后再无任何事件），既不返回、也不报错、也不回落到 TCP，只能干等到
+ * 10 分钟超时 —— 表现就是「一轮生图 30 分钟、甚至一张都出不来」。
+ * 而中转站在 Alt-Svc 里广告了 h3，本机又跑着 TUN 代理（mihomo），
+ * UDP/443 的 QUIC 很容易被吞掉，于是卡死。
+ *
+ * HTTP/2 也有类似风险：它会把所有并发请求压在**一条**可能已经静默失效的
+ * socket 上（实测 App 的 socket 列表里一条连接都没有，请求却还挂着）。
+ *
+ * 这个应用是中转站的 API 客户端，不是浏览器：H3/H2 带来的收益为零，
+ * 却引入了「复用死连接」这一类挂死。因此与 python/curl 探测保持一致，
+ * 固定 HTTP/1.1（Chromium 会按 host 开多条连接，单条坏掉影响面也小）。
+ */
+app.commandLine.appendSwitch('disable-quic')
+app.commandLine.appendSwitch('disable-http2')
 
 let win: BrowserWindow | null
 
@@ -567,6 +702,29 @@ function getExtensionFromMimeType(mimeType?: string) {
       return 'bmp'
     case 'image/avif':
       return 'avif'
+    case 'audio/mpeg':
+    case 'audio/mp3':
+      return 'mp3'
+    case 'audio/wav':
+    case 'audio/x-wav':
+    case 'audio/wave':
+      return 'wav'
+    case 'audio/flac':
+    case 'audio/x-flac':
+      return 'flac'
+    case 'audio/ogg':
+      return 'ogg'
+    case 'audio/aac':
+      return 'aac'
+    case 'audio/mp4':
+    case 'audio/m4a':
+      return 'm4a'
+    case 'video/mp4':
+      return 'mp4'
+    case 'video/webm':
+      return 'webm'
+    case 'video/quicktime':
+      return 'mov'
     case 'image/png':
     default:
       return 'png'
@@ -931,8 +1089,18 @@ ipcMain.handle('read-image-base64', async (_event, localPath: string) => {
       '.jpeg': 'image/jpeg',
       '.gif': 'image/gif',
       '.webp': 'image/webp',
+      // 音视频（H3 参考音频/视频等场景需要内联 base64）
+      '.mp3': 'audio/mpeg',
+      '.wav': 'audio/wav',
+      '.flac': 'audio/flac',
+      '.m4a': 'audio/mp4',
+      '.aac': 'audio/aac',
+      '.ogg': 'audio/ogg',
+      '.mp4': 'video/mp4',
+      '.webm': 'video/webm',
+      '.mov': 'video/quicktime',
     }
-    const mimeType = mimeTypes[ext] || 'image/png'
+    const mimeType = mimeTypes[ext] || 'application/octet-stream'
     const base64 = `data:${mimeType};base64,${data.toString('base64')}`
     
     return { success: true, base64, mimeType, size: data.length }
@@ -1742,10 +1910,7 @@ app.whenReady().then(() => {
       const category = url.hostname
       const filename = decodeURIComponent(url.pathname.slice(1)) // Remove leading / and decode
       const filePath = path.join(getMediaRoot(), category, filename)
-      
-      // Read file directly
-      const data = fs.readFileSync(filePath)
-      
+
       // Determine MIME type based on extension
       const ext = path.extname(filename).toLowerCase()
       const mimeTypes: Record<string, string> = {
@@ -1764,9 +1929,43 @@ app.whenReady().then(() => {
         '.mkv': 'video/x-matroska',
       }
       const mimeType = mimeTypes[ext] || 'application/octet-stream'
-      
-      return new Response(data, {
-        headers: { 'Content-Type': mimeType }
+
+      const stat = fs.statSync(filePath)
+      const total = stat.size
+
+      // HTTP Range 支持（媒体播放必需）：Chromium 的 <video> 依赖 Range 请求
+      // 读取 mp4 尾部的 moov 元数据（非 faststart 文件），没有它视频无法定位/播放。
+      const rangeHeader = request.headers.get('Range')
+      if (rangeHeader) {
+        const match = /bytes=(\d*)-(\d*)/.exec(rangeHeader)
+        const start = match && match[1] ? parseInt(match[1], 10) : 0
+        const end = match && match[2] ? parseInt(match[2], 10) : total - 1
+        const safeStart = Math.min(Math.max(start, 0), Math.max(total - 1, 0))
+        const safeEnd = Math.min(Math.max(end, safeStart), Math.max(total - 1, 0))
+        if (total === 0 || safeStart >= total) {
+          return new Response(null, {
+            status: 416,
+            headers: { 'Content-Range': `bytes */${total}` },
+          })
+        }
+        const chunk = fs.createReadStream(filePath, { start: safeStart, end: safeEnd })
+        return new Response(Readable.toWeb(chunk) as ReadableStream, {
+          status: 206,
+          headers: {
+            'Content-Type': mimeType,
+            'Accept-Ranges': 'bytes',
+            'Content-Range': `bytes ${safeStart}-${safeEnd}/${total}`,
+            'Content-Length': String(safeEnd - safeStart + 1),
+          },
+        })
+      }
+
+      return new Response(fs.readFileSync(filePath), {
+        headers: {
+          'Content-Type': mimeType,
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(total),
+        },
       })
     } catch (error) {
       console.error('Failed to load local image:', error)
@@ -1774,5 +1973,15 @@ app.whenReady().then(() => {
     }
   })
   
+  // 提供 monoform 白模预演静态服务的基址 URL（渲染进程 iframe 使用）
+  ipcMain.handle('monoform-get-base-url', async () => {
+    return getMonoformBaseUrl()
+  })
+
   createWindow()
+})
+
+// 退出时关闭 monoform 静态服务
+app.on('will-quit', () => {
+  stopMonoformStaticServer()
 })
