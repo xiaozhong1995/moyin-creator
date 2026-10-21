@@ -32,9 +32,15 @@ process.env.VITE_PUBLIC = VITE_DEV_SERVER_URL ? path.join(process.env.APP_ROOT, 
 // ==================== MONOFORM 白模预演静态服务 ====================
 // 承载 monoform-previs-studio 的构建产物（白模预演编辑器），
 // 供 H3 工作台的全能参考模式以 iframe 方式嵌入。
-// 只监听 127.0.0.1 + 随机端口，不对外网暴露；随应用打包到 resources/monoform。
-const MONOFORM_RESOURCE_DIR = path.join(process.env.APP_ROOT, 'resources', 'monoform')
+// 只监听 127.0.0.1 + 随机端口，不对外网暴露。
+// 资源位置：打包后经 electron-builder extraResources 放在 process.resourcesPath/monoform（asar 外）；
+// dev/源码运行回退到 APP_ROOT/resources/monoform。
 const MONOFORM_DEV_SERVER_URL = process.env['MONOFORM_DEV_SERVER_URL'] || ''
+const MONOFORM_RESOURCE_CANDIDATES = [
+  process.resourcesPath ? path.join(process.resourcesPath, 'monoform') : '',
+  path.join(process.env.APP_ROOT, 'resources', 'monoform'),
+].filter(Boolean)
+const MONOFORM_RESOURCE_DIR = MONOFORM_RESOURCE_CANDIDATES.find((dir) => fs.existsSync(dir)) || MONOFORM_RESOURCE_CANDIDATES[0] || ''
 let monoformStaticServer: http.Server | null = null
 let monoformPort = 0
 
