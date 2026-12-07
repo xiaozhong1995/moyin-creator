@@ -15,19 +15,23 @@
 import { useEffect, useRef, useState } from "react";
 import {
   Boxes,
+  Check,
   ChevronDown,
   ChevronUp,
+  Eye,
   Film,
   History,
   ImagePlus,
   Images,
   Link2,
   Loader2,
+  MapPin,
   Music,
   Play,
   SlidersHorizontal,
   Sparkles,
   Trash2,
+  User,
   Wand2,
   X,
 } from "lucide-react";
@@ -37,7 +41,11 @@ import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { LocalImage } from "@/components/ui/local-image";
 import { cn } from "@/lib/utils";
+import type { Character } from "@/stores/character-library-store";
+import type { Scene } from "@/stores/scene-store";
 import {
   useH3Store,
   H3_FRAMES_RESOLUTIONS,
@@ -65,6 +73,29 @@ const VISUAL_ACCENT_PRESETS: Array<{ label: string; value: string }> = [
   { label: '反相', value: 'at the instant of contact, a brief inversion (negative look) of light and dark for about 0.1 seconds, keeping the figures and contact point readable, then instantly back to the original colors' },
   { label: '闪黑', value: 'first show the contact clearly, then a very short black frame, then resume with the hit reaction and rebalanced footing' },
 ];
+
+function getCharacterBaseImage(char: Character): string | null {
+  return (
+    char.thumbnailUrl ||
+    char.views?.[0]?.imageBase64 ||
+    char.views?.[0]?.imageUrl ||
+    char.referenceImages?.[0] ||
+    null
+  );
+}
+
+function getCharacterEffectiveImage(char: Character, variationId?: string): string | null {
+  if (variationId && variationId !== 'base') {
+    const variation = char.variations?.find((v) => v.id === variationId);
+    if (variation?.referenceImage) return variation.referenceImage;
+  }
+  return getCharacterBaseImage(char);
+}
+
+function getScenePreviewImage(scene?: Scene | null): string | null {
+  if (!scene) return null;
+  return scene.referenceImage || scene.referenceImageBase64 || scene.contactSheetImage || null;
+}
 
 export interface ShotInspectorProps {
   shot: H3Shot | null;
@@ -120,6 +151,7 @@ export function ShotInspector({
   const [showFramePrompt, setShowFramePrompt] = useState(false);
   const [showContext, setShowContext] = useState(true);
   const [feedback, setFeedback] = useState<string[]>([]);
+  const [previewAsset, setPreviewAsset] = useState<{ title: string; url: string } | null>(null);
 
   useEffect(() => {
     setFeedback([]);
@@ -579,56 +611,150 @@ export function ShotInspector({
                 </div>
               )}
 
-              {/* 角色/场景/道具关联（两模式共用） */}
+              {/* 角色/场景/道具关联（两模式共用，全可视化带图选择） */}
               <div className="rounded-lg border bg-card">
                 <button
-                  className="w-full flex items-center justify-between px-3 py-2 text-xs font-medium hover:bg-muted/30 transition-colors"
+                  className="w-full flex items-center justify-between gap-2 px-3 py-2 text-xs font-medium hover:bg-muted/30 transition-colors"
                   onClick={() => setShowAssoc((v) => !v)}
                 >
-                  <span>
-                    角色与场景关联
-                    <span className="ml-1.5 text-[11px] font-normal text-muted-foreground">
-                      ({shot.characterIds?.length || 0} 角色{shot.sceneLibraryId ? ' · 已绑场景' : ''})
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="shrink-0">角色与场景关联</span>
+                    {/* 折叠时也直接展示已选角色/场景微缩图 */}
+                    <div className="flex items-center -space-x-1.5 overflow-hidden">
+                      {(shot.characterIds || []).slice(0, 4).map((cid) => {
+                        const c = projectCharacters.find((x) => x.id === cid);
+                        if (!c) return null;
+                        const img = getCharacterEffectiveImage(c, shot.characterVariationMap?.[c.id]);
+                        return img ? (
+                          <LocalImage
+                            key={cid}
+                            src={img}
+                            alt={c.name}
+                            className="h-5 w-5 rounded-full object-cover ring-1 ring-background"
+                          />
+                        ) : null;
+                      })}
+                    </div>
+                    <span className="text-[11px] font-normal text-muted-foreground truncate">
+                      {shot.characterIds?.length || 0} 角色{shot.sceneLibraryId ? ' · 已绑场景' : ''}
                     </span>
-                  </span>
-                  {showAssoc ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                  </div>
+                  {showAssoc ? <ChevronUp className="h-3.5 w-3.5 shrink-0" /> : <ChevronDown className="h-3.5 w-3.5 shrink-0" />}
                 </button>
                 {showAssoc && (
                   <div className="px-3 pb-3 pt-2 border-t space-y-3">
+                    {/* 明确职责提示：消除“是否与参考图冲突”的困惑 */}
+                    <div className="flex items-center justify-between gap-2 rounded-md bg-muted/40 px-2.5 py-1.5 text-[10px] text-muted-foreground">
+                      <span>
+                        {shot.mode === 'frames'
+                          ? '用于 AI 生成首/尾帧时自动锁脸与带入背景（与上方手动参考图叠加生效）'
+                          : '作为资产绑定来源，点击「一键补齐」即可自动填充到上方参考图列表'}
+                      </span>
+                      {shot.mode === 'omni' && (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="h-5 px-1.5 text-[10px] text-primary shrink-0"
+                          onClick={() => void handleAutoFillRefImages()}
+                        >
+                          同步到参考图
+                        </Button>
+                      )}
+                    </div>
+
+                    {/* 出场角色（带头像缩略图 + 带图造型下拉） */}
                     <div className="space-y-1.5">
-                      <Label className="text-[11px] text-muted-foreground">出场角色</Label>
+                      <Label className="text-[11px] text-muted-foreground">出场角色（点头像可放大确认）</Label>
                       {projectCharacters.length === 0 ? (
                         <p className="text-[11px] text-muted-foreground/60">角色库暂无角色</p>
                       ) : (
-                        <div className="max-h-36 overflow-y-auto space-y-1">
+                        <div className="max-h-52 overflow-y-auto space-y-1.5">
                           {projectCharacters.map((c) => {
                             const checked = Boolean(shot.characterIds?.includes(c.id));
+                            const activeVarId = shot.characterVariationMap?.[c.id] || 'base';
+                            const effectiveImg = getCharacterEffectiveImage(c, activeVarId);
+                            const baseImg = getCharacterBaseImage(c);
                             return (
                               <div
                                 key={c.id}
                                 className={cn(
-                                  "flex items-center gap-1.5 rounded-md border px-2 py-1",
-                                  checked && "border-primary/50 bg-primary/5"
+                                  "flex items-center gap-2 rounded-md border p-1.5 transition-colors",
+                                  checked ? "border-primary/60 bg-primary/5" : "hover:bg-muted/30"
                                 )}
                               >
+                                {/* 缩略图（点击查看大图） */}
                                 <button
-                                  className={cn("text-xs truncate flex-1 text-left", checked && "text-primary font-medium")}
+                                  type="button"
+                                  className="relative h-9 w-9 rounded-md overflow-hidden bg-muted shrink-0 border border-border/60 flex items-center justify-center group"
+                                  title={effectiveImg ? `查看大图：${c.name}` : '暂无参考图'}
+                                  onClick={() => {
+                                    if (effectiveImg) {
+                                      setPreviewAsset({ title: `${c.name}${activeVarId !== 'base' ? ` · ${c.variations.find((v) => v.id === activeVarId)?.name || ''}` : ' · 基础形象'}`, url: effectiveImg });
+                                    } else {
+                                      toggleCharacter(c.id);
+                                    }
+                                  }}
+                                >
+                                  {effectiveImg ? (
+                                    <>
+                                      <LocalImage src={effectiveImg} alt={c.name} className="h-full w-full object-cover" />
+                                      <span className="absolute inset-0 bg-black/45 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
+                                        <Eye className="h-3.5 w-3.5 text-white" />
+                                      </span>
+                                    </>
+                                  ) : (
+                                    <User className="h-4 w-4 text-muted-foreground/50" />
+                                  )}
+                                </button>
+
+                                {/* 角色名勾选按钮 */}
+                                <button
+                                  type="button"
+                                  className="flex-1 min-w-0 text-left"
                                   onClick={() => toggleCharacter(c.id)}
                                 >
-                                  {c.name}
+                                  <div className="flex items-center gap-1">
+                                    <span className={cn("text-xs truncate", checked ? "text-primary font-semibold" : "font-medium")}>
+                                      {c.name}
+                                    </span>
+                                    {checked && <Check className="h-3 w-3 text-primary shrink-0" />}
+                                  </div>
+                                  <span className="text-[10px] text-muted-foreground block truncate">
+                                    {effectiveImg ? '已有定妆图' : '未生成图片'}
+                                  </span>
                                 </button>
+
+                                {/* 带缩略图的造型下拉框 */}
                                 {c.variations?.length ? (
                                   <Select
-                                    value={shot.characterVariationMap?.[c.id] || 'base'}
+                                    value={activeVarId}
                                     onValueChange={(v) => setCharacterVariation(c.id, v)}
                                   >
-                                    <SelectTrigger className="h-5 w-[84px] text-[10px] px-1.5 shrink-0">
+                                    <SelectTrigger className="h-7 w-[108px] text-[10px] px-1.5 shrink-0">
                                       <SelectValue />
                                     </SelectTrigger>
                                     <SelectContent>
-                                      <SelectItem value="base" className="text-[11px]">基础形象</SelectItem>
+                                      <SelectItem value="base" className="text-[11px]">
+                                        <span className="flex items-center gap-1.5">
+                                          {baseImg ? (
+                                            <LocalImage src={baseImg} alt="" className="h-5 w-5 rounded object-cover shrink-0" />
+                                          ) : (
+                                            <User className="h-4 w-4 text-muted-foreground shrink-0" />
+                                          )}
+                                          <span>基础形象</span>
+                                        </span>
+                                      </SelectItem>
                                       {c.variations.map((v) => (
-                                        <SelectItem key={v.id} value={v.id} className="text-[11px]">{v.name}</SelectItem>
+                                        <SelectItem key={v.id} value={v.id} className="text-[11px]">
+                                          <span className="flex items-center gap-1.5">
+                                            {v.referenceImage ? (
+                                              <LocalImage src={v.referenceImage} alt={v.name} className="h-5 w-5 rounded object-cover shrink-0" />
+                                            ) : (
+                                              <User className="h-4 w-4 text-muted-foreground shrink-0" />
+                                            )}
+                                            <span className="truncate max-w-[120px]">{v.name}</span>
+                                          </span>
+                                        </SelectItem>
                                       ))}
                                     </SelectContent>
                                   </Select>
@@ -661,7 +787,7 @@ export function ShotInspector({
                                     patch({ propIds: checked ? cur.filter((id) => id !== prop.id) : [...cur, prop.id] });
                                   }}
                                 >
-                                  <img src={prop.imageUrl} alt="" className="h-4 w-4 rounded object-cover" />
+                                  <LocalImage src={prop.imageUrl!} alt="" className="h-5 w-5 rounded object-cover" />
                                   <span>{prop.name}</span>
                                 </button>
                               );
@@ -670,36 +796,158 @@ export function ShotInspector({
                       </div>
                     )}
 
-                    <div className="grid grid-cols-2 gap-2">
-                      <div className="space-y-1">
-                        <Label className="text-[11px] text-muted-foreground">关联场景</Label>
-                        <Select value={shot.sceneLibraryId || 'none'} onValueChange={setScene}>
-                          <SelectTrigger className="h-7 text-xs"><SelectValue placeholder="未关联" /></SelectTrigger>
-                          <SelectContent>
-                            <SelectItem value="none" className="text-xs">未关联</SelectItem>
-                            {baseScenes.map((s) => (
-                              <SelectItem key={s.id} value={s.id} className="text-xs">{s.name}</SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
-                      </div>
-                      {viewpointOptions.length > 0 && (
-                        <div className="space-y-1">
-                          <Label className="text-[11px] text-muted-foreground">场景视角</Label>
-                          <Select value={shot.viewpointId || 'none'} onValueChange={setViewpoint}>
-                            <SelectTrigger className="h-7 text-xs"><SelectValue placeholder="默认视角" /></SelectTrigger>
-                            <SelectContent>
-                              <SelectItem value="none" className="text-xs">默认视角</SelectItem>
-                              {viewpointOptions.map((v) => (
-                                <SelectItem key={v.id} value={v.viewpointId || v.id} className="text-xs">
-                                  {v.viewpointName || v.viewpointId || v.name}
-                                </SelectItem>
-                              ))}
-                            </SelectContent>
-                          </Select>
+                    {/* 关联场景（带缩略图下拉 + 可视化视角图网格） */}
+                    {(() => {
+                      const selectedParentScene = baseScenes.find((s) => s.id === shot.sceneLibraryId) || null;
+                      const selectedViewpointScene =
+                        viewpointOptions.find((v) => (v.viewpointId || v.id) === shot.viewpointId) || null;
+                      const activeSceneImg =
+                        getScenePreviewImage(selectedViewpointScene) || getScenePreviewImage(selectedParentScene);
+                      const activeSceneLabel = selectedViewpointScene
+                        ? `${selectedParentScene?.name || ''} · ${selectedViewpointScene.viewpointName || selectedViewpointScene.name}`
+                        : selectedParentScene?.name || '';
+
+                      return (
+                        <div className="space-y-2.5">
+                          <div className="space-y-1">
+                            <Label className="text-[11px] text-muted-foreground">关联场景</Label>
+                            <Select value={shot.sceneLibraryId || 'none'} onValueChange={setScene}>
+                              <SelectTrigger className="h-9 text-xs">
+                                <SelectValue placeholder="未关联" />
+                              </SelectTrigger>
+                              <SelectContent>
+                                <SelectItem value="none" className="text-xs">未关联场景</SelectItem>
+                                {baseScenes.map((s) => {
+                                  const sImg = getScenePreviewImage(s);
+                                  return (
+                                    <SelectItem key={s.id} value={s.id} className="text-xs">
+                                      <span className="flex items-center gap-2">
+                                        {sImg ? (
+                                          <LocalImage src={sImg} alt={s.name} className="h-5 w-8 rounded object-cover shrink-0 border border-border/50" />
+                                        ) : (
+                                          <MapPin className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                                        )}
+                                        <span className="truncate max-w-[180px]">{s.name}</span>
+                                      </span>
+                                    </SelectItem>
+                                  );
+                                })}
+                              </SelectContent>
+                            </Select>
+                          </div>
+
+                          {/* 当前生效场景预览（无视角分支时显示主场景大图） */}
+                          {selectedParentScene && viewpointOptions.length === 0 && activeSceneImg && (
+                            <button
+                              type="button"
+                              onClick={() => setPreviewAsset({ title: activeSceneLabel, url: activeSceneImg })}
+                              className="relative w-full aspect-video rounded-md overflow-hidden border border-border/70 group bg-muted/30"
+                              title="点击放大查看场景图"
+                            >
+                              <LocalImage src={activeSceneImg} alt={activeSceneLabel} className="w-full h-full object-cover" />
+                              <span className="absolute bottom-1 left-1.5 px-1.5 py-0.5 rounded bg-black/65 text-white text-[10px]">
+                                {activeSceneLabel}
+                              </span>
+                              <span className="absolute top-1.5 right-1.5 p-1 rounded bg-black/60 text-white opacity-0 group-hover:opacity-100 transition-opacity">
+                                <Eye className="h-3 w-3" />
+                              </span>
+                            </button>
+                          )}
+
+                          {/* 多视角场景：可视化 2 列缩略图卡片网格，一眼确认角度 */}
+                          {selectedParentScene && viewpointOptions.length > 0 && (
+                            <div className="space-y-1.5">
+                              <div className="flex items-center justify-between">
+                                <Label className="text-[11px] text-muted-foreground">
+                                  选择场景视角（共 {viewpointOptions.length} 个）
+                                </Label>
+                                {activeSceneImg && (
+                                  <button
+                                    type="button"
+                                    className="text-[10px] text-primary hover:underline flex items-center gap-0.5"
+                                    onClick={() => setPreviewAsset({ title: activeSceneLabel, url: activeSceneImg })}
+                                  >
+                                    <Eye className="h-3 w-3" />查看大图
+                                  </button>
+                                )}
+                              </div>
+                              <div className="grid grid-cols-2 gap-1.5 max-h-56 overflow-y-auto pr-0.5">
+                                {/* 默认主场景卡片 */}
+                                {(() => {
+                                  const isDefault = !shot.viewpointId;
+                                  const parentImg = getScenePreviewImage(selectedParentScene);
+                                  return (
+                                    <button
+                                      type="button"
+                                      onClick={() => setViewpoint('none')}
+                                      className={cn(
+                                        "rounded-md border overflow-hidden text-left transition-all",
+                                        isDefault
+                                          ? "border-primary ring-1 ring-primary/40 bg-primary/5"
+                                          : "border-border hover:border-primary/40"
+                                      )}
+                                    >
+                                      <div className="relative aspect-video bg-muted/40 flex items-center justify-center overflow-hidden">
+                                        {parentImg ? (
+                                          <LocalImage src={parentImg} alt="默认主视角" className="w-full h-full object-cover" />
+                                        ) : (
+                                          <MapPin className="h-4 w-4 text-muted-foreground/40" />
+                                        )}
+                                        {isDefault && (
+                                          <span className="absolute top-1 right-1 h-4 w-4 rounded-full bg-primary text-primary-foreground flex items-center justify-center">
+                                            <Check className="h-2.5 w-2.5" />
+                                          </span>
+                                        )}
+                                      </div>
+                                      <div className="px-1.5 py-1 text-[10px] font-medium truncate">
+                                        默认主场景
+                                      </div>
+                                    </button>
+                                  );
+                                })()}
+
+                                {/* 全部视角子图卡片 */}
+                                {viewpointOptions.map((v) => {
+                                  const vpKey = v.viewpointId || v.id;
+                                  const isSelected = shot.viewpointId === vpKey;
+                                  const vpImg = getScenePreviewImage(v);
+                                  const vpLabel = v.viewpointName || v.viewpointId || v.name;
+                                  return (
+                                    <button
+                                      key={v.id}
+                                      type="button"
+                                      onClick={() => setViewpoint(vpKey)}
+                                      className={cn(
+                                        "rounded-md border overflow-hidden text-left transition-all",
+                                        isSelected
+                                          ? "border-primary ring-1 ring-primary/40 bg-primary/5"
+                                          : "border-border hover:border-primary/40"
+                                      )}
+                                    >
+                                      <div className="relative aspect-video bg-muted/40 flex items-center justify-center overflow-hidden">
+                                        {vpImg ? (
+                                          <LocalImage src={vpImg} alt={vpLabel} className="w-full h-full object-cover" />
+                                        ) : (
+                                          <MapPin className="h-4 w-4 text-muted-foreground/40" />
+                                        )}
+                                        {isSelected && (
+                                          <span className="absolute top-1 right-1 h-4 w-4 rounded-full bg-primary text-primary-foreground flex items-center justify-center">
+                                            <Check className="h-2.5 w-2.5" />
+                                          </span>
+                                        )}
+                                      </div>
+                                      <div className="px-1.5 py-1 text-[10px] font-medium truncate" title={vpLabel}>
+                                        {vpLabel}
+                                      </div>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
                         </div>
-                      )}
-                    </div>
+                      );
+                    })()}
                   </div>
                 )}
               </div>
@@ -1017,6 +1265,24 @@ export function ShotInspector({
           )}
         </div>
       </ScrollArea>
+
+      {/* 资产大图确认弹窗 */}
+      <Dialog open={Boolean(previewAsset)} onOpenChange={(o) => { if (!o) setPreviewAsset(null); }}>
+        <DialogContent className="max-w-2xl">
+          <DialogHeader>
+            <DialogTitle className="text-sm">{previewAsset?.title}</DialogTitle>
+          </DialogHeader>
+          {previewAsset && (
+            <div className="flex items-center justify-center bg-black/90 rounded-lg overflow-hidden max-h-[70vh]">
+              <LocalImage
+                src={previewAsset.url}
+                alt={previewAsset.title}
+                className="max-w-full max-h-[70vh] object-contain"
+              />
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
