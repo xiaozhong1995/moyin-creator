@@ -19,8 +19,9 @@ export function RightPanel() {
         );
       default:
         return (
-          <div className="flex-1 min-w-0 flex items-center justify-center text-muted-foreground text-sm">
-            <p>待定</p>
+          <div className="flex-1 min-w-0 flex flex-col items-center justify-center p-4 text-center text-muted-foreground text-xs gap-1.5">
+            <p className="font-medium text-foreground/80">素材操作提示</p>
+            <p>点击左侧素材即可在中间预览，或拖拽视频素材至下方时间轴编排成片。</p>
           </div>
         );
     }

@@ -21,7 +21,10 @@ import { useMediaPanelStore } from "@/stores/media-panel-store";
 import { useSClassStore } from "@/stores/sclass-store";
 import { SClassScenes } from "./sclass-scenes";
 import { Button } from "@/components/ui/button";
-import { Settings, Sparkles } from "lucide-react";
+import { Download, Settings, Sparkles } from "lucide-react";
+import { toast } from "sonner";
+import { useProjectPipeline } from "@/hooks/use-project-pipeline";
+import { syncScriptToDirectorStore } from "@/lib/workflow/script-sync";
 
 export function SClassView() {
   // Sync active project ID from project-store
@@ -44,7 +47,18 @@ export function SClassView() {
   const splitScenes = projectData?.splitScenes || [];
   const storyboardStatus = projectData?.storyboardStatus || 'idle';
   
-  const { setActiveTab } = useMediaPanelStore();
+  const { setActiveTab, activeEpisodeIndex } = useMediaPanelStore();
+  const pipeline = useProjectPipeline();
+
+  const handleOneClickSync = () => {
+    if (!activeProjectId) return;
+    const result = syncScriptToDirectorStore(activeProjectId, activeEpisodeIndex);
+    if (result.addedCount === 0) {
+      toast.info("当前剧本暂无可同步的分镜，请先前往剧本面板解析");
+      return;
+    }
+    toast.success(`已一键同步 ${result.addedCount} 个分镜到 S级工作台`);
+  };
 
   // 判断是否有分镜数据可用
   const hasSplitScenes = splitScenes.length > 0;
@@ -55,14 +69,23 @@ export function SClassView() {
       <Sparkles className="h-12 w-12 text-muted-foreground/30" />
       <div>
         <h3 className="font-medium text-sm mb-1">S级 · Seedance 2.0 多模态创作</h3>
-        <p className="text-xs text-muted-foreground max-w-[280px]">
-          请在右侧「剧本结构」栏中，点击 <span className="text-green-500 font-medium">+</span> 添加分镜到本面板，系统将自动分组进行多镜头合并叙事视频生成。
-        </p>
-        <p className="text-xs text-muted-foreground/60 mt-2 max-w-[280px]">
-          如右侧未显示剧本结构，请先在「剧本」面板中导入并解析剧本。
+        <p className="text-xs text-muted-foreground max-w-[300px]">
+          {pipeline.scriptShotCount > 0
+            ? `检测到当前剧本已有 ${pipeline.scriptShotCount} 个分镜，可一键导入并自动分组进行多镜头叙事视频生成。`
+            : "请先在「剧本」面板导入并解析剧本，或在右侧「剧本结构」栏点击 + 添加分镜。"}
         </p>
       </div>
       <div className="flex gap-2">
+        {pipeline.scriptShotCount > 0 && (
+          <Button
+            variant="default"
+            size="sm"
+            onClick={handleOneClickSync}
+          >
+            <Download className="h-3.5 w-3.5 mr-1.5" />
+            一键导入剧本分镜 ({pipeline.scriptShotCount})
+          </Button>
+        )}
         <Button
           variant="outline"
           size="sm"

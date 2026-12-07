@@ -7,6 +7,7 @@ import { RightPanel } from "./RightPanel";
 import { SimpleTimeline } from "./SimpleTimeline";
 import { Dashboard } from "./Dashboard";
 import { ProjectHeader } from "./ProjectHeader";
+import { AssetsSubNav, ProductionEngineBar, ReturnContextBanner } from "./WorkflowSubNav";
 import { useMediaPanelStore } from "@/stores/media-panel-store";
 import {
   ResizablePanelGroup,
@@ -46,21 +47,29 @@ export function Layout() {
   // Full-screen views (no resizable panels)
   // 这些板块有自己的多栏布局，不需要全局的预览和属性面板
   const fullScreenTabs = ["export", "settings", "overview", "script", "characters", "scenes", "freedom", "assets", "h3studio"];
+  const isAssetTab = activeTab === "characters" || activeTab === "scenes" || activeTab === "assets";
+  const isProductionTab = activeTab === "director" || activeTab === "sclass" || activeTab === "h3studio";
+
   if (fullScreenTabs.includes(activeTab)) {
     return (
       <div className="h-full flex bg-background">
         <TabBar />
         <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
           <ProjectHeader />
-          {activeTab === "export" && <ExportView />}
-          {activeTab === "settings" && <SettingsPanel />}
-          {activeTab === "overview" && <OverviewPanel />}
-          {activeTab === "script" && <ScriptView />}
-          {activeTab === "characters" && <CharactersView />}
-          {activeTab === "scenes" && <ScenesView />}
-          {activeTab === "freedom" && <FreedomView />}
-          {activeTab === "h3studio" && <H3StudioView />}
-          {activeTab === "assets" && <AssetsView />}
+          <ReturnContextBanner />
+          {isAssetTab && <AssetsSubNav />}
+          {activeTab === "h3studio" && <ProductionEngineBar />}
+          <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+            {activeTab === "export" && <ExportView />}
+            {activeTab === "settings" && <SettingsPanel />}
+            {activeTab === "overview" && <OverviewPanel />}
+            {activeTab === "script" && <ScriptView />}
+            {activeTab === "characters" && <CharactersView />}
+            {activeTab === "scenes" && <ScenesView />}
+            {activeTab === "freedom" && <FreedomView />}
+            {activeTab === "h3studio" && <H3StudioView />}
+            {activeTab === "assets" && <AssetsView />}
+          </div>
         </div>
       </div>
     );
@@ -104,8 +113,10 @@ export function Layout() {
 
       {/* Right content area */}
       <div className="flex-1 min-w-0 flex flex-col">
-        {/* Top: Project Header with save status */}
+        {/* Top: Project Header with pipeline stepper & save status */}
         <ProjectHeader />
+        <ReturnContextBanner />
+        {isProductionTab && <ProductionEngineBar />}
         
         {/* Main content with resizable panels */}
         <ResizablePanelGroup direction="vertical" className="flex-1 min-h-0 min-w-0">

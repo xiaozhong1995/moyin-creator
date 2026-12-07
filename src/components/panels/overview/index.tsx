@@ -12,6 +12,8 @@ import { useState, useCallback } from "react";
 import { useScriptStore, useActiveScriptProject } from "@/stores/script-store";
 import { useProjectStore } from "@/stores/project-store";
 import { useMediaPanelStore } from "@/stores/media-panel-store";
+import { useProjectPipeline } from "@/hooks/use-project-pipeline";
+import { Progress } from "@/components/ui/progress";
 import {
   ResizablePanelGroup,
   ResizablePanel,
@@ -46,43 +48,6 @@ import {
 } from "lucide-react";
 import type { SeriesMeta, NamedEntity, Faction, EpisodeRawScript } from "@/types/script";
 import { getStyleName } from "@/lib/constants/visual-styles";
-
-const OVERVIEW_WORKFLOW_SECTIONS: Array<{ id: number; title: string; steps: string[] }> = [
-  {
-    id: 1,
-    title: "剧本模块",
-    steps: [
-      "点击剧本模块",
-      "导入",
-      "粘贴完整剧本",
-      "点击导入完整剧本",
-      "选择视觉风格",
-      "二次检查",
-      "AI场景校准",
-      "点击场景，右边栏：去场景库生成场景",
-      "在场景板块左边栏生成后生成保存",
-      "AI校准分镜",
-      "AI角色校准",
-      "点击角色，右边栏：去角色库生成形象",
-      "在角色板块点击“生成设定图”",
-      "生成后保存",
-    ],
-  },
-  {
-    id: 2,
-    title: "导演模块",
-    steps: [
-      "点击导演模块",
-      "点击左边树形栏",
-      "把需要的场景点击“+”后，添加到左边栏分镜编辑里",
-      "图片生成方式：选择“合并生成”，参数和图自行选",
-      "点击执行合并生成",
-      "图片生成完毕",
-      "无主角案例时：“生成成图”按钮",
-      "有主角生成成图：在所有分镜页下方“生成视频”按钮",
-    ],
-  },
-];
 
 // ==================== Inline Editable Field ====================
 
@@ -230,7 +195,8 @@ export function OverviewPanel() {
   const { activeProjectId, activeProject } = useProjectStore();
   const scriptProject = useActiveScriptProject();
   const { updateSeriesMeta, addEpisodeBundle, deleteEpisodeBundle, updateEpisodeBundle } = useScriptStore();
-  const { enterEpisode } = useMediaPanelStore();
+  const { enterEpisode, setActiveTab } = useMediaPanelStore();
+  const pipeline = useProjectPipeline();
 
   const projectId = activeProjectId || "default";
   const meta: SeriesMeta | null = scriptProject?.seriesMeta || null;
@@ -252,37 +218,75 @@ export function OverviewPanel() {
 
   if (!meta) {
     return (
-      <div className="h-full p-6">
-        <div className="mx-auto w-full max-w-6xl rounded-xl border bg-panel">
-          <div className="border-b px-5 py-4">
-            <div className="inline-flex items-center gap-2 rounded-full bg-primary/10 px-2.5 py-1 text-xs font-medium text-primary">
-              <BookOpen className="h-3.5 w-3.5" />
-              新手引导
-            </div>
-            <h3 className="mt-2 text-lg font-semibold text-foreground">单机版爱阅真人剧基础工作流</h3>
-            <p className="mt-1 text-sm text-muted-foreground">按顺序执行，不要跳步。</p>
-          </div>
-          <div className="grid gap-4 p-4 md:grid-cols-2">
-            {OVERVIEW_WORKFLOW_SECTIONS.map((section) => (
-              <div key={section.id} className="rounded-lg border bg-background/50 p-4">
-                <div className="mb-3 flex items-center gap-2">
-                  <span className="inline-flex h-6 min-w-6 items-center justify-center rounded-full bg-primary text-xs font-semibold text-primary-foreground">
-                    {section.id}
-                  </span>
-                  <h4 className="text-sm font-semibold text-foreground">{section.title}</h4>
-                </div>
-                <div className="space-y-2">
-                  {section.steps.map((step, idx) => (
-                    <div key={`${section.id}-${idx}`} className="flex items-start gap-2">
-                      <span className="mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-muted text-[11px] text-muted-foreground">
-                        {idx + 1}
-                      </span>
-                      <p className="text-sm leading-5 text-foreground">{step}</p>
-                    </div>
-                  ))}
-                </div>
+      <div className="h-full overflow-y-auto p-6">
+        <div className="mx-auto w-full max-w-5xl space-y-6">
+          {/* Hero Header */}
+          <div className="rounded-xl border bg-panel p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="space-y-1.5">
+              <div className="inline-flex items-center gap-2 rounded-full bg-primary/10 px-2.5 py-1 text-xs font-medium text-primary">
+                <BookOpen className="h-3.5 w-3.5" />
+                一体化创作流程
               </div>
-            ))}
+              <h3 className="text-xl font-semibold text-foreground">
+                {activeProject?.name || "新项目"} · 4 步从剧本到成片
+              </h3>
+              <p className="text-sm text-muted-foreground">
+                顶部进度条实时追踪各阶段状态，随时点击卡片直达对应工作区。
+              </p>
+            </div>
+            <Button
+              size="default"
+              className="shrink-0 gap-1.5"
+              onClick={() => setActiveTab(pipeline.nextAction.targetTab)}
+            >
+              <span>{pipeline.nextAction.label}</span>
+              <ArrowRight className="h-4 w-4" />
+            </Button>
+          </div>
+
+          {/* 4-Step Interactive Pipeline Cards */}
+          <div className="grid gap-4 md:grid-cols-2">
+            {pipeline.steps.map((step) => {
+              const isDone = step.state === "completed";
+              const isWorking = step.state === "in_progress";
+              return (
+                <div
+                  key={step.id}
+                  onClick={() => setActiveTab(step.targetTab)}
+                  className="group cursor-pointer rounded-xl border bg-card p-5 space-y-3 hover:border-primary/50 hover:bg-muted/20 transition-all"
+                >
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-2.5">
+                      <span
+                        className={`inline-flex h-7 w-7 items-center justify-center rounded-lg text-xs font-mono font-semibold ${
+                          isDone
+                            ? "bg-emerald-500/15 text-emerald-500"
+                            : isWorking
+                              ? "bg-primary/15 text-primary"
+                              : "bg-muted text-muted-foreground"
+                        }`}
+                      >
+                        {step.stepNumber}
+                      </span>
+                      <h4 className="text-sm font-semibold text-foreground">{step.label}</h4>
+                    </div>
+                    <Badge
+                      variant={isDone ? "default" : "secondary"}
+                      className="text-[10px] font-mono"
+                    >
+                      {step.badge}
+                    </Badge>
+                  </div>
+                  <p className="text-xs text-muted-foreground leading-relaxed">
+                    {step.detail}
+                  </p>
+                  <div className="flex items-center text-xs font-medium text-primary pt-1">
+                    <span>进入{step.shortLabel}</span>
+                    <ArrowRight className="h-3.5 w-3.5 ml-1 group-hover:translate-x-0.5 transition-transform" />
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </div>
       </div>
@@ -302,9 +306,56 @@ export function OverviewPanel() {
             {meta.era && <Badge variant="outline" className="ml-1 text-[10px]">{meta.era}</Badge>}
           </span>
         </div>
-        <span className="text-[10px] text-muted-foreground">
-          {episodes.length} 集 · {meta.characters.length} 角色 · {meta.factions?.length || 0} 阵营 · {meta.keyItems?.length || 0} 物品
-        </span>
+        <div className="flex items-center gap-3">
+          <span className="text-[10px] text-muted-foreground">
+            {episodes.length} 集 · {meta.characters.length} 角色 · {meta.factions?.length || 0} 阵营 · {meta.keyItems?.length || 0} 物品
+          </span>
+          <Button
+            size="sm"
+            variant="default"
+            className="h-6 px-2.5 text-xs gap-1"
+            onClick={() => setActiveTab(pipeline.nextAction.targetTab)}
+          >
+            <span>{pipeline.nextAction.label}</span>
+            <ArrowRight className="h-3 w-3" />
+          </Button>
+        </div>
+      </div>
+
+      {/* Pipeline Status Strip */}
+      <div className="px-4 py-2.5 bg-background/60 border-b shrink-0">
+        <div className="flex items-center justify-between mb-2">
+          <span className="text-[11px] font-medium text-muted-foreground">
+            全流程进度 · {pipeline.overallProgress}%
+          </span>
+          <span className="text-[11px] text-muted-foreground">
+            建议下一步：{pipeline.nextAction.description}
+          </span>
+        </div>
+        <Progress value={pipeline.overallProgress} className="h-1.5 mb-2.5" />
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
+          {pipeline.steps.map((step) => (
+            <button
+              key={step.id}
+              onClick={() => setActiveTab(step.targetTab)}
+              className="flex items-center justify-between rounded-lg border bg-card px-3 py-2 text-left hover:border-primary/40 hover:bg-muted/30 transition-colors"
+            >
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 text-xs font-medium">
+                  <span className="text-[10px] font-mono text-muted-foreground">{step.stepNumber}</span>
+                  <span className="truncate">{step.label}</span>
+                </div>
+                <p className="text-[10px] text-muted-foreground truncate mt-0.5">{step.detail}</p>
+              </div>
+              <Badge
+                variant={step.state === "completed" ? "default" : "secondary"}
+                className="text-[10px] font-mono ml-2 shrink-0"
+              >
+                {step.badge}
+              </Badge>
+            </button>
+          ))}
+        </div>
       </div>
 
       {/* Two-column layout */}

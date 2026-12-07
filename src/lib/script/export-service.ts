@@ -668,3 +668,195 @@ export async function exportDirectorFiles(
     message: '导出完成',
   });
 }
+
+// ==================== Unified Multi-Engine Export ====================
+
+export type UnifiedExportSource = 'director' | 'sclass' | 'h3' | 'timeline' | 'script';
+
+export interface UnifiedExportItem {
+  id: string;
+  source: UnifiedExportSource;
+  sourceLabel: string;
+  index: number;
+  name: string;
+  duration: number;
+  imageUrl?: string | null;
+  endFrameUrl?: string | null;
+  videoUrl?: string | null;
+  prompt?: string | null;
+}
+
+export interface UnifiedExportConfig {
+  projectName: string;
+  items: UnifiedExportItem[];
+  includeImages?: boolean;
+  includeVideos?: boolean;
+  includeEndFrames?: boolean;
+}
+
+function buildUnifiedManifest(config: UnifiedExportConfig) {
+  return {
+    version: '2.0',
+    projectName: config.projectName,
+    exportedAt: new Date().toISOString(),
+    totalItems: config.items.length,
+    items: config.items.map((item, idx) => ({
+      order: idx + 1,
+      source: item.source,
+      sourceLabel: item.sourceLabel,
+      name: item.name,
+      duration: item.duration,
+      prompt: item.prompt || '',
+      hasImage: Boolean(item.imageUrl),
+      hasEndFrame: Boolean(item.endFrameUrl),
+      hasVideo: Boolean(item.videoUrl),
+    })),
+  };
+}
+
+/**
+ * 统一导出多引擎（导演台 / S级 / H3 / 时间轴 / 剧本）成片到文件夹
+ */
+export async function exportUnifiedToFolder(
+  config: UnifiedExportConfig,
+  onProgress?: (progress: ExportProgress) => void
+): Promise<boolean> {
+  const {
+    projectName,
+    items,
+    includeImages = true,
+    includeVideos = true,
+    includeEndFrames = true,
+  } = config;
+
+  const manifest = buildUnifiedManifest(config);
+  const manifestJson = JSON.stringify(manifest, null, 2);
+
+  // Build flat file descriptor list
+  const tasks: Array<{ subDir: 'images' | 'videos' | 'end_frames'; filename: string; url: string; label: string }> = [];
+  items.forEach((item, idx) => {
+    const seq = String(idx + 1).padStart(3, '0');
+    const prefix = `${item.source}_${seq}`;
+    if (includeImages && item.imageUrl) {
+      tasks.push({ subDir: 'images', filename: `${prefix}.png`, url: item.imageUrl, label: `图片 ${prefix}.png` });
+    }
+    if (includeVideos && item.videoUrl) {
+      tasks.push({ subDir: 'videos', filename: `${prefix}.mp4`, url: item.videoUrl, label: `视频 ${prefix}.mp4` });
+    }
+    if (includeEndFrames && item.endFrameUrl) {
+      tasks.push({ subDir: 'end_frames', filename: `${prefix}_endframe.png`, url: item.endFrameUrl, label: `尾帧 ${prefix}_endframe.png` });
+    }
+  });
+
+  if (!('showDirectoryPicker' in window)) {
+    await exportUnifiedFiles(config, onProgress);
+    return true;
+  }
+
+  try {
+    const dirHandle = await (window as unknown as {
+      showDirectoryPicker: (options?: { mode?: string }) => Promise<FileSystemDirectoryHandle>;
+    }).showDirectoryPicker({ mode: 'readwrite' });
+
+    const projectDir = await dirHandle.getDirectoryHandle(projectName, { create: true });
+    const totalFiles = 1 + tasks.length;
+    let currentFile = 0;
+
+    onProgress?.({ current: currentFile, total: totalFiles, message: '写入 manifest.json...' });
+    const manifestHandle = await projectDir.getFileHandle('manifest.json', { create: true });
+    const manifestWritable = await manifestHandle.createWritable();
+    await manifestWritable.write(manifestJson);
+    await manifestWritable.close();
+    currentFile++;
+
+    const subDirHandles: Partial<Record<'images' | 'videos' | 'end_frames', FileSystemDirectoryHandle>> = {};
+    const ensureSubDir = async (name: 'images' | 'videos' | 'end_frames') => {
+      if (!subDirHandles[name]) {
+        subDirHandles[name] = await projectDir.getDirectoryHandle(name, { create: true });
+      }
+      return subDirHandles[name]!;
+    };
+
+    for (const task of tasks) {
+      onProgress?.({ current: currentFile, total: totalFiles, message: `导出 ${task.label}` });
+      try {
+        const blob = await downloadFile(task.url);
+        const dir = await ensureSubDir(task.subDir);
+        const fileHandle = await dir.getFileHandle(task.filename, { create: true });
+        const writable = await fileHandle.createWritable();
+        await writable.write(blob);
+        await writable.close();
+      } catch (error) {
+        console.error(`[ExportService] Failed to export ${task.filename}:`, error);
+      }
+      currentFile++;
+    }
+
+    onProgress?.({ current: totalFiles, total: totalFiles, message: '导出完成' });
+    return true;
+  } catch (error) {
+    if ((error as Error).name === 'AbortError') {
+      return false;
+    }
+    console.error('[ExportService] Unified folder export failed, falling back to browser download:', error);
+    await exportUnifiedFiles(config, onProgress);
+    return true;
+  }
+}
+
+/**
+ * 统一逐个下载多引擎成片（浏览器兼容模式）
+ */
+export async function exportUnifiedFiles(
+  config: UnifiedExportConfig,
+  onProgress?: (progress: ExportProgress) => void
+): Promise<void> {
+  const {
+    projectName,
+    items,
+    includeImages = true,
+    includeVideos = true,
+    includeEndFrames = true,
+  } = config;
+
+  const manifest = buildUnifiedManifest(config);
+  const manifestBlob = new Blob([JSON.stringify(manifest, null, 2)], { type: 'application/json' });
+  triggerDownload(manifestBlob, `${projectName}_manifest.json`);
+
+  const filesToDownload: Array<{ url: string; filename: string }> = [];
+  items.forEach((item, idx) => {
+    const seq = String(idx + 1).padStart(3, '0');
+    const prefix = `${projectName}_${item.source}_${seq}`;
+    if (includeImages && item.imageUrl) {
+      filesToDownload.push({ url: item.imageUrl, filename: `${prefix}.png` });
+    }
+    if (includeVideos && item.videoUrl) {
+      filesToDownload.push({ url: item.videoUrl, filename: `${prefix}.mp4` });
+    }
+    if (includeEndFrames && item.endFrameUrl) {
+      filesToDownload.push({ url: item.endFrameUrl, filename: `${prefix}_endframe.png` });
+    }
+  });
+
+  for (let i = 0; i < filesToDownload.length; i++) {
+    const file = filesToDownload[i];
+    onProgress?.({
+      current: i + 1,
+      total: filesToDownload.length,
+      message: `下载 ${file.filename}`,
+    });
+    try {
+      const blob = await downloadFile(file.url);
+      triggerDownload(blob, file.filename);
+      await new Promise((resolve) => setTimeout(resolve, 400));
+    } catch (error) {
+      console.error(`[ExportService] Failed to download ${file.filename}:`, error);
+    }
+  }
+
+  onProgress?.({
+    current: filesToDownload.length,
+    total: filesToDownload.length,
+    message: '导出完成',
+  });
+}

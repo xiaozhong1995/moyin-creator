@@ -29,7 +29,7 @@ export interface NavItem {
   phase?: string; // Optional phase indicator
 }
 
-// Main navigation items (top section)
+// Main navigation items (top section - kept for backward compatibility)
 export const mainNavItems: NavItem[] = [
   { id: "overview", label: "概览", icon: LayoutDashboardIcon },
   { id: "script", label: "剧本", icon: FileTextIcon, phase: "01" },
@@ -42,6 +42,40 @@ export const mainNavItems: NavItem[] = [
   { id: "media", label: "素材", icon: VideoIcon },
   { id: "export", label: "导出", icon: FilmIcon, phase: "04" },
   { id: "freedom", label: "自由", icon: PaletteIcon, phase: "02" },
+];
+
+// Grouped navigation for streamlined sidebar (main pipeline vs utility tools)
+export type ProductionEngineTab = "director" | "sclass" | "h3studio";
+
+export interface ReturnContext {
+  fromTab: Tab;
+  label: string;
+  hint?: string;
+}
+
+export const primaryWorkflowNavItems: Array<{
+  id: Tab | "production";
+  label: string;
+  icon: LucideIcon;
+  phase?: string;
+  tooltip: string;
+  matchTabs: Tab[];
+}> = [
+  { id: "overview", label: "概览", icon: LayoutDashboardIcon, tooltip: "项目总览与进度驾驶舱", matchTabs: ["overview"] },
+  { id: "script", label: "剧本", icon: FileTextIcon, phase: "01", tooltip: "01 · 剧本导入、拆解与 AI 校准", matchTabs: ["script"] },
+  { id: "characters", label: "资产", icon: UsersIcon, phase: "02", tooltip: "02 · 角色、场景、风格与道具库", matchTabs: ["characters", "scenes", "assets"] },
+  { id: "production", label: "制作", icon: ClapperboardIcon, phase: "03", tooltip: "03 · 分镜出片工作台（导演台 / S级 / H3）", matchTabs: ["director", "sclass", "h3studio"] },
+  { id: "export", label: "导出", icon: FilmIcon, phase: "04", tooltip: "04 · 全引擎成片汇总与导出", matchTabs: ["export"] },
+];
+
+export const utilityNavItems: Array<{
+  id: Tab;
+  label: string;
+  icon: LucideIcon;
+  tooltip: string;
+}> = [
+  { id: "freedom", label: "自由", icon: PaletteIcon, tooltip: "自由创作画布（独立工具）" },
+  { id: "media", label: "素材", icon: VideoIcon, tooltip: "项目媒体素材库" },
 ];
 
 // Bottom navigation items
@@ -207,7 +241,14 @@ interface MediaPanelStore {
   activeEpisodeIndex: number | null;
   activeEpisodeScopeKey: string | null; // `${projectId}::ep-${episodeIndex}`
   enterEpisode: (index: number, projectId?: string) => void;
+  selectEpisode: (index: number | null, projectId?: string) => void;
   backToSeries: () => void;
+  // Production engine preference & cross-step return context
+  preferredProductionTab: ProductionEngineTab;
+  setPreferredProductionTab: (tab: ProductionEngineTab) => void;
+  returnContext: ReturnContext | null;
+  setReturnContext: (ctx: ReturnContext | null) => void;
+  returnToOrigin: () => void;
   highlightMediaId: string | null;
   requestRevealMedia: (mediaId: string) => void;
   clearHighlight: () => void;
@@ -234,17 +275,28 @@ export const useMediaPanelStore = create<MediaPanelStore>((set, get) => ({
   activeStage: "script",
   inProject: false,
   setActiveTab: (tab) => {
-    // Auto-update stage based on tab
+    // Auto-update stage & preferred production engine based on tab
     const tabConfig = tabs[tab];
+    const isProductionTab = tab === "director" || tab === "sclass" || tab === "h3studio";
+    const productionPatch = isProductionTab ? { preferredProductionTab: tab as ProductionEngineTab } : {};
+    const currentReturn = get().returnContext;
+    const clearReturnPatch = currentReturn && currentReturn.fromTab === tab ? { returnContext: null } : {};
+
     if (tabConfig?.stage) {
-      set({ activeTab: tab, activeStage: tabConfig.stage, inProject: true });
+      set({ activeTab: tab, activeStage: tabConfig.stage, inProject: true, ...productionPatch, ...clearReturnPatch });
     } else if (tab === "dashboard") {
-      set({ activeTab: tab, inProject: false, activeEpisodeIndex: null, activeEpisodeScopeKey: null });
-    } else if (tab === "overview" || tab === "freedom" || tab === "h3studio") {
+      set({ activeTab: tab, inProject: false, activeEpisodeIndex: null, activeEpisodeScopeKey: null, returnContext: null });
+    } else if (tab === "overview" || tab === "freedom" || tab === "h3studio" || tab === "assets" || tab === "media") {
       // 项目级 tab（无 stage 但属于项目内）
-      set({ activeTab: tab, inProject: true });
+      set({
+        activeTab: tab,
+        activeStage: tab === "h3studio" ? "director" : tab === "assets" ? "assets" : get().activeStage,
+        inProject: true,
+        ...productionPatch,
+        ...clearReturnPatch,
+      });
     } else {
-      set({ activeTab: tab });
+      set({ activeTab: tab, ...productionPatch, ...clearReturnPatch });
     }
   },
   setActiveStage: (stage) => {
@@ -271,11 +323,25 @@ export const useMediaPanelStore = create<MediaPanelStore>((set, get) => ({
     activeStage: "script",
     inProject: true,
   }),
+  selectEpisode: (index, projectId) => set({
+    activeEpisodeIndex: index,
+    activeEpisodeScopeKey: index == null ? null : (projectId ? `${projectId}::ep-${index}` : `default::ep-${index}`),
+  }),
   backToSeries: () => set({
     activeEpisodeIndex: null,
     activeEpisodeScopeKey: null,
     activeTab: "overview",
   }),
+  preferredProductionTab: "director",
+  setPreferredProductionTab: (tab) => set({ preferredProductionTab: tab }),
+  returnContext: null,
+  setReturnContext: (ctx) => set({ returnContext: ctx }),
+  returnToOrigin: () => {
+    const ctx = get().returnContext;
+    if (!ctx) return;
+    set({ returnContext: null });
+    get().setActiveTab(ctx.fromTab);
+  },
   highlightMediaId: null,
   requestRevealMedia: (mediaId) =>
     set({ activeTab: "media", highlightMediaId: mediaId }),
@@ -292,21 +358,41 @@ export const useMediaPanelStore = create<MediaPanelStore>((set, get) => ({
   // Character library data passing
   pendingCharacterData: null,
   setPendingCharacterData: (data) => set({ pendingCharacterData: data }),
-  goToCharacterWithData: (data) => set({
-    pendingCharacterData: data,
-    activeTab: "characters",
-    activeStage: "assets",
-    inProject: true,
-  }),
+  goToCharacterWithData: (data) => {
+    const prevTab = get().activeTab;
+    set({
+      pendingCharacterData: data,
+      activeTab: "characters",
+      activeStage: "assets",
+      inProject: true,
+      returnContext: prevTab !== "characters"
+        ? {
+            fromTab: prevTab,
+            label: `返回${tabs[prevTab]?.label || '上一步'}`,
+            hint: `正在为「${data.name}」生成角色设定图，保存后可一键返回`,
+          }
+        : get().returnContext,
+    });
+  },
   // Scene library data passing
   pendingSceneData: null,
   setPendingSceneData: (data) => set({ pendingSceneData: data }),
-  goToSceneWithData: (data) => set({
-    pendingSceneData: data,
-    activeTab: "scenes",
-    activeStage: "assets",
-    inProject: true,
-  }),
+  goToSceneWithData: (data) => {
+    const prevTab = get().activeTab;
+    set({
+      pendingSceneData: data,
+      activeTab: "scenes",
+      activeStage: "assets",
+      inProject: true,
+      returnContext: prevTab !== "scenes"
+        ? {
+            fromTab: prevTab,
+            label: `返回${tabs[prevTab]?.label || '上一步'}`,
+            hint: `正在为「${data.name || data.location}」生成场景参考图，保存后可一键返回`,
+          }
+        : get().returnContext,
+    });
+  },
   pendingSceneQueue: [],
   enqueuePendingScenes: (items) => set((state) => ({
     pendingSceneQueue: [...state.pendingSceneQueue, ...items],

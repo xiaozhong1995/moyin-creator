@@ -37,6 +37,7 @@ import { useAppSettingsStore } from '@/stores/app-settings-store';
 import { useProjectStore } from '@/stores/project-store';
 import { toast } from "sonner";
 import { matchSceneAndViewpoint, matchSceneAndViewpointSync, type ViewpointMatchResult } from '@/lib/scene/viewpoint-matcher';
+import { syncScriptToDirectorStore } from '@/lib/workflow/script-sync';
 
 // 状态图标
 function StatusIcon({ status }: { status?: CompletionStatus }) {
@@ -749,8 +750,28 @@ export function DirectorContextPanel() {
           </span>
         </div>
         <p className="text-xs text-muted-foreground mt-2">
-          点击场景/分镜可发送到AI导演输入
+          可一键导入全部，或点击下方场景/分镜单独添加
         </p>
+        {shots.length > 0 && (
+          <Button
+            size="sm"
+            variant={splitScenes.length === 0 ? "default" : "outline"}
+            className="w-full h-7 text-xs mt-2 gap-1"
+            onClick={() => {
+              if (!activeProjectId) return;
+              const activeEpisodeIndex = useMediaPanelStore.getState().activeEpisodeIndex;
+              const result = syncScriptToDirectorStore(activeProjectId, activeEpisodeIndex);
+              if (result.addedCount > 0) {
+                toast.success(`已一键导入 ${result.addedCount} 个分镜（匹配 ${result.matchedSceneCount} 个场景）`);
+              }
+            }}
+          >
+            <Plus className="h-3.5 w-3.5" />
+            {splitScenes.length === 0
+              ? `一键导入全部分镜 (${shots.length})`
+              : `追加导入全部分镜 (${shots.length})`}
+          </Button>
+        )}
         {/* 分镜编辑计数 */}
         {splitScenes.length > 0 && (
           <div className="mt-2 px-2 py-1 bg-green-500/10 rounded text-xs text-green-600 flex items-center gap-1">

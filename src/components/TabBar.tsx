@@ -1,8 +1,14 @@
 // Copyright (c) 2025 hotflow2024
 // Licensed under AGPL-3.0-or-later. See LICENSE for details.
 // Commercial licensing available. See COMMERCIAL_LICENSE.md.
-import { mainNavItems, bottomNavItems, Tab, useMediaPanelStore } from "@/stores/media-panel-store";
+import {
+  primaryWorkflowNavItems,
+  utilityNavItems,
+  bottomNavItems,
+  useMediaPanelStore,
+} from "@/stores/media-panel-store";
 import { useThemeStore } from "@/stores/theme-store";
+import { useProjectPipeline } from "@/hooks/use-project-pipeline";
 import { cn } from "@/lib/utils";
 import {
   Tooltip,
@@ -13,13 +19,14 @@ import {
 import { ChevronLeft, LayoutDashboard, Settings, Sun, Moon, HelpCircle } from "lucide-react";
 
 export function TabBar() {
-  const { activeTab, inProject, setActiveTab, setInProject } = useMediaPanelStore();
+  const { activeTab, inProject, preferredProductionTab, setActiveTab, setInProject } = useMediaPanelStore();
   const { theme, toggleTheme } = useThemeStore();
+  const pipeline = useProjectPipeline();
 
   // Dashboard mode
   if (!inProject) {
     return (
-      <div className="flex flex-col w-14 bg-panel border-r border-border py-2">
+      <div className="flex flex-col w-14 bg-panel border-r border-border py-2 shrink-0">
         <div className="p-2">
           <div className="w-8 h-8 bg-primary text-primary-foreground flex items-center justify-center mx-auto rounded">
             <span className="text-sm font-bold">M</span>
@@ -104,9 +111,26 @@ export function TabBar() {
     );
   }
 
-  // Project mode - flat navigation
+  // Helper to get completion dot color for a main pipeline nav item
+  const getStepDotClass = (id: string): string | null => {
+    const stepMap: Record<string, string> = {
+      script: "script",
+      characters: "assets",
+      production: "production",
+      export: "export",
+    };
+    const stepId = stepMap[id];
+    if (!stepId) return null;
+    const step = pipeline.steps.find((s) => s.id === stepId);
+    if (!step) return null;
+    if (step.state === "completed") return "bg-emerald-500";
+    if (step.state === "in_progress") return "bg-amber-500";
+    return null;
+  };
+
+  // Project mode - streamlined grouped navigation
   return (
-    <div className="flex flex-col w-14 bg-panel border-r border-border">
+    <div className="flex flex-col w-14 bg-panel border-r border-border shrink-0">
       {/* Logo + Back */}
       <div className="p-2 border-b border-border">
         <div className="w-8 h-8 bg-primary text-primary-foreground flex items-center justify-center mx-auto rounded mb-1">
@@ -127,37 +151,86 @@ export function TabBar() {
         </TooltipProvider>
       </div>
 
-      {/* Main Navigation */}
-      <nav className="flex-1 py-1">
-        {mainNavItems.map((item) => {
-          const isActive = activeTab === item.id;
+      {/* Primary Workflow Pipeline Navigation */}
+      <nav className="py-1.5 space-y-0.5">
+        {primaryWorkflowNavItems.map((item) => {
+          const isActive = item.matchTabs.includes(activeTab);
           const Icon = item.icon;
-          
+          const dotClass = getStepDotClass(item.id);
+
+          const handleClick = () => {
+            if (item.id === "production") {
+              setActiveTab(preferredProductionTab || pipeline.recommendedProductionTab);
+            } else {
+              setActiveTab(item.id);
+            }
+          };
+
           return (
-            <TooltipProvider key={item.id} delayDuration={300}>
+            <TooltipProvider key={item.id} delayDuration={250}>
               <Tooltip>
                 <TooltipTrigger asChild>
                   <button
-                    onClick={() => setActiveTab(item.id)}
+                    onClick={handleClick}
                     className={cn(
-                      "w-full flex flex-col items-center py-2.5 transition-colors",
+                      "relative w-full flex flex-col items-center py-2.5 transition-colors",
                       isActive
                         ? "text-primary bg-primary/10"
                         : "text-muted-foreground hover:text-foreground hover:bg-muted/50"
                     )}
                   >
-                    <Icon className="h-5 w-5 mb-0.5" />
-                    <span className="text-[9px]">{item.label}</span>
+                    {isActive && (
+                      <span className="absolute left-0 top-1.5 bottom-1.5 w-0.5 bg-primary rounded-r" />
+                    )}
+                    <div className="relative">
+                      <Icon className="h-5 w-5 mb-0.5" />
+                      {dotClass && (
+                        <span
+                          className={cn(
+                            "absolute -top-0.5 -right-1 h-2 w-2 rounded-full ring-2 ring-panel",
+                            dotClass
+                          )}
+                        />
+                      )}
+                    </div>
+                    <span className="text-[9px] font-medium">{item.label}</span>
                   </button>
                 </TooltipTrigger>
-                <TooltipContent side="right">
-                  {item.label}{item.phase ? ` (Phase ${item.phase})` : ""}
-                </TooltipContent>
+                <TooltipContent side="right">{item.tooltip}</TooltipContent>
               </Tooltip>
             </TooltipProvider>
           );
         })}
       </nav>
+
+      {/* Utility Tools (Separated from main pipeline) */}
+      <div className="border-t border-border/70 py-1.5 space-y-0.5">
+        {utilityNavItems.map((item) => {
+          const isActive = activeTab === item.id;
+          const Icon = item.icon;
+          return (
+            <TooltipProvider key={item.id} delayDuration={250}>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    onClick={() => setActiveTab(item.id)}
+                    className={cn(
+                      "relative w-full flex flex-col items-center py-2 transition-colors",
+                      isActive
+                        ? "text-primary bg-primary/10"
+                        : "text-muted-foreground hover:text-foreground hover:bg-muted/50"
+                    )}
+                  >
+                    <Icon className="h-4 w-4 mb-0.5" />
+                    <span className="text-[9px]">{item.label}</span>
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent side="right">{item.tooltip}</TooltipContent>
+              </Tooltip>
+            </TooltipProvider>
+          );
+        })}
+      </div>
 
       {/* Bottom: Help + Settings + Theme */}
       <div className="mt-auto border-t border-border py-1">
@@ -180,7 +253,7 @@ export function TabBar() {
         {bottomNavItems.map((item) => {
           const isActive = activeTab === item.id;
           const Icon = item.icon;
-          
+
           return (
             <TooltipProvider key={item.id} delayDuration={300}>
               <Tooltip>

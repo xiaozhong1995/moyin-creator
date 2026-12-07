@@ -27,6 +27,10 @@ import { useCharacterLibraryStore } from "@/stores/character-library-store";
 import { useSceneStore } from "@/stores/scene-store";
 import { useAppSettingsStore } from "@/stores/app-settings-store";
 import { useProjectStore } from "@/stores/project-store";
+import { useMediaPanelStore } from "@/stores/media-panel-store";
+import { useActiveScriptProject } from "@/stores/script-store";
+import { syncScriptToDirectorStore } from "@/lib/workflow/script-sync";
+import { toast } from "sonner";
 import { buildAutoRefCandidates } from "@/lib/h3/ref-asset-candidates";
 import { getStylePrompt } from "@/lib/constants/visual-styles";
 
@@ -166,6 +170,19 @@ export function ImportDialog({ open, onOpenChange }: ImportDialogProps) {
   }, [characters, libraryScenes, resourceSharing, activeProjectId, config?.continuity?.includePrevFrame]);
   const addShots = useH3Store((s) => s.addShots);
   const addShot = useH3Store((s) => s.addShot);
+  const scriptProject = useActiveScriptProject();
+  const activeEpisodeIndex = useMediaPanelStore((s) => s.activeEpisodeIndex);
+  const scriptShotCount = scriptProject?.shots?.length || 0;
+
+  const handleSyncFromScript = () => {
+    if (!activeProjectId) return;
+    const result = syncScriptToDirectorStore(activeProjectId, activeEpisodeIndex);
+    if (result.addedCount === 0) {
+      toast.info('当前剧本暂无可同步的分镜');
+      return;
+    }
+    toast.success(`已从剧本同步 ${result.addedCount} 个分镜，现在可直接勾选导入 H3`);
+  };
 
   const [selected, setSelected] = useState<Set<number>>(new Set());
 
@@ -211,9 +228,19 @@ export function ImportDialog({ open, onOpenChange }: ImportDialogProps) {
         </DialogHeader>
 
         {splitScenes.length === 0 ? (
-          <p className="text-xs text-muted-foreground py-6 text-center">
-            导演台暂无分镜数据。请先在「导演」面板完成剧本拆分，或直接新建空镜头。
-          </p>
+          <div className="py-6 text-center space-y-3">
+            <p className="text-xs text-muted-foreground">
+              {scriptShotCount > 0
+                ? `导演台尚未同步分镜，但当前剧本已有 ${scriptShotCount} 个分镜，可直接一键同步。`
+                : '导演台暂无分镜数据。请先在「剧本」面板解析剧本，或直接新建空镜头。'}
+            </p>
+            {scriptShotCount > 0 && (
+              <Button size="sm" className="h-7 text-xs" onClick={handleSyncFromScript}>
+                <Download className="h-3 w-3 mr-1" />
+                从剧本一键同步 ({scriptShotCount} 个分镜)
+              </Button>
+            )}
+          </div>
         ) : (
           <>
             <div className="flex items-center justify-between text-xs text-muted-foreground">
