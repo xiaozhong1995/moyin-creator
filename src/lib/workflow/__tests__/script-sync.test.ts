@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { buildSplitScenesFromScript } from '../script-sync';
+import { buildSplitScenesFromScript, computeScriptSyncDiff } from '../script-sync';
+import type { SplitScene } from '@/stores/director-store';
 import type { ScriptData, Shot } from '@/types/script';
 import type { Character } from '@/stores/character-library-store';
 import type { Scene } from '@/stores/scene-store';
@@ -103,5 +104,43 @@ describe('buildSplitScenesFromScript', () => {
 
     expect(result.scenes).toHaveLength(1);
     expect(result.scenes[0].sceneName).toBe('书桌特写');
+  });
+
+  it('detects incremental script changes and newly added shots accurately', () => {
+    const existing: SplitScene[] = [
+      {
+        id: 0,
+        sourceShotId: 'sh1',
+        sceneName: '书桌特写',
+        sceneLocation: '老宅书房',
+        dialogue: '旧台词',
+        actionSummary: '林婉翻开旧相册',
+        imagePrompt: 'warm desk lamp, Lin Wan opens album',
+        imagePromptZh: '',
+        videoPrompt: 'slow push in',
+        videoPromptZh: '',
+        endFramePrompt: '',
+        endFramePromptZh: '',
+        characterIds: ['lib_c1', 'lib_c2'],
+        sceneLibraryId: 'lib_s1_vp1',
+      } as unknown as SplitScene,
+    ];
+
+    const diff = computeScriptSyncDiff(
+      {
+        scriptData,
+        shots,
+        libraryCharacters,
+        libraryScenes,
+      },
+      existing
+    );
+
+    // sh1 has dialogue changed ('旧台词' -> ''), scene s2 is new
+    expect(diff.updatedCount).toBe(1);
+    expect(diff.newCount).toBe(1);
+    expect(diff.totalChanges).toBe(2);
+    expect(diff.changedFieldsSummary).toContain('台词');
+    expect(diff.changedFieldsSummary).toContain('新增分镜');
   });
 });

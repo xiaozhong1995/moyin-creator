@@ -92,6 +92,8 @@ export {
 // 3. 瑙嗛鎻愮ず璇?(videoPrompt) - 鍔ㄦ€佸姩浣滄弿杩帮紝鐢ㄤ簬鐢熸垚瑙嗛
 export interface SplitScene {
   id: number;
+  /** 来源剧本分镜 ID（用于上游变更检测与无损增量同步） */
+  sourceShotId?: string;
   // 鍦烘櫙鍚嶇О锛堝锛氬北鏉戝鏍★級
   sceneName: string;
   // 鍦烘櫙鍦扮偣锛堝锛氭暀瀹ゅ唴閮級
@@ -439,6 +441,7 @@ interface DirectorActions {
   
   // Mode 2: Add scenes from script directly (skip storyboard generation)
   addScenesFromScript: (scenes: Array<{
+    sourceShotId?: string;
     promptZh: string;
     promptEn?: string;
     // 涓夊眰鎻愮ず璇嶇郴缁?(Seedance 1.5 Pro)
@@ -1520,6 +1523,7 @@ export const useDirectorStore = create<DirectorStore>()(
     
     const newScenes: SplitScene[] = scenes.map((scene, index) => ({
       id: startId + index,
+      sourceShotId: scene.sourceShotId,
       sceneName: scene.sceneName || '',
       sceneLocation: scene.sceneLocation || '',
       imageDataUrl: '',

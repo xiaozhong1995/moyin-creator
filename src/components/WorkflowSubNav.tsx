@@ -11,6 +11,7 @@
  * 3. ReturnContextBanner: 跨步骤跳转（如从剧本跳去补全角色/场景）后的回流引导条
  */
 
+import { useMemo } from "react";
 import {
   ArrowLeft,
   ArrowRight,
@@ -19,6 +20,7 @@ import {
   Film,
   FolderOpen,
   MapPin,
+  RefreshCw,
   Shell,
   Sparkles,
   Users,
@@ -29,8 +31,17 @@ import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { useMediaPanelStore, type Tab, type ProductionEngineTab } from "@/stores/media-panel-store";
 import { useProjectStore } from "@/stores/project-store";
+import { useActiveScriptProject } from "@/stores/script-store";
+import { useActiveDirectorProject } from "@/stores/director-store";
+import { useCharacterLibraryStore } from "@/stores/character-library-store";
+import { useSceneStore } from "@/stores/scene-store";
+import { useAppSettingsStore } from "@/stores/app-settings-store";
 import { useProjectPipeline } from "@/hooks/use-project-pipeline";
-import { syncScriptToDirectorStore } from "@/lib/workflow/script-sync";
+import {
+  applyIncrementalScriptSync,
+  computeScriptSyncDiff,
+  syncScriptToDirectorStore,
+} from "@/lib/workflow/script-sync";
 
 // ==================== 1. Return Context Banner ====================
 
@@ -189,7 +200,48 @@ const PRODUCTION_ENGINES: Array<{
 export function ProductionEngineBar() {
   const { activeTab, setActiveTab, activeEpisodeIndex } = useMediaPanelStore();
   const activeProjectId = useProjectStore((s) => s.activeProjectId);
+  const scriptProject = useActiveScriptProject();
+  const directorProject = useActiveDirectorProject();
+  const characters = useCharacterLibraryStore((s) => s.characters);
+  const scenes = useSceneStore((s) => s.scenes);
+  const resourceSharing = useAppSettingsStore((s) => s.resourceSharing);
   const pipeline = useProjectPipeline();
+
+  const syncDiff = useMemo(() => {
+    if (!scriptProject?.scriptData) return null;
+    const existing = directorProject?.splitScenes || [];
+    if (existing.length === 0) return null;
+    const libraryCharacters = resourceSharing.shareCharacters
+      ? characters
+      : activeProjectId
+        ? characters.filter((c) => c.projectId === activeProjectId)
+        : [];
+    const libraryScenes = resourceSharing.shareScenes
+      ? scenes
+      : activeProjectId
+        ? scenes.filter((s) => s.projectId === activeProjectId)
+        : [];
+    return computeScriptSyncDiff(
+      {
+        scriptData: scriptProject.scriptData,
+        shots: scriptProject.shots || [],
+        libraryCharacters,
+        libraryScenes,
+        activeEpisodeIndex,
+      },
+      existing
+    );
+  }, [
+    scriptProject?.scriptData,
+    scriptProject?.shots,
+    directorProject?.splitScenes,
+    characters,
+    scenes,
+    resourceSharing.shareCharacters,
+    resourceSharing.shareScenes,
+    activeProjectId,
+    activeEpisodeIndex,
+  ]);
 
   const getCountBadge = (id: ProductionEngineTab) => {
     if (id === "director") {
@@ -219,6 +271,20 @@ export function ProductionEngineBar() {
       .filter(Boolean)
       .join("，");
     toast.success(details);
+  };
+
+  const handleIncrementalSync = () => {
+    if (!activeProjectId) return;
+    const result = applyIncrementalScriptSync(activeProjectId, activeEpisodeIndex);
+    if ((result.addedCount || 0) === 0 && (result.updatedCount || 0) === 0) {
+      toast.info("制作台已是最新，无需同步");
+      return;
+    }
+    const parts = [
+      result.updatedCount ? `更新 ${result.updatedCount} 镜` : null,
+      result.addedCount ? `新增 ${result.addedCount} 镜` : null,
+    ].filter(Boolean);
+    toast.success(`无损增量同步完成：${parts.join("，")}（已生成的图片和视频均已保留）`);
   };
 
   return (
@@ -273,6 +339,18 @@ export function ProductionEngineBar() {
           >
             <Download className="h-3 w-3" />
             一键同步剧本 ({pipeline.scriptShotCount}镜)
+          </Button>
+        )}
+        {syncDiff && syncDiff.totalChanges > 0 && (
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-6 px-2.5 text-xs gap-1 border-amber-500/50 bg-amber-500/10 text-amber-600 dark:text-amber-400 hover:bg-amber-500/20"
+            onClick={handleIncrementalSync}
+            title={`检测到上游剧本变更（${syncDiff.changedFieldsSummary.join("、")}），点击无损同步并保留已有图/视频`}
+          >
+            <RefreshCw className="h-3 w-3" />
+            上游有 {syncDiff.totalChanges} 处更新 · 增量同步
           </Button>
         )}
         <Button

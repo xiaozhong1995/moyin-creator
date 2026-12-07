@@ -8,6 +8,7 @@ import { SimpleTimeline } from "./SimpleTimeline";
 import { Dashboard } from "./Dashboard";
 import { ProjectHeader } from "./ProjectHeader";
 import { AssetsSubNav, ProductionEngineBar, ReturnContextBanner } from "./WorkflowSubNav";
+import { QuickAssetDrawer } from "./QuickAssetDrawer";
 import { useMediaPanelStore } from "@/stores/media-panel-store";
 import {
   ResizablePanelGroup,
@@ -71,6 +72,7 @@ export function Layout() {
             {activeTab === "assets" && <AssetsView />}
           </div>
         </div>
+        <QuickAssetDrawer />
       </div>
     );
   }
@@ -161,6 +163,7 @@ export function Layout() {
           )}
         </ResizablePanelGroup>
       </div>
+      <QuickAssetDrawer />
     </div>
   );
 }

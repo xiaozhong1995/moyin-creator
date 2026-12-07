@@ -13,7 +13,7 @@
 import type { ScriptData, ScriptScene, Shot } from '@/types/script';
 import type { Character } from '@/stores/character-library-store';
 import type { Scene } from '@/stores/scene-store';
-import type { SoundEffectTag } from '@/stores/director-store';
+import type { SoundEffectTag, SplitScene } from '@/stores/director-store';
 import { SHOT_SIZE_MAP } from '@/lib/script/shot-utils';
 import { getStyleById } from '@/lib/constants/visual-styles';
 import { useDirectorStore } from '@/stores/director-store';
@@ -32,9 +32,17 @@ export interface ScriptToDirectorInput {
 
 export interface ScriptSyncResult {
   addedCount: number;
+  updatedCount?: number;
   matchedSceneCount: number;
   matchedCharacterShots: number;
   styleSynced: boolean;
+}
+
+export interface ScriptSyncDiff {
+  newCount: number;
+  updatedCount: number;
+  totalChanges: number;
+  changedFieldsSummary: string[];
 }
 
 function mapCharacterIds(
@@ -202,6 +210,7 @@ export function buildSplitScenesFromScript(input: ScriptToDirectorInput) {
       if (parentScene) matchedSceneCount++;
 
       builtScenes.push({
+        sourceShotId: `scene:${scene.id}`,
         sceneName: scene.name || scene.location || '未命名场景',
         sceneLocation: scene.location || '',
         promptZh: fallbackPromptZh,
@@ -252,6 +261,7 @@ export function buildSplitScenesFromScript(input: ScriptToDirectorInput) {
       if (sceneMatch) matchedSceneCount++;
 
       builtScenes.push({
+        sourceShotId: shot.id,
         sceneName: sceneMatch?.matchedSceneName || scene.name || '',
         sceneLocation: scene.location || '',
         promptZh,
@@ -369,5 +379,199 @@ export function syncScriptToDirectorStore(
     matchedSceneCount: built.matchedSceneCount,
     matchedCharacterShots: built.matchedCharacterShots,
     styleSynced,
+  };
+}
+
+type BuiltSceneItem = ReturnType<typeof buildSplitScenesFromScript>['scenes'][number];
+
+function sameStringArray(a?: string[], b?: string[]): boolean {
+  const arrA = a || [];
+  const arrB = b || [];
+  if (arrA.length !== arrB.length) return false;
+  return arrA.every((v, i) => v === arrB[i]);
+}
+
+function getSceneChangedFields(existing: SplitScene, incoming: BuiltSceneItem): string[] {
+  const changed: string[] = [];
+  const norm = (v?: string | null) => (v || '').trim();
+
+  if (norm(existing.dialogue) !== norm(incoming.dialogue)) changed.push('台词');
+  if (norm(existing.actionSummary) !== norm(incoming.actionSummary)) changed.push('动作');
+  if (norm(incoming.imagePrompt) && norm(existing.imagePrompt) !== norm(incoming.imagePrompt)) changed.push('首帧提示词');
+  if (norm(incoming.imagePromptZh) && norm(existing.imagePromptZh) !== norm(incoming.imagePromptZh)) changed.push('首帧中文');
+  if (norm(incoming.videoPrompt) && norm(existing.videoPrompt) !== norm(incoming.videoPrompt)) changed.push('视频提示词');
+  if (norm(incoming.videoPromptZh) && norm(existing.videoPromptZh) !== norm(incoming.videoPromptZh)) changed.push('视频中文');
+  if (norm(incoming.endFramePrompt) && norm(existing.endFramePrompt) !== norm(incoming.endFramePrompt)) changed.push('尾帧提示词');
+  if ((incoming.characterIds?.length || 0) > 0 && !sameStringArray(existing.characterIds, incoming.characterIds)) {
+    changed.push('角色关联');
+  }
+  if (incoming.sceneLibraryId && existing.sceneLibraryId !== incoming.sceneLibraryId) {
+    changed.push('场景参考');
+  }
+  return changed;
+}
+
+function findMatchingExistingIndex(
+  existingScenes: SplitScene[],
+  incoming: BuiltSceneItem,
+  incomingIndex: number,
+  usedExistingIndices: Set<number>
+): number {
+  if (incoming.sourceShotId) {
+    const exactIdx = existingScenes.findIndex(
+      (s, idx) => !usedExistingIndices.has(idx) && s.sourceShotId === incoming.sourceShotId
+    );
+    if (exactIdx !== -1) return exactIdx;
+  }
+
+  if (
+    incomingIndex < existingScenes.length &&
+    !usedExistingIndices.has(incomingIndex) &&
+    !existingScenes[incomingIndex].sourceShotId
+  ) {
+    return incomingIndex;
+  }
+
+  return -1;
+}
+
+/**
+ * 纯函数：检测上游剧本与制作台 splitScenes 之间的新增与变更差异
+ */
+export function computeScriptSyncDiff(
+  input: ScriptToDirectorInput,
+  existingScenes: SplitScene[]
+): ScriptSyncDiff {
+  if (existingScenes.length === 0) {
+    const built = buildSplitScenesFromScript(input);
+    return {
+      newCount: built.scenes.length,
+      updatedCount: 0,
+      totalChanges: built.scenes.length,
+      changedFieldsSummary: built.scenes.length > 0 ? ['新增分镜'] : [],
+    };
+  }
+
+  const built = buildSplitScenesFromScript(input);
+  const usedIndices = new Set<number>();
+  let newCount = 0;
+  let updatedCount = 0;
+  const fieldSet = new Set<string>();
+
+  built.scenes.forEach((incoming, idx) => {
+    const matchIdx = findMatchingExistingIndex(existingScenes, incoming, idx, usedIndices);
+    if (matchIdx === -1) {
+      newCount++;
+      fieldSet.add('新增分镜');
+      return;
+    }
+    usedIndices.add(matchIdx);
+    const changedFields = getSceneChangedFields(existingScenes[matchIdx], incoming);
+    if (changedFields.length > 0) {
+      updatedCount++;
+      changedFields.forEach((f) => fieldSet.add(f));
+    }
+  });
+
+  return {
+    newCount,
+    updatedCount,
+    totalChanges: newCount + updatedCount,
+    changedFieldsSummary: Array.from(fieldSet),
+  };
+}
+
+/**
+ * 无损增量同步：保留制作台已生成的图片、尾帧与视频，仅更新上游变更的文本/提示词/角色场景关联并追加新增分镜
+ */
+export function applyIncrementalScriptSync(
+  projectId: string,
+  activeEpisodeIndex?: number | null
+): ScriptSyncResult {
+  const directorStore = useDirectorStore.getState();
+  directorStore.setActiveProjectId(projectId);
+  directorStore.ensureProject(projectId);
+  const existingScenes = useDirectorStore.getState().projects[projectId]?.splitScenes || [];
+
+  if (existingScenes.length === 0) {
+    return syncScriptToDirectorStore(projectId, activeEpisodeIndex);
+  }
+
+  const scriptProject = useScriptStore.getState().projects[projectId];
+  if (!scriptProject?.scriptData) {
+    return { addedCount: 0, updatedCount: 0, matchedSceneCount: 0, matchedCharacterShots: 0, styleSynced: false };
+  }
+
+  const { resourceSharing } = useAppSettingsStore.getState();
+  const allCharacters = useCharacterLibraryStore.getState().characters;
+  const allScenes = useSceneStore.getState().scenes;
+
+  const libraryCharacters = resourceSharing.shareCharacters
+    ? allCharacters
+    : allCharacters.filter((c) => c.projectId === projectId);
+  const libraryScenes = resourceSharing.shareScenes
+    ? allScenes
+    : allScenes.filter((s) => s.projectId === projectId);
+
+  const built = buildSplitScenesFromScript({
+    scriptData: scriptProject.scriptData,
+    shots: scriptProject.shots || [],
+    libraryCharacters,
+    libraryScenes,
+    activeEpisodeIndex,
+  });
+
+  const nextScenes: SplitScene[] = existingScenes.map((s) => ({ ...s }));
+  const usedIndices = new Set<number>();
+  const toAppend: BuiltSceneItem[] = [];
+  let updatedCount = 0;
+
+  built.scenes.forEach((incoming, idx) => {
+    const matchIdx = findMatchingExistingIndex(nextScenes, incoming, idx, usedIndices);
+    if (matchIdx === -1) {
+      toAppend.push(incoming);
+      return;
+    }
+    usedIndices.add(matchIdx);
+    const target = nextScenes[matchIdx];
+    const changed = getSceneChangedFields(target, incoming);
+    if (changed.length > 0 || !target.sourceShotId) {
+      nextScenes[matchIdx] = {
+        ...target,
+        sourceShotId: incoming.sourceShotId || target.sourceShotId,
+        sceneName: incoming.sceneName || target.sceneName,
+        sceneLocation: incoming.sceneLocation || target.sceneLocation,
+        dialogue: incoming.dialogue ?? target.dialogue,
+        actionSummary: incoming.actionSummary ?? target.actionSummary,
+        cameraMovement: incoming.cameraMovement || target.cameraMovement,
+        imagePrompt: incoming.imagePrompt || target.imagePrompt,
+        imagePromptZh: incoming.imagePromptZh || target.imagePromptZh,
+        videoPrompt: incoming.videoPrompt || target.videoPrompt,
+        videoPromptZh: incoming.videoPromptZh || target.videoPromptZh,
+        endFramePrompt: incoming.endFramePrompt || target.endFramePrompt,
+        endFramePromptZh: incoming.endFramePromptZh || target.endFramePromptZh,
+        needsEndFrame: incoming.needsEndFrame ?? target.needsEndFrame,
+        characterIds: incoming.characterIds?.length ? incoming.characterIds : target.characterIds,
+        sceneLibraryId: incoming.sceneLibraryId || target.sceneLibraryId,
+        viewpointId: incoming.viewpointId ?? target.viewpointId,
+        sceneReferenceImage: incoming.sceneReferenceImage || target.sceneReferenceImage,
+      };
+      if (changed.length > 0) updatedCount++;
+    }
+  });
+
+  if (updatedCount > 0) {
+    useDirectorStore.getState().setSplitScenes(nextScenes);
+  }
+  if (toAppend.length > 0) {
+    useDirectorStore.getState().addScenesFromScript(toAppend);
+  }
+
+  return {
+    addedCount: toAppend.length,
+    updatedCount,
+    matchedSceneCount: built.matchedSceneCount,
+    matchedCharacterShots: built.matchedCharacterShots,
+    styleSynced: false,
   };
 }

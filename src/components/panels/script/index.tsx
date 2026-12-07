@@ -76,9 +76,10 @@ import { DEFAULT_CINEMATOGRAPHY_PROFILE_ID } from "@/lib/constants/cinematograph
 import { ScriptInput } from "./script-input";
 import { EpisodeTree } from "./episode-tree";
 import { PropertyPanel } from "./property-panel";
-import { BookOpen, Brain, FileText } from "lucide-react";
+import { BookOpen, Brain, FileText, Sparkles } from "lucide-react";
 import { NovelWorkspace } from "./novel-workspace";
 import { MemoryWorkspace } from "./memory-workspace";
+import { CalibrationPipelineDialog } from "./calibration-pipeline-dialog";
 import { ShotPlanPreviewDialog } from "./shot-plan-preview-dialog";
 import { useStoryPlanningStore } from "@/stores/story-planning-store";
 
@@ -199,7 +200,7 @@ export function ScriptView() {
     characters: allCharacters, 
     selectCharacter: selectLibraryCharacter,
   } = useCharacterLibraryStore();
-  const { setActiveTab, goToDirectorWithData, goToCharacterWithData, goToSceneWithData, activeEpisodeIndex, enterEpisode, enqueuePendingScenes } = useMediaPanelStore();
+  const { setActiveTab, goToDirectorWithData, goToCharacterWithData, goToSceneWithData, openQuickCharacterDrawer, openQuickSceneDrawer, activeEpisodeIndex, enterEpisode, enqueuePendingScenes } = useMediaPanelStore();
 
   // 选中状态
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
@@ -208,6 +209,7 @@ export function ScriptView() {
   >(null);
   const [previewRun, setPreviewRun] = useState<ShotPlanningRun | null>(null);
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [calibrationPipelineOpen, setCalibrationPipelineOpen] = useState(false);
   const planningMode = useStoryPlanningStore(state => state.mode);
   const setPlanningMode = useStoryPlanningStore(state => state.setMode);
   
@@ -1776,7 +1778,7 @@ export function ScriptView() {
       // 获取剧本元数据中的年代信息
       const background = scriptProject?.projectBackground;
       
-      goToCharacterWithData({
+      openQuickCharacterDrawer({
         name: character.name,
         gender: character.gender,
         age: character.age,
@@ -1809,9 +1811,9 @@ export function ScriptView() {
         sourceEpisodeId: activeEpisodeId,
       });
 
-      toast.success(`已跳转到角色库，角色「${character.name}」信息已填充到生成控制台`);
+      toast.success(`已就地打开「${character.name}」角色生成抽屉（无需离开剧本）`);
     },
-    [scriptData, styleId, setActiveTab, selectLibraryCharacter, goToCharacterWithData, activeEpisodeIndex, activeEpisodeId]
+    [scriptData, styleId, setActiveTab, selectLibraryCharacter, openQuickCharacterDrawer, activeEpisodeIndex, activeEpisodeId, scriptProject]
   );
 
   // 获取当前风格的 tokens（从统一风格库导入）
@@ -1841,15 +1843,15 @@ export function ScriptView() {
       };
 
       if (!scene.viewpoints || scene.viewpoints.length === 0) {
-        // 【简单路径】无视角分析（创作模式或未校准），传递基础场景信息
-        goToSceneWithData(buildPendingSceneDataFromScriptScene(buildInput));
+        // 【简单路径】无视角分析（创作模式或未校准），就地打开场景生成抽屉
+        openQuickSceneDrawer(buildPendingSceneDataFromScriptScene(buildInput));
         toast.success(
-          `已跳转到场景库，场景「${scene.name || scene.location}」基础信息已填充`
+          `已就地打开「${scene.name || scene.location}」场景生成抽屉（无需离开剧本）`
         );
         return;
       }
 
-      // 【完整路径】有 AI 视角分析结果，构建联合图数据
+      // 【完整路径】有 AI 视角分析结果，构建联合图数据并就地打开抽屉
       try {
         const data = buildPendingSceneDataFromScriptScene(buildInput);
         console.log('[handleGoToSceneLibrary] 使用 AI 分析数据生成联合图:', {
@@ -1858,9 +1860,9 @@ export function ScriptView() {
           pendingViewpointsCount: data.viewpoints?.length || 0,
           contactSheetPromptsCount: data.contactSheetPrompts?.length || 0,
         });
-        goToSceneWithData(data);
+        openQuickSceneDrawer(data);
         toast.success(
-          `已跳转到场景库，场景「${scene.name || scene.location}」已填充\n` +
+          `已就地打开「${scene.name || scene.location}」场景生成抽屉\n` +
           `✔ ${scene.viewpoints.length} 个 AI 分析视角已加载`
         );
       } catch (err) {
@@ -1868,7 +1870,7 @@ export function ScriptView() {
         toast.warning((err as Error).message);
       }
     },
-    [scriptData, styleId, setActiveTab, goToSceneWithData, shots, activeEpisodeIndex, activeEpisodeId, scriptProject]
+    [scriptData, styleId, setActiveTab, openQuickSceneDrawer, shots, activeEpisodeIndex, activeEpisodeId, scriptProject]
   );
 
   // 按集批量生成场景背景：将本集所有带视角数据的场景排入场景面板队列，自动串行执行
@@ -2583,6 +2585,15 @@ export function ScriptView() {
               ? `${scriptData.title}`
               : ""}
           </span>
+          <button
+            className="inline-flex h-7 items-center gap-1 rounded border border-primary/40 bg-primary/10 px-2.5 text-xs font-medium text-primary hover:bg-primary/20 transition-colors disabled:opacity-40"
+            disabled={!scriptData}
+            onClick={() => setCalibrationPipelineOpen(true)}
+            title="按顺序一键串行执行：二次检查 → AI场景校准 → AI分镜校准 → AI角色校准"
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            一键校准
+          </button>
           <Select value={planningMode} onValueChange={value => setPlanningMode(value as typeof planningMode)}>
             <SelectTrigger className="h-7 w-28 text-xs"><SelectValue /></SelectTrigger>
             <SelectContent>
@@ -2759,6 +2770,26 @@ export function ScriptView() {
         existingShotCount={previewRun ? shots.filter(shot => shot.episodeId === scriptData?.episodes.find(episode => episode.index === previewRun.episodeIndex)?.id).length : 0}
         onOpenChange={setPreviewOpen}
         onApprove={handleApproveShotPlan}
+      />
+
+      <CalibrationPipelineDialog
+        open={calibrationPipelineOpen}
+        onOpenChange={setCalibrationPipelineOpen}
+        hasScript={Boolean(scriptData)}
+        hasProjectBackground={Boolean(scriptProject?.projectBackground)}
+        episodeIndicesWithShots={
+          scriptData?.episodes
+            ?.filter((ep) => {
+              const epSceneIds = new Set(ep.sceneIds || []);
+              return shots.some((sh) => epSceneIds.has(sh.sceneRefId) || sh.episodeId === ep.id);
+            })
+            .map((ep) => ep.index) || []
+        }
+        onRunSecondPass={handleCalibrate}
+        onRunSceneCalibration={scriptProject?.projectBackground ? handleCalibrateScenes : undefined}
+        onRunShotCalibration={handleCalibrateShots}
+        onRunCharacterCalibration={handleCalibrateCharacters}
+        onGoNextStep={() => setActiveTab("characters")}
       />
 
       {/* 结构补全覆盖确认弹窗 */}

@@ -53,6 +53,11 @@ export interface ReturnContext {
   hint?: string;
 }
 
+export interface QuickAssetDrawerState {
+  type: "character" | "scene";
+  title: string;
+}
+
 export const primaryWorkflowNavItems: Array<{
   id: Tab | "production";
   label: string;
@@ -249,6 +254,11 @@ interface MediaPanelStore {
   returnContext: ReturnContext | null;
   setReturnContext: (ctx: ReturnContext | null) => void;
   returnToOrigin: () => void;
+  // In-place asset generation drawer (zero page-jump)
+  quickAssetDrawer: QuickAssetDrawerState | null;
+  openQuickCharacterDrawer: (data: PendingCharacterData) => void;
+  openQuickSceneDrawer: (data: PendingSceneData) => void;
+  closeQuickAssetDrawer: () => void;
   highlightMediaId: string | null;
   requestRevealMedia: (mediaId: string) => void;
   clearHighlight: () => void;
@@ -342,6 +352,22 @@ export const useMediaPanelStore = create<MediaPanelStore>((set, get) => ({
     set({ returnContext: null });
     get().setActiveTab(ctx.fromTab);
   },
+  quickAssetDrawer: null,
+  openQuickCharacterDrawer: (data) => set({
+    pendingCharacterData: data,
+    quickAssetDrawer: {
+      type: "character",
+      title: data.name || "新建角色",
+    },
+  }),
+  openQuickSceneDrawer: (data) => set({
+    pendingSceneData: data,
+    quickAssetDrawer: {
+      type: "scene",
+      title: data.name || data.location || "新建场景",
+    },
+  }),
+  closeQuickAssetDrawer: () => set({ quickAssetDrawer: null }),
   highlightMediaId: null,
   requestRevealMedia: (mediaId) =>
     set({ activeTab: "media", highlightMediaId: mediaId }),
