@@ -59,6 +59,7 @@ function getActiveStepId(activeTab: string): PipelineStepId | null {
     case "director":
     case "sclass":
     case "h3studio":
+    case "canvas":
       return "production";
     case "export":
       return "export";

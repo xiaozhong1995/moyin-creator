@@ -13,6 +13,7 @@ import {
   PaletteIcon,
   LayoutDashboardIcon,
   FolderOpenIcon,
+  NetworkIcon,
   ShellIcon,
   LucideIcon,
 } from "lucide-react";
@@ -20,7 +21,7 @@ import { create } from "zustand";
 import type { CharacterIdentityAnchors, CharacterNegativePrompt } from "@/types/script";
 
 // Tab-based navigation (simpler flat structure)
-export type Tab = "dashboard" | "overview" | "script" | "characters" | "scenes" | "freedom" | "director" | "sclass" | "h3studio" | "assets" | "media" | "export" | "settings";
+export type Tab = "dashboard" | "overview" | "script" | "characters" | "scenes" | "freedom" | "director" | "sclass" | "h3studio" | "canvas" | "assets" | "media" | "export" | "settings";
 
 export interface NavItem {
   id: Tab;
@@ -69,7 +70,7 @@ export const primaryWorkflowNavItems: Array<{
   { id: "overview", label: "概览", icon: LayoutDashboardIcon, tooltip: "项目总览与进度驾驶舱", matchTabs: ["overview"] },
   { id: "script", label: "剧本", icon: FileTextIcon, phase: "01", tooltip: "01 · 剧本导入、拆解与 AI 校准", matchTabs: ["script"] },
   { id: "characters", label: "资产", icon: UsersIcon, phase: "02", tooltip: "02 · 角色、场景、风格与道具库", matchTabs: ["characters", "scenes", "assets"] },
-  { id: "production", label: "制作", icon: ClapperboardIcon, phase: "03", tooltip: "03 · 分镜出片工作台（导演台 / S级 / H3）", matchTabs: ["director", "sclass", "h3studio"] },
+  { id: "production", label: "制作", icon: ClapperboardIcon, phase: "03", tooltip: "03 · 分镜出片工作台（导演台 / S级 / H3 / 关系画布）", matchTabs: ["director", "sclass", "h3studio", "canvas"] },
   { id: "export", label: "导出", icon: FilmIcon, phase: "04", tooltip: "04 · 全引擎成片汇总与导出", matchTabs: ["export"] },
 ];
 
@@ -114,6 +115,7 @@ export const tabs: { [key in Tab]: { icon: LucideIcon; label: string; stage?: St
   director: { icon: ClapperboardIcon, label: "导演", stage: "director" },
   sclass: { icon: SparklesIcon, label: "S级", stage: "director" },
   h3studio: { icon: ShellIcon, label: "H3工作台" },
+  canvas: { icon: NetworkIcon, label: "关系画布", stage: "director" },
   assets: { icon: FolderOpenIcon, label: "资产" },
   media: { icon: VideoIcon, label: "素材" },
   export: { icon: FilmIcon, label: "导出", stage: "export" },

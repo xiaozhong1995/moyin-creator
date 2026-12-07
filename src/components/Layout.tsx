@@ -24,6 +24,7 @@ import { CharactersView } from "@/components/panels/characters";
 import { ScenesView } from "@/components/panels/scenes";
 import { FreedomView } from "@/components/panels/freedom";
 import { H3StudioView } from "@/components/panels/h3";
+import { RelationCanvasView } from "@/components/panels/canvas";
 import { MediaView } from "@/components/panels/media";
 import { SettingsPanel } from "@/components/panels/SettingsPanel";
 import { ExportView } from "@/components/panels/export";
@@ -47,9 +48,9 @@ export function Layout() {
 
   // Full-screen views (no resizable panels)
   // 这些板块有自己的多栏布局，不需要全局的预览和属性面板
-  const fullScreenTabs = ["export", "settings", "overview", "script", "characters", "scenes", "freedom", "assets", "h3studio"];
+  const fullScreenTabs = ["export", "settings", "overview", "script", "characters", "scenes", "freedom", "assets", "h3studio", "canvas"];
   const isAssetTab = activeTab === "characters" || activeTab === "scenes" || activeTab === "assets";
-  const isProductionTab = activeTab === "director" || activeTab === "sclass" || activeTab === "h3studio";
+  const isProductionTab = activeTab === "director" || activeTab === "sclass" || activeTab === "h3studio" || activeTab === "canvas";
 
   if (fullScreenTabs.includes(activeTab)) {
     return (
@@ -59,7 +60,7 @@ export function Layout() {
           <ProjectHeader />
           <ReturnContextBanner />
           {isAssetTab && <AssetsSubNav />}
-          {activeTab === "h3studio" && <ProductionEngineBar />}
+          {(activeTab === "h3studio" || activeTab === "canvas") && <ProductionEngineBar />}
           <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
             {activeTab === "export" && <ExportView />}
             {activeTab === "settings" && <SettingsPanel />}
@@ -69,6 +70,7 @@ export function Layout() {
             {activeTab === "scenes" && <ScenesView />}
             {activeTab === "freedom" && <FreedomView />}
             {activeTab === "h3studio" && <H3StudioView />}
+            {activeTab === "canvas" && <RelationCanvasView />}
             {activeTab === "assets" && <AssetsView />}
           </div>
         </div>

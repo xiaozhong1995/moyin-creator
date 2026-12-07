@@ -20,6 +20,7 @@ import {
   Film,
   FolderOpen,
   MapPin,
+  Network,
   RefreshCw,
   Shell,
   Sparkles,
@@ -187,7 +188,7 @@ export function AssetsSubNav() {
 // ==================== 3. Production Engine Bar ====================
 
 const PRODUCTION_ENGINES: Array<{
-  id: ProductionEngineTab;
+  id: ProductionEngineTab | "canvas";
   label: string;
   desc: string;
   icon: typeof Clapperboard;
@@ -195,6 +196,7 @@ const PRODUCTION_ENGINES: Array<{
   { id: "director", label: "标准导演台", desc: "逐镜精细生图与视频", icon: Clapperboard },
   { id: "sclass", label: "S级 · Seedance", desc: "多镜头分组叙事视频", icon: Sparkles },
   { id: "h3studio", label: "H3 · 海螺工作台", desc: "首尾帧 / 全能参考出片", icon: Shell },
+  { id: "canvas", label: "关系画布", desc: "资产与镜头可视化串联、拖拽绑定", icon: Network },
 ];
 
 export function ProductionEngineBar() {
@@ -243,7 +245,8 @@ export function ProductionEngineBar() {
     activeEpisodeIndex,
   ]);
 
-  const getCountBadge = (id: ProductionEngineTab) => {
+  const getCountBadge = (id: ProductionEngineTab | "canvas") => {
+    if (id === "canvas") return null;
     if (id === "director") {
       if (pipeline.directorVideoCount > 0) return `${pipeline.directorVideoCount}/${pipeline.directorShotCount}视`;
       return pipeline.directorShotCount > 0 ? `${pipeline.directorShotCount}镜` : null;
