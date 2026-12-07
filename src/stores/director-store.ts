@@ -455,6 +455,7 @@ interface DirectorActions {
     /** 规划产物的动作时间片段（range + action）；缺失时界面回退到纯文本提示词 */
     promptTimeline?: Array<{ range: string; action: string }>;
     characterIds?: string[];
+    characterVariationMap?: Record<string, string>;
     emotionTags?: EmotionTag[];
     shotSize?: ShotSizeType | null;
     duration?: number;
@@ -1551,6 +1552,7 @@ export const useDirectorStore = create<DirectorStore>()(
       endFrameProgress: 0,
       endFrameError: null,
       characterIds: scene.characterIds || [],
+      characterVariationMap: scene.characterVariationMap,
       emotionTags: scene.emotionTags || [],
       shotSize: scene.shotSize || null,
       duration: scene.duration || 5,

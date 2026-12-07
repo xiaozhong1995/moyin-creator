@@ -38,6 +38,7 @@ import { useProjectStore } from '@/stores/project-store';
 import { toast } from "sonner";
 import { matchSceneAndViewpoint, matchSceneAndViewpointSync, type ViewpointMatchResult } from '@/lib/scene/viewpoint-matcher';
 import { syncScriptToDirectorStore } from '@/lib/workflow/script-sync';
+import { resolveCharacterVariationMap } from '@/lib/workflow/variation-matcher';
 
 // 状态图标
 function StatusIcon({ status }: { status?: CompletionStatus }) {
@@ -392,6 +393,15 @@ export function DirectorContextPanel() {
     
     // 将剧本角色ID/名称映射到角色库ID
     const characterLibraryIds = mapScriptCharacterIdsToLibraryIds(shot.characterIds || [], shot.characterNames);
+    const singleShotEpisodeIndex =
+      episodes.find((ep) => ep.sceneIds?.includes(scene.id))?.index ??
+      useMediaPanelStore.getState().activeEpisodeIndex ??
+      null;
+    const singleShotVariationMap = resolveCharacterVariationMap(
+      characterLibraryIds,
+      libraryCharacters,
+      { shot, scene, episodeIndex: singleShotEpisodeIndex }
+    );
     
     // 获取分镜在场景内的序号
     const sceneShots = shotsByScene[scene.id] || [];
@@ -401,6 +411,7 @@ export function DirectorContextPanel() {
     const sceneMatch = findMatchingSceneAndViewpointQuick(shot, scene, shotIndexInScene >= 0 ? shotIndexInScene : undefined);
     
     addScenesAndSyncStyle([{
+      sourceShotId: shot.id,
       // 场景信息
       sceneName: sceneMatch?.matchedSceneName || scene.name || '',
       sceneLocation: scene.location || '',
@@ -419,6 +430,7 @@ export function DirectorContextPanel() {
       promptTimeline: shot.promptTimeline,
       // 角色（使用角色库ID）
       characterIds: characterLibraryIds,
+      characterVariationMap: singleShotVariationMap,
       // 情绪标签（AI校准产出）
       emotionTags: (shot.emotionTags || []) as any,
       // 景别
@@ -536,12 +548,22 @@ export function DirectorContextPanel() {
       
       // 将剧本角色ID/名称映射到角色库ID
       const characterLibraryIds = mapScriptCharacterIdsToLibraryIds(shot.characterIds || [], shot.characterNames);
+      const sceneEpisodeIndex =
+        episodes.find((ep) => ep.sceneIds?.includes(scene.id))?.index ??
+        useMediaPanelStore.getState().activeEpisodeIndex ??
+        null;
+      const characterVariationMap = resolveCharacterVariationMap(
+        characterLibraryIds,
+        libraryCharacters,
+        { shot, scene, episodeIndex: sceneEpisodeIndex }
+      );
       
       // 自动匹配场景库中的场景和视角（优先使用已有的视角关联，保底用序号）
       const sceneMatch = findMatchingSceneAndViewpointQuick(shot, scene, shotIndexInScene);
       if (sceneMatch) matchedCount++;
       
       return {
+        sourceShotId: shot.id,
         // 场景信息
         sceneName: sceneMatch?.matchedSceneName || scene.name || '',
         sceneLocation: scene.location || '',
@@ -560,6 +582,7 @@ export function DirectorContextPanel() {
         promptTimeline: shot.promptTimeline,
         // 角色（使用角色库ID）
         characterIds: characterLibraryIds,
+        characterVariationMap,
         // 情绪标签（AI校准产出）
         emotionTags: (shot.emotionTags || []) as any,
         // 景别

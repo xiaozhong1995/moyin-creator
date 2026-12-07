@@ -21,6 +21,7 @@ import { useScriptStore } from '@/stores/script-store';
 import { useCharacterLibraryStore } from '@/stores/character-library-store';
 import { useSceneStore } from '@/stores/scene-store';
 import { useAppSettingsStore } from '@/stores/app-settings-store';
+import { resolveCharacterVariationMap } from './variation-matcher';
 
 export interface ScriptToDirectorInput {
   scriptData: ScriptData;
@@ -35,6 +36,7 @@ export interface ScriptSyncResult {
   updatedCount?: number;
   matchedSceneCount: number;
   matchedCharacterShots: number;
+  matchedVariationShots?: number;
   styleSynced: boolean;
 }
 
@@ -187,6 +189,15 @@ export function buildSplitScenesFromScript(input: ScriptToDirectorInput) {
 
   let matchedSceneCount = 0;
   let matchedCharacterShots = 0;
+  let matchedVariationShots = 0;
+
+  // 建立 sceneId → episodeIndex 映射，供阶段/年龄变体自动按集数匹配
+  const sceneEpisodeIndexMap = new Map<string, number>();
+  for (const ep of scriptData.episodes || []) {
+    for (const sid of ep.sceneIds || []) {
+      sceneEpisodeIndexMap.set(sid, ep.index);
+    }
+  }
 
   const builtScenes: Parameters<ReturnType<typeof useDirectorStore.getState>['addScenesFromScript']>[0] = [];
 
@@ -257,6 +268,23 @@ export function buildSplitScenesFromScript(input: ScriptToDirectorInput) {
       );
       if (characterLibraryIds.length > 0) matchedCharacterShots++;
 
+      const shotEpisodeIndex =
+        sceneEpisodeIndexMap.get(scene.id) ??
+        (shot.episodeId
+          ? scriptData.episodes?.find((e) => e.id === shot.episodeId)?.index
+          : undefined) ??
+        activeEpisodeIndex ??
+        null;
+
+      const characterVariationMap = resolveCharacterVariationMap(
+        characterLibraryIds,
+        libraryCharacters,
+        { shot, scene, episodeIndex: shotEpisodeIndex }
+      );
+      if (characterVariationMap && Object.keys(characterVariationMap).length > 0) {
+        matchedVariationShots++;
+      }
+
       const sceneMatch = matchSceneQuick(shot, scene, libraryScenes, shotIndexInScene);
       if (sceneMatch) matchedSceneCount++;
 
@@ -275,6 +303,7 @@ export function buildSplitScenesFromScript(input: ScriptToDirectorInput) {
         needsEndFrame: shot.needsEndFrame || false,
         promptTimeline: shot.promptTimeline,
         characterIds: characterLibraryIds,
+        characterVariationMap,
         emotionTags: (shot.emotionTags || []) as any,
         shotSize: shot.shotSize ? ((SHOT_SIZE_MAP[shot.shotSize] || null) as any) : null,
         duration: shot.duration || 5,
@@ -318,6 +347,7 @@ export function buildSplitScenesFromScript(input: ScriptToDirectorInput) {
     scenes: builtScenes,
     matchedSceneCount,
     matchedCharacterShots,
+    matchedVariationShots,
   };
 }
 
@@ -378,6 +408,7 @@ export function syncScriptToDirectorStore(
     addedCount: built.scenes.length,
     matchedSceneCount: built.matchedSceneCount,
     matchedCharacterShots: built.matchedCharacterShots,
+    matchedVariationShots: built.matchedVariationShots,
     styleSynced,
   };
 }
@@ -404,6 +435,13 @@ function getSceneChangedFields(existing: SplitScene, incoming: BuiltSceneItem): 
   if (norm(incoming.endFramePrompt) && norm(existing.endFramePrompt) !== norm(incoming.endFramePrompt)) changed.push('尾帧提示词');
   if ((incoming.characterIds?.length || 0) > 0 && !sameStringArray(existing.characterIds, incoming.characterIds)) {
     changed.push('角色关联');
+  }
+  if (
+    incoming.characterVariationMap &&
+    Object.keys(incoming.characterVariationMap).length > 0 &&
+    (!existing.characterVariationMap || Object.keys(existing.characterVariationMap).length === 0)
+  ) {
+    changed.push('角色造型');
   }
   if (incoming.sceneLibraryId && existing.sceneLibraryId !== incoming.sceneLibraryId) {
     changed.push('场景参考');
@@ -552,6 +590,10 @@ export function applyIncrementalScriptSync(
         endFramePromptZh: incoming.endFramePromptZh || target.endFramePromptZh,
         needsEndFrame: incoming.needsEndFrame ?? target.needsEndFrame,
         characterIds: incoming.characterIds?.length ? incoming.characterIds : target.characterIds,
+        characterVariationMap:
+          target.characterVariationMap && Object.keys(target.characterVariationMap).length > 0
+            ? target.characterVariationMap
+            : incoming.characterVariationMap,
         sceneLibraryId: incoming.sceneLibraryId || target.sceneLibraryId,
         viewpointId: incoming.viewpointId ?? target.viewpointId,
         sceneReferenceImage: incoming.sceneReferenceImage || target.sceneReferenceImage,
@@ -572,6 +614,7 @@ export function applyIncrementalScriptSync(
     updatedCount,
     matchedSceneCount: built.matchedSceneCount,
     matchedCharacterShots: built.matchedCharacterShots,
+    matchedVariationShots: built.matchedVariationShots,
     styleSynced: false,
   };
 }

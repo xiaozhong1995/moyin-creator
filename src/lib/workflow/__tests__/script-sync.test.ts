@@ -143,4 +143,41 @@ describe('buildSplitScenesFromScript', () => {
     expect(diff.changedFieldsSummary).toContain('台词');
     expect(diff.changedFieldsSummary).toContain('新增分镜');
   });
+
+  it('auto-applies character outfit and stage variations during script sync', () => {
+    const charsWithWardrobe: Character[] = [
+      {
+        ...libraryCharacters[0],
+        variations: [
+          { id: 'v_young', name: '青年版', visualPrompt: 'young', isStageVariation: true, episodeRange: [1, 5] },
+          { id: 'v_injured', name: '受伤状态', visualPrompt: 'injured' },
+        ],
+      },
+      {
+        ...libraryCharacters[1],
+        variations: [
+          { id: 'v_suit', name: '正装', visualPrompt: 'formal suit' },
+        ],
+      },
+    ];
+
+    const result = buildSplitScenesFromScript({
+      scriptData,
+      shots: [
+        {
+          ...shots[0],
+          visualDescription: '书房里顾辰身穿西装正装，林婉翻开旧相册',
+        },
+      ],
+      libraryCharacters: charsWithWardrobe,
+      libraryScenes,
+      activeEpisodeIndex: 1,
+    });
+
+    expect(result.matchedVariationShots).toBe(1);
+    expect(result.scenes[0].characterVariationMap).toEqual({
+      lib_c1: 'v_young',
+      lib_c2: 'v_suit',
+    });
+  });
 });

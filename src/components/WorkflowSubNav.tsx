@@ -267,6 +267,7 @@ export function ProductionEngineBar() {
       `已同步 ${result.addedCount} 个分镜`,
       result.matchedSceneCount > 0 ? `自动匹配 ${result.matchedSceneCount} 个场景参考` : null,
       result.matchedCharacterShots > 0 ? `${result.matchedCharacterShots} 镜已绑定角色` : null,
+      (result.matchedVariationShots || 0) > 0 ? `${result.matchedVariationShots} 镜已自动套用服饰/阶段造型` : null,
     ]
       .filter(Boolean)
       .join("，");
