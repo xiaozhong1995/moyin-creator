@@ -58,12 +58,16 @@ export interface H3Shot {
   firstFrameHttpUrl: string | null;
   lastFrameUrl: string | null;
   lastFrameHttpUrl: string | null;
+  /** 首尾帧 AI 生图时用户显式选择的参考图片 */
+  keyframeReferenceImages?: H3RefAsset[];
 
   // ========== 角色/场景关联（导演台同款，H3 内自足） ==========
   /** 出场角色库 id（供首尾帧 AI 生成身份锁与参考图补齐使用） */
   characterIds?: string[];
   /** 角色服装/阶段变体映射：charId → variationId */
   characterVariationMap?: Record<string, string>;
+  /** 出场道具库 id（供首尾帧生图参考） */
+  propIds?: string[];
   /** 首帧场景库关联 */
   sceneLibraryId?: string;
   viewpointId?: string;
@@ -117,6 +121,10 @@ export interface H3Shot {
   duration: number;
   /** 分辨率（帧/全能模式各自的有效列表见 H3_FRAMES_RESOLUTIONS / H3_OMNI_RESOLUTIONS） */
   resolution: string;
+  /** 首尾帧生图画幅，默认沿用导演台分镜画幅 */
+  aspectRatio?: '16:9' | '9:16';
+  /** 导演台项目风格提示，导入时快照以避免重生图时风格丢失 */
+  stylePrompt?: string;
   seed: number | null;
 
   // ========== 视频生成状态 ==========

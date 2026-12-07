@@ -8,16 +8,15 @@ import {
   type GenerateH3VideoParams,
 } from '@/lib/h3/h3-api';
 
-describe('resolveOmniWorkflow（全能参考按时长路由）', () => {
-  it('时长 ≤10s 使用基础工作流', () => {
-    expect(resolveOmniWorkflow(5)).toBe(H3_WORKFLOWS.omni);
-    expect(resolveOmniWorkflow(10)).toBe(H3_WORKFLOWS.omni);
-    expect(resolveOmniWorkflow(undefined)).toBe(H3_WORKFLOWS.omni); // 默认 5s
-  });
-
-  it('时长 11-15s 使用 _15s 工作流', () => {
-    expect(resolveOmniWorkflow(11)).toBe(H3_WORKFLOWS.omni15);
-    expect(resolveOmniWorkflow(15)).toBe(H3_WORKFLOWS.omni15);
+describe('resolveOmniWorkflow（全能参考工作流）', () => {
+  it('所有时长都使用 minimax_h3_zm_u24', () => {
+    expect(H3_WORKFLOWS.omni).toBe('minimax_h3_zm_u24');
+    expect(H3_WORKFLOWS.omni15).toBe('minimax_h3_zm_u24');
+    expect(resolveOmniWorkflow(5)).toBe('minimax_h3_zm_u24');
+    expect(resolveOmniWorkflow(10)).toBe('minimax_h3_zm_u24');
+    expect(resolveOmniWorkflow(undefined)).toBe('minimax_h3_zm_u24');
+    expect(resolveOmniWorkflow(11)).toBe('minimax_h3_zm_u24');
+    expect(resolveOmniWorkflow(15)).toBe('minimax_h3_zm_u24');
   });
 });
 

@@ -41,7 +41,7 @@ interface AppSettingsActions {
 const defaultState: AppSettingsState = {
   resourceSharing: {
     shareCharacters: true,
-    shareScenes: true,
+    shareScenes: false,
     shareMedia: true,
   },
   storagePaths: {
@@ -81,6 +81,20 @@ export const useAppSettingsStore = create<AppSettingsState & AppSettingsActions>
     {
       name: "moyin-app-settings",
       storage: createJSONStorage(() => fileStorage),
+      version: 1,
+      // Older versions enabled scene sharing by default. Start with project
+      // isolation after upgrading; sharing can still be enabled explicitly.
+      migrate: (persisted) => {
+        const state = persisted as Partial<AppSettingsState>;
+        return {
+          ...state,
+          resourceSharing: {
+            ...defaultState.resourceSharing,
+            ...state.resourceSharing,
+            shareScenes: false,
+          },
+        };
+      },
     }
   )
 );

@@ -39,9 +39,10 @@ import {
 import { useH3Generation } from "./use-h3-generation";
 import { H3LibraryPicker, type H3PickerContext, type PickedLibraryImage } from "./library-picker";
 import { PrevisStudioModal } from "./previs-studio-modal";
-import { useActiveDirectorProject } from "@/stores/director-store";
+import { useActiveDirectorProject, useDirectorStore } from "@/stores/director-store";
 import { useCharacterLibraryStore } from "@/stores/character-library-store";
 import { useSceneStore } from "@/stores/scene-store";
+import { usePropsLibraryStore } from "@/stores/props-library-store";
 import { useAppSettingsStore } from "@/stores/app-settings-store";
 import { useProjectStore } from "@/stores/project-store";
 import { buildAutoRefCandidates } from "@/lib/h3/ref-asset-candidates";
@@ -69,7 +70,7 @@ const VISUAL_ACCENT_PRESETS: Array<{ label: string; value: string }> = [
   { label: '闪黑', value: 'first show the contact clearly, then a very short black frame, then resume with the hit reaction and rebalanced footing' },
 ];
 
-type PickerTarget = 'first' | 'last' | 'refImages';
+type PickerTarget = 'first' | 'last' | 'refImages' | 'keyframeRefs';
 
 function makeRefId(): string {
   return `ref_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -102,6 +103,8 @@ export function ShotEditDrawer() {
   const updateShot = useH3Store((s) => s.updateShot);
   const { rewriteShotPrompt, generateFrame } = useH3Generation();
   const directorProject = useActiveDirectorProject();
+  const activeDirectorProjectId = useDirectorStore((s) => s.activeProjectId);
+  const storedDirectorProject = useDirectorStore((s) => activeDirectorProjectId ? s.projects[activeDirectorProjectId] : undefined);
 
   const shot = useMemo(() => shots.find((s) => s.id === editingShotId) || null, [shots, editingShotId]);
   const open = !!shot;
@@ -137,6 +140,7 @@ export function ShotEditDrawer() {
 
   const { characters } = useCharacterLibraryStore();
   const { scenes } = useSceneStore();
+  const { items: props } = usePropsLibraryStore();
   const { resourceSharing } = useAppSettingsStore();
   const { activeProjectId } = useProjectStore();
 
@@ -172,13 +176,15 @@ export function ShotEditDrawer() {
    */
   const framePromptPreview = useMemo<{ first: string | null; last: string | null }>(() => {
     if (!shot || shot.mode !== 'frames') return { first: null, last: null };
-    const storyboardConfig = directorProject?.storyboardConfig;
-    const stylePrompt = storyboardConfig?.visualStyleId ? getStylePrompt(storyboardConfig.visualStyleId) : undefined;
+    const storyboardConfig = directorProject?.storyboardConfig || storedDirectorProject?.storyboardConfig;
+    const stylePrompt = shot.stylePrompt || (storyboardConfig?.visualStyleId ? getStylePrompt(storyboardConfig.visualStyleId) : storyboardConfig?.styleTokens?.join(', '));
     const characterContexts = buildH3CharacterContexts(
       projectCharacters,
       shot.characterIds,
       shot.characterVariationMap,
     );
+    const propContexts = props.filter((prop) => shot.propIds?.includes(prop.id)).map(({ name, prompt }) => ({ name, prompt }));
+    const manualRefContexts = (shot.keyframeReferenceImages || []).map((ref) => ({ name: ref.fileName || '参考图片', prompt: ref.description }));
     const build = (target: 'first' | 'last'): string | null => {
       try {
         return buildH3KeyframePrompt({
@@ -188,13 +194,14 @@ export function ShotEditDrawer() {
           lastFrameDescription: shot.lastFrameDescription,
           stylePrompt,
           characterContexts,
+          propContexts: [...propContexts, ...manualRefContexts],
         });
       } catch {
         return null;
       }
     };
     return { first: build('first'), last: build('last') };
-  }, [shot, projectCharacters, directorProject?.storyboardConfig]);
+  }, [shot, projectCharacters, props, directorProject?.storyboardConfig, storedDirectorProject?.storyboardConfig]);
 
   // ========== 角色/场景关联操作（写回镜头，供首尾帧生成与参考图补齐） ==========
   const toggleCharacter = (characterId: string) => {
@@ -518,7 +525,24 @@ export function ShotEditDrawer() {
   /** 素材库选择回调：首帧/尾帧单选回填；参考图多选追加 */
   const handleLibraryPick = (items: PickedLibraryImage[]) => {
     if (!items || items.length === 0) return;
-    if (pickerTarget === 'refImages') {
+    if (pickerTarget === 'keyframeRefs') {
+      const existing = shot.keyframeReferenceImages || [];
+      const remaining = H3_LIMITS.maxRefImages - existing.length;
+      const accepted = items.slice(0, Math.max(0, remaining)).map((item) => ({
+        id: makeRefId(),
+        kind: 'image' as const,
+        dataUrl: item.dataUrl,
+        httpUrl: item.httpUrl || null,
+        fileName: item.fileName,
+        description: item.description,
+        role: item.role,
+      }));
+      if (accepted.length === 0) {
+        toast.error(`首尾帧参考图最多 ${H3_LIMITS.maxRefImages} 张`);
+        return;
+      }
+      patch({ keyframeReferenceImages: [...existing, ...accepted] });
+    } else if (pickerTarget === 'refImages') {
       const remaining = H3_LIMITS.maxRefImages - shot.refImages.length;
       if (remaining <= 0) {
         toast.error(`参考图最多 ${H3_LIMITS.maxRefImages} 张`);
@@ -635,6 +659,33 @@ export function ShotEditDrawer() {
                     </div>
                   )}
                 </div>
+                <div className="space-y-1">
+                  <Label className="text-[10px] text-muted-foreground">出场道具（参考图）</Label>
+                  {props.filter((prop) => !!prop.imageUrl).length === 0 ? (
+                    <p className="text-[10px] text-muted-foreground/60">道具库暂无图片素材</p>
+                  ) : (
+                    <div className="max-h-24 overflow-y-auto space-y-1">
+                      {props.filter((prop) => !!prop.imageUrl).map((prop) => {
+                        const checked = !!shot.propIds?.includes(prop.id);
+                        return (
+                          <button
+                            key={prop.id}
+                            type="button"
+                            className={cn("w-full flex items-center gap-2 rounded border px-1.5 py-1 text-left", checked && "border-primary/50 bg-primary/5")}
+                            onClick={() => {
+                              const current = shot.propIds || [];
+                              patch({ propIds: checked ? current.filter((id) => id !== prop.id) : [...current, prop.id] });
+                            }}
+                          >
+                            <img src={prop.imageUrl} alt="" className="h-7 w-7 rounded object-cover" />
+                            <span className="text-[11px] truncate">{prop.name}</span>
+                            {checked && <span className="ml-auto text-[10px] text-primary">已选</span>}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
                 <div className="grid grid-cols-2 gap-2">
                   <div className="space-y-1">
                     <Label className="text-[10px] text-muted-foreground">首帧场景</Label>
@@ -693,6 +744,32 @@ export function ShotEditDrawer() {
           {/* 素材区 */}
           {shot.mode === 'frames' ? (
             <>
+              <div className="space-y-2 rounded-md border p-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <p className="text-[11px] font-medium">AI 生图参考图片</p>
+                    <p className="text-[10px] text-muted-foreground">手动指定人物、场景、道具等视觉锚点，最多 {H3_LIMITS.maxRefImages} 张</p>
+                  </div>
+                  <Button variant="outline" size="sm" className="h-7 px-2 text-[10px]" onClick={() => setPickerTarget('keyframeRefs')}>
+                    <Images className="h-3 w-3 mr-1" />从素材库选择
+                  </Button>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {(shot.keyframeReferenceImages || []).map((ref) => (
+                    <div key={ref.id} className="relative h-14 w-14 rounded border overflow-hidden" title={ref.fileName || ref.description || '参考图'}>
+                      <img src={ref.dataUrl} alt={ref.fileName || '参考图'} className="h-full w-full object-cover" />
+                      <button type="button" className="absolute right-0 top-0 rounded-bl bg-background/90 p-0.5" onClick={() => patch({ keyframeReferenceImages: (shot.keyframeReferenceImages || []).filter((item) => item.id !== ref.id) })} aria-label="移除参考图">
+                        <X className="h-3 w-3" />
+                      </button>
+                    </div>
+                  ))}
+                  {(shot.keyframeReferenceImages || []).length < H3_LIMITS.maxRefImages && (
+                    <button type="button" className="h-14 w-14 rounded border border-dashed flex items-center justify-center text-muted-foreground hover:text-foreground" onClick={() => setPickerTarget('keyframeRefs')} aria-label="添加参考图片">
+                      <ImagePlus className="h-4 w-4" />
+                    </button>
+                  )}
+                </div>
+              </div>
               <div className="grid grid-cols-2 gap-3">
               {(['first', 'last'] as const).map((target) => {
                 const url = target === 'first' ? shot.firstFrameUrl : shot.lastFrameUrl;
@@ -1285,8 +1362,8 @@ export function ShotEditDrawer() {
         <H3LibraryPicker
           open={!!pickerTarget}
           onOpenChange={(o) => { if (!o) setPickerTarget(null); }}
-          multiple={pickerTarget === 'refImages'}
-          title={pickerTarget === 'first' ? '选择首帧图片' : pickerTarget === 'last' ? '选择尾帧图片' : '选择参考图（可多选）'}
+          multiple={pickerTarget === 'refImages' || pickerTarget === 'keyframeRefs'}
+          title={pickerTarget === 'first' ? '选择首帧图片' : pickerTarget === 'last' ? '选择尾帧图片' : pickerTarget === 'keyframeRefs' ? '选择首尾帧生图参考（可多选）' : '选择参考图（可多选）'}
           context={pickerContext}
           onPick={handleLibraryPick}
         />

@@ -177,47 +177,56 @@ export async function planEpisodeShots(projectId: string, episodeIndex: number, 
 
       // 镜头自审合并：多批次拼接后让模型审查整场序列、合并信息冗余的相邻镜头，
       // 在提示词扩写（昂贵的逐镜扩写）之前把重复内容解决掉。决策归模型，代码只执行。
+      // 合并失败不废整场：降级为保留原镜头表继续，预算超限仍会由质检兜底提示。
       run.stage = 'merge';
       taskStore.setProgress(run.taskId, { current: 3, total: 6, message: '镜头自审合并' }, 'merge');
       if (shots.data.shots.length > 1) {
-        const merged = await mergeSceneShots({
-          projectId,
-          sceneId: context.scene.id,
-          scene: context.scene,
-          rawContent: context.rawScene.content,
-          understanding: understanding.data,
-          beats: beats.data,
-          characters: context.characters.map(character => ({ id: character.id, name: character.name })),
-          memory: context.memory?.text ?? '',
-          shots: shots.data.shots,
-          shotBudget: {
-            targetTotal: resolveSceneShotBudget(beats.data),
-            maxShotDuration: resolveMaxShotDuration(beats.data),
-            mergePolicy: beats.data.sceneBudget?.mergePolicy ?? null,
-          },
-          runId: run.runId,
-          taskId: run.taskId,
-          parentArtifactIds: [shots.meta.artifactId],
-          signal: options.signal,
-        });
-        if (merged.audit.droppedIds.length > 0) {
-          onProgress?.(`镜头自审合并：删去 ${merged.audit.droppedIds.length} 个冗余镜头`);
+        try {
+          const merged = await mergeSceneShots({
+            projectId,
+            sceneId: context.scene.id,
+            scene: context.scene,
+            rawContent: context.rawScene.content,
+            understanding: understanding.data,
+            beats: beats.data,
+            characters: context.characters.map(character => ({ id: character.id, name: character.name })),
+            memory: context.memory?.text ?? '',
+            shots: shots.data.shots,
+            shotBudget: {
+              targetTotal: resolveSceneShotBudget(beats.data),
+              maxShotDuration: resolveMaxShotDuration(beats.data),
+              mergePolicy: beats.data.sceneBudget?.mergePolicy ?? null,
+            },
+            runId: run.runId,
+            taskId: run.taskId,
+            parentArtifactIds: [shots.meta.artifactId],
+            signal: options.signal,
+          });
+          if (merged.audit.droppedIds.length > 0) {
+            onProgress?.(`镜头自审合并：删去 ${merged.audit.droppedIds.length} 个冗余镜头`);
+          }
+          const mergedMeta = {
+            ...shots.meta,
+            artifactId: 'art_' + nanoid(),
+            parentArtifactIds: [shots.meta.artifactId],
+            sourceHash: await canonicalHash(merged.data),
+            createdAt: Date.now(),
+          };
+          await storyArtifactRepository.save(
+            projectId,
+            { meta: mergedMeta, status: 'validated', data: merged.data, warnings: [] },
+            merged.rawResponse,
+          );
+          taskStore.addArtifacts(run.taskId, [mergedMeta.artifactId]);
+          shots = { meta: mergedMeta, data: merged.data, rawResponse: merged.rawResponse };
+          run.artifacts[context.scene.id].shots = { meta: mergedMeta, data: merged.data };
+        } catch (mergeError) {
+          if (mergeError instanceof DOMException && mergeError.name === 'AbortError') throw mergeError;
+          const reason = mergeError instanceof Error ? mergeError.message : String(mergeError);
+          console.warn('[StoryPlanning] 镜头自审合并未完成，保留原镜头表:', reason);
+          onProgress?.(`镜头自审合并跳过（${reason}），保留原镜头表`);
+          taskStore.appendEvent(run.taskId, 'warning', { code: 'SHOT_MERGE_SKIPPED', message: reason });
         }
-        const mergedMeta = {
-          ...shots.meta,
-          artifactId: 'art_' + nanoid(),
-          parentArtifactIds: [shots.meta.artifactId],
-          sourceHash: await canonicalHash(merged.data),
-          createdAt: Date.now(),
-        };
-        await storyArtifactRepository.save(
-          projectId,
-          { meta: mergedMeta, status: 'validated', data: merged.data, warnings: [] },
-          merged.rawResponse,
-        );
-        taskStore.addArtifacts(run.taskId, [mergedMeta.artifactId]);
-        shots = { meta: mergedMeta, data: merged.data, rawResponse: merged.rawResponse };
-        run.artifacts[context.scene.id].shots = { meta: mergedMeta, data: merged.data };
       }
 
       run.stage = 'prompts';

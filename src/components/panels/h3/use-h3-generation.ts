@@ -15,6 +15,7 @@ import { useH3Store, getPreviousShot, orderShotsForContinuity, type H3SeriesAnch
 import { useProjectStore } from '@/stores/project-store';
 import { useMediaStore } from '@/stores/media-store';
 import { useCharacterLibraryStore } from '@/stores/character-library-store';
+import { usePropsLibraryStore } from '@/stores/props-library-store';
 import { useSceneStore } from '@/stores/scene-store';
 import { useAppSettingsStore } from '@/stores/app-settings-store';
 import { useDirectorStore } from '@/stores/director-store';
@@ -168,8 +169,8 @@ export function useH3Generation() {
           refImages.length,
           shot.refAudios.map((a) => ({ kind: a.kind === 'video' ? 'video' : 'audio' }))
         );
-        // 内容质量提示（不阻塞）：把 medium 级风险（如 soundscape 整段持续→恒定嗡鸣）明确告诉用户，
-        // 比静默生成出问题再排查更省事；改写成功始终给成功反馈——质量提示不再吞掉成功 toast，
+        // 内容质量提示（不阻塞）：把 medium 级风险（如音频段的否定式/留白/排程写法，会出机械底噪）
+        // 明确告诉用户，比静默生成出问题再排查更省事；改写成功始终给成功反馈——质量提示不再吞掉成功 toast，
         // 且同一镜头同一质量提示只提示一次（否则每次点「改写」都弹同一条，用户会误以为功能报错）。
         const qualityIssues = assessH3PromptQuality(prompt);
         if (violations.length > 0) {
@@ -221,6 +222,7 @@ export function useH3Generation() {
         const projectShots = pid ? h3State.projects[pid]?.shots || [] : [];
         const allCharacters = useCharacterLibraryStore.getState().characters;
         const allScenes = useSceneStore.getState().scenes;
+        const allProps = usePropsLibraryStore.getState().items;
         const { resourceSharing } = useAppSettingsStore.getState();
         const projectCharacters = resourceSharing.shareCharacters
           ? allCharacters
@@ -232,9 +234,9 @@ export function useH3Generation() {
         // 风格锚 + 全局角色兜底图（来自导演台 storyboard 配置）
         const directorState = useDirectorStore.getState();
         const storyboardConfig = pid ? directorState.projects[pid]?.storyboardConfig : null;
-        const stylePrompt = storyboardConfig?.visualStyleId
-          ? getStylePrompt(storyboardConfig.visualStyleId)
-          : undefined;
+        const stylePrompt = shot.stylePrompt
+          || (storyboardConfig?.visualStyleId ? getStylePrompt(storyboardConfig.visualStyleId) : storyboardConfig?.styleTokens?.join(', '))
+          || undefined;
         const fallbackCharacterRefs = storyboardConfig?.characterReferenceImages || [];
 
         const ordered = orderShotsForContinuity(projectShots);
@@ -249,6 +251,7 @@ export function useH3Generation() {
             lastFrameDescription: shot.lastFrameDescription,
             characterIds: shot.characterIds,
             characterVariationMap: shot.characterVariationMap,
+            propIds: shot.propIds,
             sceneLibraryId: shot.sceneLibraryId,
             viewpointId: shot.viewpointId,
             subViewId: shot.subViewId,
@@ -256,11 +259,15 @@ export function useH3Generation() {
             endFrameViewpointId: shot.endFrameViewpointId,
             endFrameSubViewId: shot.endFrameSubViewId,
             resolution: shot.resolution,
+            aspectRatio: shot.aspectRatio,
+            stylePrompt: shot.stylePrompt,
             firstFrameUrl: shot.firstFrameUrl,
             firstFrameHttpUrl: shot.firstFrameHttpUrl,
+            keyframeReferenceImages: shot.keyframeReferenceImages,
           },
           characters: projectCharacters,
           scenes: projectScenes,
+          props: allProps,
           stylePrompt,
           fallbackCharacterRefs,
           shotOrdinal: shotIndex >= 0 ? shotIndex : shot.createdAt % 10000,

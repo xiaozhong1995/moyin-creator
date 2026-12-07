@@ -14,7 +14,7 @@
  */
 
 import { useMemo, useState } from "react";
-import { Check, ChevronRight, Clapperboard, Link2, MapPin, Users } from "lucide-react";
+import { Check, ChevronRight, Clapperboard, Link2, MapPin, Users, Boxes } from "lucide-react";
 import {
   Dialog,
   DialogContent,
@@ -29,6 +29,7 @@ import { cn } from "@/lib/utils";
 import { useResolvedImageUrl } from "@/hooks/use-resolved-image-url";
 import { useCharacterLibraryStore } from "@/stores/character-library-store";
 import { useSceneStore } from "@/stores/scene-store";
+import { usePropsLibraryStore } from "@/stores/props-library-store";
 import { useAppSettingsStore } from "@/stores/app-settings-store";
 import { useProjectStore } from "@/stores/project-store";
 import { useActiveDirectorProject, type SplitScene } from "@/stores/director-store";
@@ -228,11 +229,12 @@ function GroupedItems({ items, emptyText, selectedKeys, onToggle }: {
 }
 
 export function H3LibraryPicker({ open, onOpenChange, multiple, title, context, onPick }: H3LibraryPickerProps) {
-  const [tab, setTab] = useState<'characters' | 'scenes' | 'director'>('characters');
+  const [tab, setTab] = useState<'characters' | 'scenes' | 'props' | 'director'>('characters');
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
 
   const { characters } = useCharacterLibraryStore();
   const { scenes } = useSceneStore();
+  const { items: props } = usePropsLibraryStore();
   const { resourceSharing } = useAppSettingsStore();
   const { activeProjectId } = useProjectStore();
   const directorProject = useActiveDirectorProject();
@@ -393,7 +395,16 @@ export function H3LibraryPicker({ open, onOpenChange, multiple, title, context, 
       .filter((g) => g.frames.length > 0);
   }, [directorProject?.splitScenes]);
 
-  const allItems = useMemo(() => [...characterItems, ...sceneItems, ...directorItems.flatMap((g) => g.frames)], [characterItems, sceneItems, directorItems]);
+  const propItems = useMemo<PickerItem[]>(() => props.filter((prop) => !!prop.imageUrl).map((prop) => ({
+    key: `prop:${prop.id}`,
+    thumb: prop.imageUrl,
+    fileName: prop.name,
+    description: prop.prompt || prop.name,
+    label: prop.name,
+    role: 'prop',
+  })), [props]);
+
+  const allItems = useMemo(() => [...characterItems, ...sceneItems, ...propItems, ...directorItems.flatMap((g) => g.frames)], [characterItems, sceneItems, propItems, directorItems]);
 
   // 场景库布局：本分镜场景平铺置顶；其余按根场景折叠分组（点击展开）
   const sceneAssocItems = useMemo(
@@ -449,6 +460,7 @@ export function H3LibraryPicker({ open, onOpenChange, multiple, title, context, 
           <TabsList className="h-7 w-fit">
             <TabsTrigger value="characters" className="text-xs px-3 h-6 gap-1"><Users className="h-3 w-3" />角色库</TabsTrigger>
             <TabsTrigger value="scenes" className="text-xs px-3 h-6 gap-1"><MapPin className="h-3 w-3" />场景库</TabsTrigger>
+            <TabsTrigger value="props" className="text-xs px-3 h-6 gap-1"><Boxes className="h-3 w-3" />道具库</TabsTrigger>
             <TabsTrigger value="director" className="text-xs px-3 h-6 gap-1"><Clapperboard className="h-3 w-3" />导演台分镜</TabsTrigger>
           </TabsList>
 
@@ -494,6 +506,15 @@ export function H3LibraryPicker({ open, onOpenChange, multiple, title, context, 
                   )}
                 </>
               )}
+            </TabsContent>
+
+            <TabsContent value="props" className="mt-2">
+              <GroupedItems
+                items={propItems}
+                emptyText="道具库暂无可用图片，请先在「道具」库添加素材"
+                selectedKeys={selectedKeys}
+                onToggle={toggle}
+              />
             </TabsContent>
 
             <TabsContent value="director" className="mt-2 space-y-3">

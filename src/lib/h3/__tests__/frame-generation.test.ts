@@ -62,6 +62,17 @@ describe('H3 keyframe generation helpers', () => {
     expect(prompt).toContain('- 林舟: 短发，深色风衣.');
   });
 
+  it('locks photorealistic 3D style against 2D reference-style leakage', () => {
+    const prompt = buildH3KeyframePrompt({
+      target: 'first',
+      sourcePrompt: '道士站在牌楼下',
+      stylePrompt: '(photorealistic 3D render:1.3), Unreal Engine 5, cinematic lighting',
+      characterContexts: [],
+    });
+    expect(prompt).toContain('Visual style lock: photorealistic cinematic 3D render');
+    expect(prompt).toContain('Do not convert the image to 2D animation');
+  });
+
   it('derives a last-frame prompt from the source prompt as the ending freeze-frame', () => {
     const prompt = buildH3KeyframePrompt({
       target: 'last',
@@ -72,6 +83,29 @@ describe('H3 keyframe generation helpers', () => {
     });
 
     expect(prompt).toContain('The ending freeze-frame at the moment the action in this shot completes: 林舟转身离开');
+  });
+
+  it('adds selected prop identity to the keyframe prompt', () => {
+    const prompt = buildH3KeyframePrompt({
+      target: 'first',
+      sourcePrompt: '桌上放着一只青瓷碗',
+      characterContexts: [],
+      propContexts: [{ name: '青瓷碗', prompt: '浅青色釉面，碗沿有一道缺口' }],
+    });
+
+    expect(prompt).toContain('Exact prop references');
+    expect(prompt).toContain('青瓷碗: 浅青色釉面，碗沿有一道缺口');
+  });
+
+  it('normalizes explicitly selected keyframe images alongside linked references', () => {
+    const prompt = buildH3KeyframePrompt({
+      target: 'first',
+      sourcePrompt: '林舟拿起照片',
+      characterContexts: [],
+      propContexts: [{ name: 'user-picked.jpg', prompt: '旧照片参考，保持画中人物外观' }],
+    });
+    expect(prompt).toContain('user-picked.jpg');
+    expect(prompt).toContain('旧照片参考');
   });
 
   it('throws when the target frame has no description and no source prompt', () => {

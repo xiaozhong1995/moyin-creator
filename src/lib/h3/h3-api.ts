@@ -34,9 +34,9 @@ import { H3_LIMITS, type H3Mode } from '@/stores/h3-store';
 /** 工作流名（即接口路径最后一段） */
 export const H3_WORKFLOWS = {
   frames: 'minimax_h3_lightx2v',
-  omni: 'minimax_h3_image_audio_to_video_v2',
-  /** 全能参考 15s 版：时长 1-15s、prompt ≤20000、分辨率仅 竖/横（无 1:1）、ref_image_0 选填 */
-  omni15: 'minimax_h3_image_audio_to_video_v2_15s',
+  omni: 'minimax_h3_zm_u24',
+  /** 全能参考 15s 路由别名；接口路径统一使用 minimax_h3_zm_u24 */
+  omni15: 'minimax_h3_zm_u24',
 } as const;
 
 /**

@@ -59,6 +59,13 @@ export interface H3KeyframeScene {
   referenceImageBase64?: string;
 }
 
+export interface H3KeyframeProp {
+  id: string;
+  name: string;
+  imageUrl?: string;
+  prompt?: string;
+}
+
 export interface H3CharacterContext {
   name: string;
   identityNotes: string[];
@@ -155,6 +162,7 @@ export function buildH3KeyframePrompt(input: {
   lastFrameDescription?: string | null;
   stylePrompt?: string;
   characterContexts: H3CharacterContext[];
+  propContexts?: Array<{ name: string; prompt?: string }>;
 }): string {
   const targetLabel = input.target === 'first' ? '首帧' : '尾帧';
   const base =
@@ -194,6 +202,17 @@ export function buildH3KeyframePrompt(input: {
       identityLines.push('The named character must remain the exact same person in every output.');
     }
     prompt = `${prompt}\n\n${castLine}\n${identityLines.join('\n')}`;
+  }
+
+  if (input.propContexts?.length) {
+    const propLines = input.propContexts.map((prop) =>
+      `- ${prop.name}: ${normalizeIdentityText(prop.prompt, 120) || 'match the selected prop reference image exactly; preserve its shape, color, material, and distinctive details'}`,
+    );
+    prompt = `${prompt}\n\nExact prop references (include only when present in the shot description):\n${propLines.join('\n')}`;
+  }
+
+  if (/photorealistic 3d render|unreal engine 5/i.test(input.stylePrompt || '')) {
+    prompt += '\n\nVisual style lock: photorealistic cinematic 3D render, physically based materials, realistic human proportions and detailed natural textures. Preserve the requested 3D realistic rendering style exactly. Do not convert the image to 2D animation, anime, illustration, painting, or comic style, even if a reference image has a different rendering style.';
   }
 
   return prompt;
@@ -246,6 +265,8 @@ export interface GenerateH3KeyframeInput {
     lastFrameDescription?: string | null;
     characterIds?: string[];
     characterVariationMap?: Record<string, string>;
+    propIds?: string[];
+    keyframeReferenceImages?: Array<{ dataUrl: string; httpUrl?: string | null; fileName?: string; description?: string; role?: string }>;
     sceneLibraryId?: string;
     viewpointId?: string;
     subViewId?: string;
@@ -254,12 +275,15 @@ export interface GenerateH3KeyframeInput {
     endFrameSubViewId?: string;
     /** 形如 '768p竖' / '1080p横'，用于推导画幅 */
     resolution: string;
+    aspectRatio?: '16:9' | '9:16';
+    stylePrompt?: string;
     /** 尾帧生成时作为一致性参考的首帧（data URL / local-image:// / http） */
     firstFrameUrl?: string | null;
     firstFrameHttpUrl?: string | null;
   };
   characters: H3KeyframeCharacter[];
   scenes: H3KeyframeScene[];
+  props?: H3KeyframeProp[];
   /** 风格锚文本（导演台 visualStyleId → getStylePrompt 产物） */
   stylePrompt?: string;
   /** 导演台 storyboard 全局角色兜底参考图（本镜无角色关联时使用） */
@@ -315,34 +339,60 @@ export async function generateH3Keyframe(input: GenerateH3KeyframeInput): Promis
   // 3. 尾帧生成时带首帧作为一致性参考（保证起止画面连续）
   const firstFrameRef = target === 'last' ? (shot.firstFrameUrl || shot.firstFrameHttpUrl || undefined) : undefined;
 
-  const referenceImages = [
-    ...characterRefs,
-    ...fallbackRefs,
-    ...(sceneRef ? [sceneRef] : []),
-    ...(firstFrameRef ? [firstFrameRef] : []),
-  ]
-    .filter((value): value is string => Boolean(value))
-    .slice(0, MAX_REFERENCE_IMAGES);
+  const propsById = new Map((input.props || []).map((prop) => [prop.id, prop]));
+  const manualKeyframeRefs = (shot.keyframeReferenceImages || []).map((ref) => ({
+    image: ref.dataUrl || ref.httpUrl || '',
+    label: ref.fileName || '手动选择参考图',
+    role: ref.role || 'visual reference',
+    description: ref.description || '',
+  }));
+  const propById = new Map((input.props || []).map((prop) => [prop.id, prop]));
+  const propReferences = (shot.propIds || []).flatMap((id) => {
+    const prop = propById.get(id);
+    return prop?.imageUrl ? [{ image: prop.imageUrl, label: prop.name, role: 'prop', description: prop.prompt || '' }] : [];
+  });
+  const sceneName = input.scenes.find((scene) => scene.id === (target === 'last'
+    ? shot.endFrameSubViewId || shot.endFrameViewpointId || shot.endFrameSceneLibraryId || shot.sceneLibraryId
+    : shot.subViewId || shot.viewpointId || shot.sceneLibraryId))?.name || '关联场景';
+  const referenceEntries = [
+    ...characterContexts.flatMap((context) => context.referenceImages.map((image, index) => ({ image, label: `${context.name}角色参考${index ? ` ${index + 1}` : ''}`, role: 'character identity', description: context.identityNotes.join('; ') }))),
+    ...fallbackRefs.map((image, index) => ({ image, label: `全局角色参考 ${index + 1}`, role: 'character identity', description: '' })),
+    ...(sceneRef ? [{ image: sceneRef, label: sceneName, role: 'scene/background', description: '' }] : []),
+    ...manualKeyframeRefs,
+    ...propReferences,
+    ...(firstFrameRef ? [{ image: firstFrameRef, label: '本镜首帧', role: 'composition and continuity', description: 'preserve the same character identity, scene, lighting and visual style while reaching the requested ending state' }] : []),
+  ].filter((entry) => Boolean(entry.image)).slice(0, MAX_REFERENCE_IMAGES);
+  const referenceImages = referenceEntries.map((entry) => entry.image);
 
-  // 4. 提示词（含风格锚与身份锁）
+  // 4. 提示词（明确请求体图片顺序及每张参考的语义角色）
+  const referenceGuide = referenceEntries.length
+    ? `\n\nReference image guide (images are attached in this exact order):\n${referenceEntries.map((entry, index) => `${index + 1}. ${entry.role} — ${entry.label}${entry.description ? `: ${entry.description}` : ''}`).join('\n')}\nUse each image only for its stated purpose. Character references define identity, scene references define the environment, prop references define object appearance, and frame references define composition/state. Do not copy unrelated elements from a reference.`
+    : '';
+  const propContexts = (shot.propIds || [])
+    .map((id) => propsById.get(id))
+    .filter((prop): prop is H3KeyframeProp => Boolean(prop))
+    .map(({ name, prompt: propPrompt }) => ({ name, prompt: propPrompt }));
   const prompt = buildH3KeyframePrompt({
     target,
     sourcePrompt: shot.sourcePrompt,
     firstFrameDescription: shot.firstFrameDescription,
     lastFrameDescription: shot.lastFrameDescription,
-    stylePrompt: input.stylePrompt,
+    stylePrompt: shot.stylePrompt || input.stylePrompt,
     characterContexts,
-  });
+    propContexts,
+  }) + referenceGuide;
 
   // 5. 提交（内部已处理多厂商格式路由、多 key 轮换、异步任务轮询）
   const apiRefs = await processReferenceImagesForApi(referenceImages);
-  const aspectRatio = shot.resolution.includes('竖') ? '9:16' : '16:9';
+  const aspectRatio = shot.aspectRatio || (/横|landscape/i.test(shot.resolution) ? '16:9' : '9:16');
   console.log(`[H3] Generate ${target} keyframe`, {
     shot: shot.name,
     model,
     prompt: prompt.substring(0, 120),
     refCount: apiRefs.length,
     aspectRatio,
+    references: referenceEntries.map((entry, index) => ({ index: index + 1, role: entry.role, label: entry.label })),
+    styleLocked: /photorealistic 3d render|unreal engine 5/i.test(shot.stylePrompt || input.stylePrompt || ''),
   });
   const result = await submitGridImageRequest({
     model,

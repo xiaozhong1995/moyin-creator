@@ -75,6 +75,16 @@ describe('structured call prompts', () => {
     expect(prompt).toContain('拆分');
   });
 
+  it('uses the shot-merge-plan contract, not the shot-plan one, for the self-merge pass', () => {
+    const prompt = buildStructuredSystemPrompt('base prompt', 'shot-merge-plan');
+
+    expect(prompt).toContain('mergeActions');
+    expect(prompt).toContain('keepShotId');
+    expect(prompt).toContain('dropShotIds');
+    // 不得混入 shot-plan 的镜头表契约，否则模型会被矛盾的指令搞乱
+    expect(prompt).not.toContain('"totalDuration":number,"shots"');
+  });
+
   it('normalizes model metadata to the local source hash instead of failing the call', async () => {
     vi.mocked(callFeatureAPI).mockResolvedValue(JSON.stringify({
       meta: { ...metadata, sourceHash: 'hash_changed_by_model' },

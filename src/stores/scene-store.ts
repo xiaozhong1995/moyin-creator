@@ -348,6 +348,11 @@ export const useSceneStore = create<SceneStore>()(
         
         const newScene: Scene = {
           ...sceneData,
+          projectId: sceneData.projectId
+            ?? (sceneData.parentSceneId ? get().getSceneById(sceneData.parentSceneId)?.projectId : undefined)
+            ?? (sceneData.folderId ? get().getFolderById(sceneData.folderId)?.projectId : undefined)
+            ?? useProjectStore.getState().activeProjectId
+            ?? undefined,
           id,
           createdAt: now,
           updatedAt: now,
@@ -409,7 +414,10 @@ export const useSceneStore = create<SceneStore>()(
           id,
           name,
           parentId: parentId || null,
-          projectId,
+          projectId: projectId
+            ?? (parentId ? get().getFolderById(parentId)?.projectId : undefined)
+            ?? useProjectStore.getState().activeProjectId
+            ?? undefined,
           isAutoCreated: !!projectId,
           createdAt: Date.now(),
         };
@@ -573,6 +581,8 @@ export const useSceneStore = create<SceneStore>()(
           ...current,
           scenes: persisted.scenes ?? current.scenes,
           folders: persisted.folders ?? current.folders,
+          selectedSceneId: null,
+          currentFolderId: null,
           generationPrefs: mergedPrefs,
           generationPrefsByProject: mergedPrefsByProject,
         };

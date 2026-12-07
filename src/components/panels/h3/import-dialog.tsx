@@ -21,13 +21,14 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { cn } from "@/lib/utils";
-import { useActiveDirectorProject, type SplitScene } from "@/stores/director-store";
+import { useActiveDirectorProject, useDirectorStore, type SplitScene } from "@/stores/director-store";
 import { useH3Store, type H3Shot } from "@/stores/h3-store";
 import { useCharacterLibraryStore } from "@/stores/character-library-store";
 import { useSceneStore } from "@/stores/scene-store";
 import { useAppSettingsStore } from "@/stores/app-settings-store";
 import { useProjectStore } from "@/stores/project-store";
 import { buildAutoRefCandidates } from "@/lib/h3/ref-asset-candidates";
+import { getStylePrompt } from "@/lib/constants/visual-styles";
 
 interface ImportDialogProps {
   open: boolean;
@@ -37,6 +38,7 @@ interface ImportDialogProps {
 function buildH3ShotFromScene(
   scene: SplitScene,
   config: { defaultMode: H3Shot['mode']; defaultDuration: number; defaultResolution: string; defaultSeed: number | null },
+  storyboardConfig: { aspectRatio?: '16:9' | '9:16'; visualStyleId?: string; styleTokens?: string[] } | undefined,
   index: number
 ): H3Shot {
   const hasBothFrames = !!(scene.imageDataUrl || scene.imageHttpUrl) && !!(scene.endFrameImageUrl || scene.endFrameHttpUrl);
@@ -61,6 +63,10 @@ function buildH3ShotFromScene(
     ambientSound: scene.ambientSound || null,
     duration: scene.duration || config.defaultDuration,
     resolution: config.defaultResolution,
+    aspectRatio: scene.width && scene.height
+      ? (scene.width > scene.height ? '16:9' : '9:16')
+      : storyboardConfig?.aspectRatio || '9:16',
+    stylePrompt: getStylePrompt(storyboardConfig?.visualStyleId) || storyboardConfig?.styleTokens?.join(', ') || '',
     seed: config.defaultSeed,
     // 角色/场景关联（导演台同款，导入后 H3 内可直接用于首尾帧 AI 生成与参考图补齐）
     characterIds: scene.characterIds || [],
@@ -95,6 +101,8 @@ export function ImportDialog({ open, onOpenChange }: ImportDialogProps) {
   const { scenes: libraryScenes } = useSceneStore();
   const { resourceSharing } = useAppSettingsStore();
   const activeProjectId = useProjectStore((state) => state.activeProjectId);
+  const storyboardConfig = projectData?.storyboardConfig
+    || useDirectorStore((s) => s.activeProjectId ? s.projects[s.activeProjectId]?.storyboardConfig : undefined);
   const config = useH3Store((s) => {
     const pid = s.activeProjectId;
     return pid ? s.projects[pid]?.config : undefined;
@@ -181,7 +189,7 @@ export function ImportDialog({ open, onOpenChange }: ImportDialogProps) {
     if (scenes.length === 0) return;
     // 按分镜 id 顺序组装镜头链：每个镜头的「上一镜」是它前面的那个分镜（提供尾帧承接锚）
     const shots = scenes.map((s, i) =>
-      enrichImportedShot(buildH3ShotFromScene(s, effectiveConfig, i), s, i, i > 0 ? scenes[i - 1] : null)
+      enrichImportedShot(buildH3ShotFromScene(s, effectiveConfig, storyboardConfig, i), s, i, i > 0 ? scenes[i - 1] : null)
     );
     if (shots.length === 1) {
       addShot(shots[0]);

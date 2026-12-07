@@ -34,7 +34,7 @@ function getResourceSharing(): { shareCharacters: boolean; shareScenes: boolean;
   try {
     return useAppSettingsStore.getState().resourceSharing;
   } catch {
-    return { shareCharacters: true, shareScenes: true, shareMedia: true };
+    return { shareCharacters: true, shareScenes: false, shareMedia: true };
   }
 }
 
@@ -197,10 +197,13 @@ export function createSplitStorage<T = any>(
       // Try to read current project's data
       const projectRaw = await fileStorage.getItem(projectKey);
       
-      // If project file doesn't exist, try legacy file (pre-migration)
+      // Scenes must hydrate even without a project file so Zustand clears the
+      // previous project's state. Other split stores retain their legacy fallback.
+      let sourceRaw = projectRaw;
       if (!projectRaw) {
         console.log(`[SplitStorage] Project file not found for ${storeName}, trying legacy key: ${name}`);
-        return fileStorage.getItem(name);
+        if (sharingKey !== 'shareScenes') return fileStorage.getItem(name);
+        sourceRaw = await fileStorage.getItem(name);
       }
 
       // Check if cross-project sharing is enabled
@@ -211,8 +214,12 @@ export function createSplitStorage<T = any>(
       }
 
       try {
-        const projectState = JSON.parse(projectRaw);
-        const projectPayload = projectState?.state ?? projectState;
+        const projectState = sourceRaw ? JSON.parse(sourceRaw) : null;
+        let projectPayload: T | null = projectState?.state ?? projectState;
+        if (!projectRaw && projectPayload && !sharingEnabled) {
+          // Legacy scenes contain every project and shared items; isolate by pid.
+          projectPayload = splitFn(projectPayload, pid).projectData;
+        }
 
         if (sharingEnabled) {
           // Cross-project sharing ON: load ALL projects' data + shared
@@ -259,7 +266,7 @@ export function createSplitStorage<T = any>(
           // Cross-project sharing OFF: only current project's data
           console.log(`[SplitStorage] Loaded ${storeName}: project-only for ${pid.substring(0, 8)} (sharing OFF)`);
           return JSON.stringify({
-            state: projectPayload,
+            state: projectPayload ?? mergeFn(null, null),
             version: projectState?.version ?? 0,
           });
         }

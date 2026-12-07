@@ -149,6 +149,10 @@ imagePromptZh 与 imagePrompt 是**静态首帧**的成片指令，会被直接�
 禁止空泛词（电影感、大片感、高清、8K、专业摄影、杰作、best quality）替代具体画面描述。
 
 endFramePromptZh 与 endFramePrompt 是**静态尾帧**的成片指令，与首帧同标准但内容不同：写的是同镜 endState 那一刻的定格（不是首帧的同义改写，也不是过程里的任意截帧），同样必须写全上述七类要素、中英双语同等完整，并与首帧保持同一角色的可见外观、同一场景的空间与道具、同一光线方向与色温。只在该镜 needsEndFrame 为 true 时输出这两个字段；为 false 时必须省略。尾帧同样只写一个瞬间，不得出现动作推进措辞。`,
+  'shot-merge-plan': `
+The data object must contain exactly these fields:
+{"mergeActions":[{"keepShotId":"string","dropShotIds":["string"],"reason":"string","updatedAction":"string (optional)","updatedEndState":"string (optional)"}]}
+mergeActions 是剪辑导演对整场镜头序列的自审合并结果：keepShotId 是保留镜，dropShotIds 是与之信息冗余、要被合并删除的镜头，reason 说明为什么冗余、保留镜为何能覆盖删除镜的内容。updatedAction / updatedEndState 仅在保留镜需要吸收被删镜独有内容时提供。不需要合并时返回空数组。每个 dropShotId 只能出现一次；keepShotId 不能同时出现在 dropShotIds 中。`,
   'quality-review': `
 The data object must contain exactly these fields:
 {"passed":boolean,"score":number,"issues":[{"code":"string","severity":"info|warning|error","message":"string"}],"autoFixes":[{"plannedShotId":"string","field":"string","before":unknown,"after":unknown,"reason":"string"}]}`,

@@ -18,9 +18,18 @@ describe('H3_REF_STRUCTURE_GUIDE anti-artifact section', () => {
     expect(H3_REF_STRUCTURE_GUIDE).toContain('express it as concrete visible and audible detail');
   });
 
-  it('contains audio anti-artifact rules in both base and ref guides', () => {
-    expect(H3_BASE_STRUCTURE_GUIDE).toContain('Audio anti-artifact');
-    expect(H3_REF_STRUCTURE_GUIDE).toContain('audio anti-artifact');
+  it('contains positive-only audio rules in both base and ref guides', () => {
+    expect(H3_BASE_STRUCTURE_GUIDE).toContain('NEVER write negative audio clauses');
+    expect(H3_BASE_STRUCTURE_GUIDE).toContain('ONE continuous natural ambience');
+    expect(H3_REF_STRUCTURE_GUIDE).toContain('positive-only audio rule');
+    // 旧规范把"离散事件 + 近静音"和"no hiss/no static"写死，正是机械底噪的来源
+    expect(H3_BASE_STRUCTURE_GUIDE).not.toContain('state "no hiss, no static, no steady hum, no reverb tail"');
+    expect(H3_REF_STRUCTURE_GUIDE).not.toContain('gaps of near-silence');
+  });
+
+  it('asks for emptiness to be stated positively instead of by negation', () => {
+    expect(H3_REF_STRUCTURE_GUIDE).toContain('Express emptiness and absence positively');
+    expect(H3_REF_STRUCTURE_GUIDE).not.toContain('contains NO people; ignore its people');
   });
 
   it('contains the Visual accent / impact frames section', () => {
@@ -93,21 +102,25 @@ Porter A carries a sack, dumps it onto the mound, turns immediately and walks ba
     expect(issues.some((i) => i.code === 'NO_ANTI_VANISH')).toBe(false);
   });
 
-  it('flags a continuous ambient bed in overall_soundscape (machinery-hum risk)', () => {
+  it('flags a soundscape written as negative audio instructions', () => {
     const bedPrompt = `overall_soundscape:
-The chant stays present from [Shot 1] to [Shot 3] and everything closes on the repeating heavy rhythm at the end.
+Water slaps the bank; no hiss, no static, no steady hum, and the last second fades to near-silence.
 non_diegetic_music:
 N/A`;
     const issues = assessH3PromptQuality(bedPrompt);
-    expect(issues.some((i) => i.code === 'AUDIO_AMBIENCE_BED' && i.severity === 'medium')).toBe(true);
+    expect(issues.some((i) => i.code === 'AUDIO_NEGATION' && i.severity === 'medium')).toBe(true);
+    expect(issues.some((i) => i.code === 'AUDIO_ABSENCE')).toBe(true);
   });
 
-  it('passes a sparse event-driven soundscape', () => {
+  it('passes a positive continuous ambience with sparse accents', () => {
     const sparse = `overall_soundscape:
-A short work call, answered at a distance, then a pause; a single sack thud; the last two seconds fade to near-silence.
+A soft, continuous wash of river water with gentle lapping, natural open-air room tone, low intensity throughout; one distant low boat horn, single and brief.
 non_diegetic_music:
 N/A`;
-    expect(assessH3PromptQuality(sparse).some((i) => i.code === 'AUDIO_AMBIENCE_BED')).toBe(false);
+    const audioCodes = assessH3PromptQuality(sparse)
+      .filter((i) => i.code.startsWith('AUDIO_'))
+      .map((i) => i.code);
+    expect(audioCodes).toEqual([]);
   });
 
   it('flags an impact-frame change without a recovery clause', () => {

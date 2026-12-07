@@ -3,7 +3,7 @@ import { canonicalHash } from './hash';
 import { createArtifactMeta } from './metadata';
 import { getPlanningSkill } from '@/lib/skills/builtin';
 import { callStructured } from './structured-call';
-import { ShotPlanSchema, assertNonEmptyPlanningItems, type SceneUnderstanding, type StoryBeatPlan, type ShotPlan } from './contracts';
+import { ShotPlanBatchSchema, assertNonEmptyPlanningItems, type SceneUnderstanding, type StoryBeatPlan, type ShotPlan } from './contracts';
 import type { PlanningSceneInput } from './types';
 
 const MAX_BEATS_PER_SHOT_REQUEST = 3;
@@ -142,14 +142,22 @@ export async function planSceneShots(
       sourceHash: await canonicalHash(batchPayload),
     });
     const result = await callStructured<ShotPlan>({
-      systemPrompt: `${skill.content}\n本次只处理当前节拍批次；批次只是处理上限，不是镜头预算。整场镜头预算由你在节拍规划中自定的 payload.shotBudget.targetTotal 决定，本批最多生成 payload.shotBudget.remaining 镜；单个镜头时长不超过你在节拍规划中自定的 payload.shotBudget.maxShotDuration 秒（你的 mergePolicy：${mergePolicy ?? '未声明'}）。连续动作如果超过单镜上限，必须按动作阶段拆分成多个镜头，每段都有独立的 action、startState、endState，并通过 previousShotId 串联。每镜必须带来新的剧情信息、动作阶段、视角信息或情绪转折；同一连续讲述中的手势和反应优先放在同一镜头，不要逐句拆分。相邻镜头若只是景别变化、重复氛围或重复静态凝视，应合并。预算未用满也不要补造镜头。\nReturn an ArtifactEnvelope with data matching shot-plan.`,
+      systemPrompt: `${skill.content}\n本次只处理当前节拍批次；批次只是处理上限，不是镜头预算。整场镜头预算为你在节拍规划中自定的 payload.shotBudget.targetTotal 镜（当前已规划 payload.shotBudget.alreadyPlanned 镜，剩余 payload.shotBudget.remaining 镜）。单个镜头时长不超过你自定的 payload.shotBudget.maxShotDuration 秒（你的 mergePolicy：${mergePolicy ?? '未声明'}）。连续动作如果超过单镜上限，必须按动作阶段拆分成多个镜头，每段都有独立的 action、startState、endState，并通过 previousShotId 串联。每镜必须带来新的剧情信息、动作阶段、视角信息或情绪转折；同一连续讲述中的手势和反应优先放在同一镜头，不要逐句拆分。相邻镜头若只是景别变化、重复氛围或重复静态凝视，应合并。预算未用满也不要补造镜头。\nReturn an ArtifactEnvelope with data matching shot-plan.`,
       userPrompt: JSON.stringify({ meta: batchMeta, payload: batchPayload }),
-      schema: ShotPlanSchema,
+      schema: ShotPlanBatchSchema,
       metadata: batchMeta,
       options: { maxTokens: 10000 },
       signal,
     });
-    assertNonEmptyPlanningItems(result.data.shots, `SHOT_PLAN_EMPTY: 第${batchIndex + 1}批`);
+    // 预算已被前序批次用尽时，模型合法地不产出镜头（当前节拍并入已规划镜头）：
+    // 空批不是错误，跳过即可；剩余预算 >0 却返回空才是不合格产出。
+    if (result.data.shots.length === 0) {
+      if (shotBudget - plannedShots.length <= 0) {
+        rawResponses.push(result.rawResponse);
+        break;
+      }
+      throw new Error(`SHOT_PLAN_EMPTY: 第${batchIndex + 1}批（预算未用尽但未产出镜头）`);
+    }
     rawResponses.push(result.rawResponse);
 
     const previousShotId = plannedShots.at(-1)?.id;

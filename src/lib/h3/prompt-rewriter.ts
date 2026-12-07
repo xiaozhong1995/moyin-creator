@@ -11,6 +11,8 @@
  *   <subject_N>/<Picture N>/<Video N>/<Audio N>，retention_analysis 使用固定关系标记。
  *
  * 输出经过 validateH3Prompt 硬校验 + assessH3PromptQuality 内容质量评估；
+ * 音频段另有正向写作规则与否定式/留白/排程检查（见 audio-prompt.ts）——
+ * 音频必须写成"听到什么"，不能写成"不要听到什么"，也不能排程或留白。
  * 格式不合格、存在 high 级质量风险（人群交错/缺少实体遮挡约束等），或命中
  * autoFix 标记的可自动修复 medium 风险（如搬运/卸货防消失）时，自动带
  * 违规说明与修复建议发起一次修复重写。
@@ -30,6 +32,11 @@ import {
   H3_REF_STRUCTURE_GUIDE,
   H3_OUTPUT_RULES,
 } from './h3-skill-guide';
+import {
+  H3_AUDIO_DESIGN_RULES,
+  assessH3Soundscape,
+  extractH3Soundscape,
+} from './audio-prompt';
 import type { H3Mode, H3SeriesAnchor } from '@/stores/h3-store';
 
 export interface RewriteH3PromptInput {
@@ -214,6 +221,9 @@ function buildUserPrompt(input: RewriteH3PromptInput): string {
   parts.push(...buildIntentBlocks(input));
   parts.push(...buildContinuityBlocks(input));
 
+  // 音频规则放最后：模型对提示词末尾约束最敏感，而音频段是最容易"下指令写坏"的部分。
+  parts.push(`\n${H3_AUDIO_DESIGN_RULES}`);
+
   parts.push('\nRespond with JSON only: {"h3_prompt": "<the rewritten H3 prompt>"}');
   return parts.join('\n');
 }
@@ -285,10 +295,10 @@ export function buildIntentBlocks(input: RewriteH3PromptInput): string[] {
     parts.push(`\n# Camera movement intent (use ONLY the official camera vocabulary)\n${input.cameraMovement.trim()}`);
   }
   if (input.ambientSound?.trim()) {
-    parts.push(`\n# Ambient sound intent\n${input.ambientSound.trim()}`);
+    parts.push(`\n# Ambient sound intent\n${input.ambientSound.trim()}\nRender this as positive ambience only: turn it into a continuous natural ambience (source + texture + space + level) plus at most 2-3 sparse accents. Drop any negation, "no noise" clause, silence/gap/fade request or per-event schedule contained in the intent — never carry it into overall_soundscape.`);
   }
   if (input.atmosphere?.trim()) {
-    parts.push(`\n# Atmosphere / directing intent\n${input.atmosphere.trim()}\nExpress this intent as concrete visible and audible detail in every shot (environmental clutter, parallel background activity, light/weather texture, layered sound) — never as abstract mood words ("cinematic", "atmospheric"). Keep it consistent across all shots in this prompt.`);
+    parts.push(`\n# Atmosphere / directing intent\n${input.atmosphere.trim()}\nExpress this intent as concrete visible and audible detail in every shot (environmental clutter, parallel background activity, light/weather texture, one continuous ambience plus sparse sound accents) — never as abstract mood words ("cinematic", "atmospheric"). Keep it consistent across all shots in this prompt.`);
   }
   if (input.visualAccent?.trim()) {
     parts.push(`\n# Visual accent / impact frame intent\n${input.visualAccent.trim()}\nApply it with the visual-accent rules: bind the change to one concrete contact event, scope it to about 0.1 seconds, then immediately recover the original look and continue with the hit reaction and follow-through; keep the rest of the shot in the normal style.`);
@@ -514,7 +524,7 @@ export const H3_FEEDBACK_ISSUES: H3FeedbackIssue[] = [
   {
     code: 'NO_ATMOSPHERE',
     label: '缺乏氛围（流水账感）',
-    fix: '强化氛围：增加环境杂乱（散落的绳索/木箱/泥泞/漂浮杂物）、背景中缓慢或静止的人物做小事（休息/盘绳/记数）、光线与气候质感（热浪/光柱中的尘埃/汗光/雾/雨）、层次化的声音（两组号子对答、远近不同的碰撞声、水拍船帮、远处汽笛/鸟鸣）。',
+    fix: '强化氛围：增加环境杂乱（散落的绳索/木箱/泥泞/漂浮杂物）、背景中缓慢或静止的人物做小事（休息/盘绳/记数）、光线与气候质感（热浪/光柱中的尘埃/汗光/雾/雨）；声音按"一条连续自然底噪 + 1-2 个稀疏点缀"写（水拍船帮、一声远处汽笛），不要堆叠多层音效。',
   },
   {
     code: 'DENSITY',
@@ -529,7 +539,7 @@ export const H3_FEEDBACK_ISSUES: H3FeedbackIssue[] = [
   {
     code: 'AUDIO_NOISE',
     label: '音频有杂音 / 恒定嗡鸣',
-    fix: '把 overall_soundscape 改为离散、事件式的声音（每一声干净地起止、留有近静音间隙），最多 2 个同时层并写明远近/音量；删除 "stays present / throughout / repeating heavy rhythm / keeps" 等整段持续表述；声明 "no hiss, no static, no steady hum, no reverb tail"；结尾 1-2 秒渐弱到近静音。',
+    fix: '按"描述听到的声音"重写 overall_soundscape：一句话写连续自然的环境底噪（来源 + 质感 + 空间 + 强度，如 soft, continuous wash of river water / natural open-air room tone, low intensity），再加 1-2 个不带时间的稀疏点缀（a single soft knock / one distant horn）。删除所有"不要听到…"式否定句、删除近静音 / 间隙 / 淡出 / 渐弱 / then gone，删除时间码与逐声起止 / 交替 / 循环等排程；用正向词写远近、音量与立体声场（close and soft / far and faint / wide stereo / clean and warm）。',
   },
   {
     code: 'IMPACT_WEAK',
@@ -645,27 +655,11 @@ export function assessH3PromptQuality(prompt: string): H3QualityIssue[] {
     });
   }
 
-  // 音频：持续环境声床 = 恒定机械嗡鸣（类似空调外机声）的来源
-  const soundscapeMatch = text.match(/overall_soundscape:\s*([\s\S]*?)(?=\n\s*non_diegetic_music:|\s*$)/i);
-  if (soundscapeMatch && soundscapeMatch[1]) {
-    const bed = soundscapeMatch[1];
-    const BED_PHRASES = [
-      /\bstays? present\b/i,
-      /\bthroughout\b/i,
-      /\bthe whole (shot|video|time)\b/i,
-      /\bcontinues? (across|through|all the way)\b/i,
-      /\brepeating heavy rhythm\b/i,
-      /\bfrom beginning to end\b/i,
-      /\bpersist(s|ing)?\b/i,
-    ];
-    if (BED_PHRASES.some((re) => re.test(bed))) {
-      issues.push({
-        severity: 'medium',
-        code: 'AUDIO_AMBIENCE_BED',
-        message: 'overall_soundscape 使用了"整段持续"的环境声写法，模型会把持续背景层渲染成恒定的机械嗡鸣（类似空调外机声）。',
-        fix: '改为离散、间歇的事件式声音（每一声干净地起止，留有近静音间隙）；最多 2 个同时层并写明远近/音量；删除 "stays present / throughout / repeating heavy rhythm" 这类整段持续表述；结尾 1-2 秒渐弱到近静音。',
-      });
-    }
+  // 音频：否定式缺陷词 / 留白淡出 / 逐声排程 → 持续机械噪音。
+  // 注意方向：连续自然的环境底噪是解药（占住噪声底），不再判为违规。
+  const soundscape = extractH3Soundscape(text);
+  if (soundscape) {
+    issues.push(...assessH3Soundscape(soundscape));
   }
 
   // 视觉重音：冲击帧/闪帧类短促变化缺少"接触触发事件"或"短暂变化后立即恢复"的闭环 → 风格蔓延/位置跳变
@@ -714,7 +708,7 @@ export function assessH3PromptQuality(prompt: string): H3QualityIssue[] {
       severity: 'medium',
       code: 'CROWD_NOISE',
       message: '把人群说话写成"嘈杂声浪/人声鼎沸"这类持续人声层，模型会渲染成白噪声而不是人声。',
-      fix: '改为一条条清晰可辨的短句人声、一条接一条（一声吆喝、一个问题、一句回答），句间有停顿；声明 "voices stay intelligible human speech, no continuous murmur or white noise"。',
+      fix: '改成一条接一条的清晰短句人声（一声吆喝、一个问题、一句回答），句间留自然停顿；正向写明 "each voice is a short intelligible phrase, one at a time"，不要写 "no murmur / no white noise" 这类否定词。',
     });
   }
 
@@ -775,9 +769,12 @@ async function callRewrite(input: RewriteH3PromptInput): Promise<string> {
 
 const rewriteCache = new Map<string, { prompt: string; at: number }>();
 const REWRITE_CACHE_MAX = 100;
+/** 规则版本：写作规范调整后 +1，避免旧规范产出的缓存结果继续被复用 */
+const REWRITE_RULES_VERSION = 2;
 
 function cacheKeyFor(input: RewriteH3PromptInput): string {
   const base = {
+    rulesVersion: REWRITE_RULES_VERSION,
     mode: input.mode,
     sourcePrompt: input.sourcePrompt?.trim() || '',
     firstFrameDescription: input.firstFrameDescription?.trim() || '',

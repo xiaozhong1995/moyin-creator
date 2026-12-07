@@ -176,7 +176,7 @@ export async function mergeSceneShots(input: {
   const sourceHash = await canonicalHash(payload);
   const meta = createArtifactMeta({
     artifactId: 'art_' + nanoid(),
-    artifactType: 'shot-plan',
+    artifactType: 'shot-merge-plan',
     runId: input.runId,
     taskId: input.taskId,
     projectId: input.projectId,

@@ -16,6 +16,7 @@ export const ArtifactTypeSchema = z.enum([
   'scene-understanding',
   'story-beat-plan',
   'shot-plan',
+  'shot-merge-plan',
   'prompt-bundle',
   'quality-review',
   'chapter-event-plan',
@@ -149,6 +150,17 @@ export const StoryBeatPlanExampleSchema = z.object({
 export const ShotPlanSchema = z.object({
   totalDuration: z.number().nonnegative(),
   shots: z.array(PlannedShotSchema).min(1),
+});
+
+/**
+ * 单批次镜头产出：允许空数组 —— 当模型自定的整场预算已被前序批次用尽时，
+ * 当前批次可以合法地不产出镜头（节拍并入已规划镜头）。空批的处置在调用方
+ * （shot-planner）按剩余预算判断，不能用 ShotPlanSchema 的 min(1) 把它打成
+ * "shots 格式不正确"的结构错误。
+ */
+export const ShotPlanBatchSchema = z.object({
+  totalDuration: z.number().nonnegative(),
+  shots: z.array(PlannedShotSchema),
 });
 
 export const ShotPlanExampleSchema = z.object({
@@ -300,6 +312,7 @@ function parseModelJson(raw: string): unknown {
 const NULLABLE_OPTIONAL_FIELDS: Record<string, string[]> = {
   'scene-understanding': ['characterId'],
   'shot-plan': ['characterId', 'dialogue', 'ambientSound', 'soundEffect', 'previousShotId'],
+  'shot-merge-plan': ['updatedAction', 'updatedEndState'],
   'prompt-bundle': ['endFramePromptZh', 'endFramePrompt'],
   'quality-review': ['artifactId', 'plannedShotId', 'field', 'evidence', 'suggestedFix'],
   'chapter-event-plan': ['characterId'],

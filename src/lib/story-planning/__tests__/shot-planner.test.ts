@@ -105,6 +105,77 @@ describe('shot planning batches', () => {
     expect(result.data.shots.map(shot => shot.order)).toEqual([1, 2, 3, 4]);
   });
 
+  it('accepts an empty batch when the model budget is already exhausted', async () => {
+    const beats = Array.from({ length: 4 }, (_, index) => ({
+      id: `beat_${index + 1}`,
+      order: index + 1,
+      title: `节拍${index + 1}`,
+      sourceText: '甲继续动作。',
+      narrativeFunction: 'development' as const,
+      action: '甲继续动作。',
+      emotionalChange: '无变化',
+      mustShow: [],
+      optionalShow: [],
+      durationEstimate: 3,
+      durationReason: '短动作',
+      shotCountEstimate: { min: 1, max: 1 },
+    }));
+    const makeShot = (order: number) => ({
+      beatId: `beat_${order}`, sourceText: '甲继续动作。', narrativeFunction: 'development' as const,
+      shotPurpose: '展示动作', action: `动作${order}`, visualDescription: '中景', shotSize: 'MS',
+      cameraAngle: 'eye', cameraPosition: '正面', cameraMovement: 'static', movementSpeed: 'static' as const,
+      characterBlocking: '甲在中央', visualFocus: '甲', rhythm: '正常', duration: 3,
+      durationReason: '动作简短', durationSource: 'ai' as const, startState: '开始', endState: '结束',
+      needsEndFrame: false, continuity: { axis: '行动轴', screenSide: { 甲: 'center' as const } },
+    });
+    vi.mocked(callStructured)
+      .mockImplementationOnce(async (input) => ({
+        data: { totalDuration: 9, shots: [makeShot(1), makeShot(2), makeShot(3)] } as never,
+        artifact: { meta: input.metadata } as never,
+        rawResponse: 'batch 1',
+        repaired: false,
+      }))
+      // 第 2 批：模型自定预算（shotCountTarget=3）已被前批用尽 → 返回空 shots
+      .mockImplementationOnce(async (input) => ({
+        data: { totalDuration: 0, shots: [] } as never,
+        artifact: { meta: input.metadata } as never,
+        rawResponse: 'batch 2 empty',
+        repaired: false,
+      }));
+
+    const result = await planSceneShots(
+      { projectId: 'project_1', scene: { id: 'scene_1' }, rawScene: { content: '甲继续动作。' }, characters: [], memory: { text: '' } } as never,
+      { meta: { artifactId: 'art_understanding' }, data: {} } as never,
+      { meta: { artifactId: 'art_beats' }, data: { totalDurationEstimate: 12, sceneBudget: { shotCountTarget: 3 }, beats } } as never,
+      'run_1', 'task_1',
+    );
+
+    expect(result.data.shots).toHaveLength(3);
+    expect(result.data.shots.map(shot => shot.order)).toEqual([1, 2, 3]);
+    // 空批不触发 "shots 格式不正确"，也不抛错
+  });
+
+  it('rejects an empty batch while budget remains', async () => {
+    const beats = [{
+      id: 'beat_1', order: 1, title: '节拍1', sourceText: '甲动作。', narrativeFunction: 'development' as const,
+      action: '甲动作。', emotionalChange: '无变化', mustShow: [], optionalShow: [],
+      durationEstimate: 3, durationReason: '短动作', shotCountEstimate: { min: 1, max: 1 },
+    }];
+    vi.mocked(callStructured).mockResolvedValueOnce({
+      data: { totalDuration: 0, shots: [] } as never,
+      artifact: { meta: { artifactId: 'x' } } as never,
+      rawResponse: 'empty',
+      repaired: false,
+    });
+
+    await expect(planSceneShots(
+      { projectId: 'project_1', scene: { id: 'scene_1' }, rawScene: { content: '甲动作。' }, characters: [], memory: { text: '' } } as never,
+      { meta: { artifactId: 'art_understanding' }, data: {} } as never,
+      { meta: { artifactId: 'art_beats' }, data: { totalDurationEstimate: 3, beats } } as never,
+      'run_1', 'task_1',
+    )).rejects.toThrow('SHOT_PLAN_EMPTY');
+  });
+
   it('splits a scene beat plan into bounded batches', () => {
     const beats: Array<{ id: string; order: number }> = Array.from({ length: 7 }, (_, index) => ({
       id: `beat_${index + 1}`,
