@@ -1,6 +1,7 @@
-import type { EpisodeRawScript, ScriptCharacter, ScriptScene, Shot } from '@/types/script';
+import type { EpisodeRawScript, PromptLanguage, ScriptCharacter, ScriptScene, Shot } from '@/types/script';
 import type { MemoryContext } from '@/types/project-memory';
 import type { ArtifactMeta, PromptBundle, QualityReview, SceneUnderstanding, ShotPlan, StoryBeatPlan } from './contracts';
+import type { PlanningProfile, PlanningSpeedPreset } from './profile';
 
 export interface PlanningSceneInput {
   projectId: string;
@@ -58,7 +59,7 @@ export interface ShotPlanningRun {
   episodeIndex: number;
   projectVersion: number;
   sourceHash: string;
-  stage: 'understanding' | 'beats' | 'shots' | 'merge' | 'prompts' | 'review' | 'preview' | 'approved' | 'failed';
+  stage: 'understanding' | 'beats' | 'shots' | 'shots_ready' | 'merge' | 'prompts' | 'review' | 'preview' | 'approved' | 'failed';
   artifacts: Record<string, ScenePlanningArtifacts>;
   previewShots: Shot[];
   review?: QualityReview;
@@ -71,6 +72,17 @@ export interface ShotPlanningRun {
   /** 质检判定为 error / warning 的镜头 id（逐镜头标记，不否决整集） */
   blockingShotIds: string[];
   warningShotIds: string[];
+  /** 本次规划使用的策略快照与语言 */
+  profileSnapshot?: PlanningProfile;
+  promptLanguage?: PromptLanguage;
+  /** 本次规划真实耗时统计 */
+  metrics?: {
+    startedAt: number;
+    finishedAt?: number;
+    elapsedMs?: number;
+    sceneCount: number;
+    preset: PlanningSpeedPreset;
+  };
   approval?: PlanApproval;
   application?: PlanApplication;
   refinementOf?: { runId: string; sceneId?: string; plannedShotIds?: string[] };

@@ -38,7 +38,13 @@ import {
   generateEpisodeSynopses,
   getMissingSynopsisEpisodes,
 } from "@/lib/script/full-script-service";
-import { applyEpisodeShotPlan, planEpisodeShots } from "@/lib/story-planning/orchestration";
+import {
+  applyEpisodeShotPlan,
+  generatePromptsForRun,
+  planEpisodeShots,
+  refineSceneInRun,
+  refineShotInRun,
+} from "@/lib/story-planning/orchestration";
 import type { ShotPlanningRun } from "@/lib/story-planning/types";
 import { analyzeApprovedEpisodeViewpoints } from "@/lib/script/approved-shot-viewpoints";
 import { repairEpisodeSceneAssignments } from "@/lib/script/scene-episode-assignment";
@@ -81,6 +87,7 @@ import { NovelWorkspace } from "./novel-workspace";
 import { MemoryWorkspace } from "./memory-workspace";
 import { CalibrationPipelineDialog } from "./calibration-pipeline-dialog";
 import { ShotPlanPreviewDialog } from "./shot-plan-preview-dialog";
+import { PlanningProfileDialog } from "./planning-profile-dialog";
 import { useStoryPlanningStore } from "@/stores/story-planning-store";
 
 function formatSynopsisDiagnostics(diagnostics?: BatchDiagnostic[]): string {
@@ -518,6 +525,14 @@ export function ScriptView() {
             autoApply: planningMode !== 'ai-plan',
           },
         );
+        // 两段式第 1 步完成：分镜骨架已就绪，立刻打开预览窗供用户确认/微调
+        if (run.stage === 'shots_ready') {
+          setPreviewRun({ ...run });
+          setPreviewOpen(true);
+          const sec = run.metrics?.elapsedMs ? `${(run.metrics.elapsedMs / 1000).toFixed(1)} 秒` : '';
+          toast.success(`第 ${episodeIndex} 集分镜骨架已就绪（${run.previewShots.length} 镜${sec ? `，耗时 ${sec}` : ''}），请确认后扩写提示词`);
+          return { shots: [], viewpointAnalyzed: false, viewpointSkippedReason: '两段式等待确认分镜骨架', pendingApproval: true };
+        }
         // 一键模式已自动应用
         if (run.stage === 'approved') {
           setViewpointAnalysisStatus('analyzing');
@@ -603,6 +618,53 @@ export function ScriptView() {
       return { shots: [], viewpointAnalyzed: false, viewpointSkippedReason: friendly, pendingApproval: false };
     }
   }, [projectId, styleId, targetDuration, promptLanguage, planningMode]);
+
+  const handleExpandPreviewPrompts = useCallback(async () => {
+    if (!previewRun) return;
+    try {
+      toast.info(`正在并发生成第 ${previewRun.episodeIndex} 集全部镜头提示词...`);
+      const updated = await generatePromptsForRun(
+        projectId,
+        previewRun.runId,
+        message => console.log(`[StoryPlanning] ${message}`),
+      );
+      setPreviewRun({ ...updated });
+      const sec = updated.metrics?.elapsedMs ? `，累计耗时 ${(updated.metrics.elapsedMs / 1000).toFixed(1)}s` : '';
+      toast.success(`提示词生成完成（共 ${updated.previewShots.length} 镜${sec}），请确认写入`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '生成提示词失败';
+      toast.error(message);
+      throw error;
+    }
+  }, [previewRun, projectId]);
+
+  const handleRefinePreviewScene = useCallback(async (sceneId: string, directorNote?: string) => {
+    if (!previewRun) return;
+    try {
+      toast.info('正在重拆该场景...');
+      const updated = await refineSceneInRun(projectId, previewRun.runId, sceneId, { directorNote });
+      setPreviewRun({ ...updated });
+      toast.success('该场景已重新拆镜并刷新预览');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '单场重拆失败';
+      toast.error(message);
+      throw error;
+    }
+  }, [previewRun, projectId]);
+
+  const handleRefinePreviewShot = useCallback(async (sceneId: string, plannedShotId: string, instruction: string) => {
+    if (!previewRun) return;
+    try {
+      toast.info(`正在按意见局部重修 ${plannedShotId}...`);
+      const updated = await refineShotInRun(projectId, previewRun.runId, sceneId, plannedShotId, instruction);
+      setPreviewRun({ ...updated });
+      toast.success(`镜头 ${plannedShotId} 已重修完成`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '单镜重修失败';
+      toast.error(message);
+      throw error;
+    }
+  }, [previewRun, projectId]);
 
   const handleApproveShotPlan = useCallback(async (note: string, qualityOverride = false) => {
     if (!previewRun) return;
@@ -834,15 +896,23 @@ export function ScriptView() {
           : `正在为全部 ${episodeRawScripts.length} 集创建 AI 分镜预览...`);
         let applied = 0;
         let needsReview: number[] = [];
+        let skeletonReady: number[] = [];
         for (const episode of episodeRawScripts) {
-          const run = await planEpisodeShots(projectId, episode.episodeIndex, undefined, { autoApply: oneClick });
+          const run = await planEpisodeShots(projectId, episode.episodeIndex, undefined, {
+            mode: planningMode === 'ai-plan' ? 'ai-plan' : 'ai-plan-with-review',
+            autoApply: oneClick,
+          });
           if (run.stage === 'approved') {
             applied++;
+          } else if (run.stage === 'shots_ready') {
+            skeletonReady.push(episode.episodeIndex);
           } else if (run.canApply) {
             needsReview.push(episode.episodeIndex);
           }
         }
-        if (oneClick) {
+        if (skeletonReady.length > 0) {
+          toast.success(`已完成 ${skeletonReady.length} 集分镜骨架（第 ${skeletonReady.join('、')} 集），请到各集预览确认并扩写提示词。`);
+        } else if (oneClick) {
           toast.success(
             needsReview.length > 0
               ? `一键生成完成：${applied} 集已直接应用，${needsReview.length} 集有镜头待修订（第 ${needsReview.join('、')} 集），请到对应集确认。`
@@ -2594,6 +2664,7 @@ export function ScriptView() {
             <Sparkles className="h-3.5 w-3.5" />
             一键校准
           </button>
+          <PlanningProfileDialog />
           <Select value={planningMode} onValueChange={value => setPlanningMode(value as typeof planningMode)}>
             <SelectTrigger className="h-7 w-28 text-xs"><SelectValue /></SelectTrigger>
             <SelectContent>
@@ -2770,6 +2841,9 @@ export function ScriptView() {
         existingShotCount={previewRun ? shots.filter(shot => shot.episodeId === scriptData?.episodes.find(episode => episode.index === previewRun.episodeIndex)?.id).length : 0}
         onOpenChange={setPreviewOpen}
         onApprove={handleApproveShotPlan}
+        onExpandPrompts={handleExpandPreviewPrompts}
+        onRefineScene={handleRefinePreviewScene}
+        onRefineShot={handleRefinePreviewShot}
       />
 
       <CalibrationPipelineDialog

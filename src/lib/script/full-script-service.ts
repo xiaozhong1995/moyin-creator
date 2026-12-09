@@ -25,6 +25,7 @@ import {
   parseScenes,
 } from "./episode-parser";
 import { normalizeScriptFormat, analyzeScriptStructureWithAI, applyAIAnalysis, preprocessLineBreaks } from "./script-normalizer";
+import { parseNonStandardScriptWithAI, shouldUseAIStructuredSplit } from "./smart-script-parser";
 import { populateSeriesMetaFromImport } from "./series-meta-sync";
 import { callFeatureAPI } from "@/lib/ai/feature-router";
 import { processBatched, type BatchDiagnostic } from "@/lib/ai/batch-processor";
@@ -105,7 +106,26 @@ export async function importFullScript(
     }
     
     // 1. 解析归一化后的文本
-    const { background, episodes } = parseFullScript(normalizeResult.normalized);
+    let { background, episodes } = parseFullScript(normalizeResult.normalized);
+
+    // 1.2 智能拆解：当正则未能拆出集数，或将长篇小说/非标准口语文本折叠成单个巨型场景时，
+    // 走并发 LLM 直接结构化拆解，避免脆弱正则卡死上游。
+    if (shouldUseAIStructuredSplit(episodes, processedText)) {
+      try {
+        const smartResult = await parseNonStandardScriptWithAI(processedText);
+        if (smartResult && smartResult.episodes.length > 0) {
+          background = {
+            ...background,
+            ...smartResult.background,
+            title: smartResult.background.title || background.title,
+          };
+          episodes = smartResult.episodes;
+          console.log(`[importFullScript] 智能并发 AI 拆解接管成功（${smartResult.usedConcurrentChunks} 块 -> ${episodes.length} 集）`);
+        }
+      } catch (smartErr) {
+        console.warn('[importFullScript] 智能 AI 拆解失败，保留正则结果:', smartErr);
+      }
+    }
     
     if (episodes.length === 0) {
       return {

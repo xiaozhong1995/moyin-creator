@@ -1,3 +1,4 @@
+import type { PromptLanguage } from '@/types/script';
 import type { PromptBundleSet, QualityReview, ShotPlan } from './contracts';
 import { buildDefaultTimelineRanges } from './timeline';
 
@@ -128,7 +129,14 @@ function coversWholeShot(ranges: TimelineRange[], duration: number): boolean {
     ));
 }
 
-export function reviewScenePlan(shots: ShotPlan, prompts: PromptBundleSet, shotBudget?: number): QualityReview {
+export function reviewScenePlan(
+  shots: ShotPlan,
+  prompts: PromptBundleSet,
+  shotBudget?: number,
+  promptLanguage: PromptLanguage = 'zh+en',
+): QualityReview {
+  const checkZh = promptLanguage !== 'en';
+  const checkEn = promptLanguage !== 'zh';
   const issues: QualityReview['issues'] = [];
   if (typeof shotBudget === 'number' && shots.shots.length > shotBudget) {
     issues.push({
@@ -161,31 +169,34 @@ export function reviewScenePlan(shots: ShotPlan, prompts: PromptBundleSet, shotB
     // ===== 首帧提示词（imagePrompt）=====
     const imagePromptZh = (prompt.imagePromptZh || '').trim();
     const imagePromptEn = (prompt.imagePrompt || '').trim();
-    if (imagePromptZh.length < IMAGE_PROMPT_MIN_ZH || imagePromptEn.length < IMAGE_PROMPT_MIN_EN) {
+    const imageTooShort = (checkZh && imagePromptZh.length < IMAGE_PROMPT_MIN_ZH)
+      || (checkEn && imagePromptEn.length < IMAGE_PROMPT_MIN_EN);
+    if (imageTooShort) {
       issues.push({
         code: 'IMAGE_PROMPT_TOO_SHORT',
         severity: 'error',
         plannedShotId: shot.id,
-        field: 'imagePromptZh',
+        field: checkZh ? 'imagePromptZh' : 'imagePrompt',
         message: `首帧提示词过短（中文 ${imagePromptZh.length} 字 / 英文 ${imagePromptEn.length} 字符），`
           + `必须是包含景别、光线、构图、色彩的完整画面描述`,
       });
     }
-    if (IMAGE_VAGUE_PATTERN.test(imagePromptZh) || IMAGE_VAGUE_PATTERN.test(imagePromptEn)) {
+    if ((checkZh && IMAGE_VAGUE_PATTERN.test(imagePromptZh)) || (checkEn && IMAGE_VAGUE_PATTERN.test(imagePromptEn))) {
       issues.push({
         code: 'IMAGE_PROMPT_VAGUE',
         // 关键词启发式可能误判（曾把 withdrawing 里的 hdr 当成空泛词），因此只提示不阻断
         severity: 'warning',
         plannedShotId: shot.id,
-        field: 'imagePromptZh',
+        field: checkZh ? 'imagePromptZh' : 'imagePrompt',
         message: '首帧提示词包含"电影感/高清/专业摄影"等空泛词，必须替换为具体的可见画面描述',
       });
     }
+    const imageSample = checkZh ? imagePromptZh : imagePromptEn;
     const elementHits = [
-      IMAGE_SHOT_SIZE_PATTERN.test(imagePromptZh),
-      IMAGE_LIGHTING_PATTERN.test(imagePromptZh),
-      IMAGE_COMPOSITION_PATTERN.test(imagePromptZh),
-      IMAGE_COLOR_PATTERN.test(imagePromptZh),
+      IMAGE_SHOT_SIZE_PATTERN.test(imageSample),
+      IMAGE_LIGHTING_PATTERN.test(imageSample),
+      IMAGE_COMPOSITION_PATTERN.test(imageSample),
+      IMAGE_COLOR_PATTERN.test(imageSample),
     ].filter(Boolean).length;
     if (elementHits < IMAGE_PROMPT_MIN_ELEMENTS) {
       issues.push({
@@ -194,16 +205,16 @@ export function reviewScenePlan(shots: ShotPlan, prompts: PromptBundleSet, shotB
         // 它仍会进入定向修复通道，由模型据此补全。
         severity: 'warning',
         plannedShotId: shot.id,
-        field: 'imagePromptZh',
+        field: checkZh ? 'imagePromptZh' : 'imagePrompt',
         message: `首帧提示词只写到 ${elementHits}/4 类要素（景别机位、光线、构图景深、色彩影调），至少需要 ${IMAGE_PROMPT_MIN_ELEMENTS} 类`,
       });
     }
-    if (IMAGE_PROCESS_PATTERN.test(imagePromptZh)) {
+    if (IMAGE_PROCESS_PATTERN.test(imageSample)) {
       issues.push({
         code: 'IMAGE_PROMPT_NOT_STATIC',
         severity: 'warning',
         plannedShotId: shot.id,
-        field: 'imagePromptZh',
+        field: checkZh ? 'imagePromptZh' : 'imagePrompt',
         message: '首帧提示词出现动作推进措辞；首帧只描述快门按下的那一瞬间，过程应写入 videoPrompt',
       });
     }
@@ -226,46 +237,49 @@ export function reviewScenePlan(shots: ShotPlan, prompts: PromptBundleSet, shotB
       });
     }
     if (shot.needsEndFrame && hasEndFramePrompt) {
-      if (endFrameZh.length < END_FRAME_PROMPT_MIN_ZH || endFrameEn.length < END_FRAME_PROMPT_MIN_EN) {
+      const endTooShort = (checkZh && endFrameZh.length < END_FRAME_PROMPT_MIN_ZH)
+        || (checkEn && endFrameEn.length < END_FRAME_PROMPT_MIN_EN);
+      if (endTooShort) {
         issues.push({
           code: 'END_FRAME_PROMPT_TOO_SHORT',
           severity: 'error',
           plannedShotId: shot.id,
-          field: 'endFramePromptZh',
+          field: checkZh ? 'endFramePromptZh' : 'endFramePrompt',
           message: `尾帧提示词过短（中文 ${endFrameZh.length} 字 / 英文 ${endFrameEn.length} 字符），`
             + '尾帧与首帧同标准，必须是包含景别、光线、构图、色彩的完整画面描述',
         });
       }
-      if (IMAGE_VAGUE_PATTERN.test(endFrameZh) || IMAGE_VAGUE_PATTERN.test(endFrameEn)) {
+      if ((checkZh && IMAGE_VAGUE_PATTERN.test(endFrameZh)) || (checkEn && IMAGE_VAGUE_PATTERN.test(endFrameEn))) {
         issues.push({
           code: 'END_FRAME_PROMPT_VAGUE',
           severity: 'warning',
           plannedShotId: shot.id,
-          field: 'endFramePromptZh',
+          field: checkZh ? 'endFramePromptZh' : 'endFramePrompt',
           message: '尾帧提示词包含"电影感/高清/专业摄影"等空泛词，必须替换为具体的可见画面描述',
         });
       }
+      const endSample = checkZh ? endFrameZh : endFrameEn;
       const endFrameElementHits = [
-        IMAGE_SHOT_SIZE_PATTERN.test(endFrameZh),
-        IMAGE_LIGHTING_PATTERN.test(endFrameZh),
-        IMAGE_COMPOSITION_PATTERN.test(endFrameZh),
-        IMAGE_COLOR_PATTERN.test(endFrameZh),
+        IMAGE_SHOT_SIZE_PATTERN.test(endSample),
+        IMAGE_LIGHTING_PATTERN.test(endSample),
+        IMAGE_COMPOSITION_PATTERN.test(endSample),
+        IMAGE_COLOR_PATTERN.test(endSample),
       ].filter(Boolean).length;
       if (endFrameElementHits < END_FRAME_MIN_ELEMENTS) {
         issues.push({
           code: 'END_FRAME_LACKS_ELEMENTS',
           severity: 'warning',
           plannedShotId: shot.id,
-          field: 'endFramePromptZh',
+          field: checkZh ? 'endFramePromptZh' : 'endFramePrompt',
           message: `尾帧提示词只写到 ${endFrameElementHits}/4 类要素（景别机位、光线、构图景深、色彩影调），至少需要 ${END_FRAME_MIN_ELEMENTS} 类`,
         });
       }
-      if (IMAGE_PROCESS_PATTERN.test(endFrameZh)) {
+      if (IMAGE_PROCESS_PATTERN.test(endSample)) {
         issues.push({
           code: 'END_FRAME_NOT_STATIC',
           severity: 'warning',
           plannedShotId: shot.id,
-          field: 'endFramePromptZh',
+          field: checkZh ? 'endFramePromptZh' : 'endFramePrompt',
           message: '尾帧提示词出现动作推进措辞；尾帧描述的是动作结束那一刻的定格，过程应写入 videoPrompt',
         });
       }
@@ -295,8 +309,8 @@ export function reviewScenePlan(shots: ShotPlan, prompts: PromptBundleSet, shotB
       }
     }
     const renderedTimelines = [
-      { field: 'videoPromptZh', label: '中文', ranges: parseInlineTimelineRanges(prompt.videoPromptZh) },
-      { field: 'videoPrompt', label: '英文', ranges: parseInlineTimelineRanges(prompt.videoPrompt) },
+      ...(checkZh ? [{ field: 'videoPromptZh', label: '中文', ranges: parseInlineTimelineRanges(prompt.videoPromptZh) }] : []),
+      ...(checkEn ? [{ field: 'videoPrompt', label: '英文', ranges: parseInlineTimelineRanges(prompt.videoPrompt) }] : []),
     ];
     for (const renderedTimeline of renderedTimelines) {
       // 成片提示词是自由文本，这里只对「从 0 秒接续出的那条链」判定；

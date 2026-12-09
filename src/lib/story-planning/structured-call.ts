@@ -1,4 +1,5 @@
 import { z, type ZodType } from 'zod';
+import { jsonrepair } from 'jsonrepair';
 import { callFeatureAPI, type CallFeatureAPIOptions } from '@/lib/ai/feature-router';
 import { parseArtifactResponse, type ArtifactEnvelope, type ArtifactMeta, type ArtifactType } from './contracts';
 
@@ -9,6 +10,11 @@ export interface StructuredCallInput<T> {
   repairSystemPrompt?: string;
   schema: ZodType<T>;
   metadata: ArtifactMeta;
+  /**
+   * 'envelope'（默认兼容旧路径）：要求模型回显 { meta, status, data, warnings }。
+   * 'direct'（快速精简模式）：模型直接输出纯业务 data JSON，meta 由本地包裹，省 token 且大幅降低格式报错。
+   */
+  envelopeMode?: 'envelope' | 'direct';
   options?: CallFeatureAPIOptions;
   signal?: AbortSignal;
 }
@@ -135,20 +141,7 @@ id, order, durationSource, and continuity.previousShotId are assigned locally fr
 单镜时长以 payload.shotBudget.maxShotDuration 为准（你自定的上限）；超过它的连续动作必须按动作阶段拆分为多个镜头，每段都有独立的 action、startState、endState 与 continuity 引用；任何镜头都不得超过 15 秒（硬上限）。`,
   'prompt-bundle': `
 The data object must contain exactly these fields:
-{"bundles":[{"plannedShotId":"string","imagePromptZh":"string","imagePrompt":"string","videoPromptZh":"string","videoPrompt":"string","endFramePromptZh":"string (required when the shot's needsEndFrame is true; omit when false)","endFramePrompt":"string (same rule as endFramePromptZh)","promptSections":{"actionTimeline":[{"range":"string","action":"string"}],"characterPerformance":"string","objectChanges":"string","camera":"string","audio":"string"},"promptQuality":{"dynamicVerbCount":number,"hasCameraMotion":boolean,"hasStateTransition":boolean,"hasAudio":boolean}}]}
-
-imagePromptZh 与 imagePrompt 是**静态首帧**的成片指令，会被直接交给文生图/图生图模型，不是给视频模型的。它们描述的是快门按下的那一刹那，必须写全七类要素，缺一类即视为不合格：
-1) 景别与机位（必须与同镜的 shotSize/cameraAngle/cameraPosition 一致）；
-2) 主体定格（可见外观锚定 + 该瞬间的姿态与表情）；
-3) 光线（方向 + 硬柔质感 + 光源 + 明暗对比）；
-4) 构图与景深（前中后景层次、主体位置、虚实与焦点）；
-5) 环境与道具（可见细节、材质、年代痕迹，呼应场景的建筑风格与时代特征）；
-6) 色彩与影调（主色调、冷暖、色温，呼应场景的色彩基调）；
-7) 风格锚定（写清"具有什么视觉特征"，不得用"高清/电影感"替代）。
-首帧只写一个瞬间，不得写动作过程（"走过来""逐渐"属于 videoPrompt）。中文与英文必须在七类要素上同等完整，不得一方详写另一方一句带过。
-禁止空泛词（电影感、大片感、高清、8K、专业摄影、杰作、best quality）替代具体画面描述。
-
-endFramePromptZh 与 endFramePrompt 是**静态尾帧**的成片指令，与首帧同标准但内容不同：写的是同镜 endState 那一刻的定格（不是首帧的同义改写，也不是过程里的任意截帧），同样必须写全上述七类要素、中英双语同等完整，并与首帧保持同一角色的可见外观、同一场景的空间与道具、同一光线方向与色温。只在该镜 needsEndFrame 为 true 时输出这两个字段；为 false 时必须省略。尾帧同样只写一个瞬间，不得出现动作推进措辞。`,
+{"bundles":[{"plannedShotId":"string","imagePromptZh":"string","imagePrompt":"string","videoPromptZh":"string","videoPrompt":"string","endFramePromptZh":"string (only when needsEndFrame is true)","endFramePrompt":"string (only when needsEndFrame is true)","promptSections":{"actionTimeline":[{"range":"string","action":"string"}],"characterPerformance":"string","objectChanges":"string","camera":"string","audio":"string"},"promptQuality":{"dynamicVerbCount":number,"hasCameraMotion":boolean,"hasStateTransition":boolean,"hasAudio":boolean}}]}`,
   'shot-merge-plan': `
 The data object must contain exactly these fields:
 {"mergeActions":[{"keepShotId":"string","dropShotIds":["string"],"reason":"string","updatedAction":"string (optional)","updatedEndState":"string (optional)"}]}
@@ -160,12 +153,54 @@ The data object must contain exactly these fields:
 The data object must be a structured chapter event plan with explicit sourceText for every extracted event.`,
 };
 
-export function buildStructuredSystemPrompt(basePrompt: string, artifactType: ArtifactType): string {
+export function buildStructuredSystemPrompt(
+  basePrompt: string,
+  artifactType: ArtifactType,
+  envelopeMode: 'envelope' | 'direct' = 'envelope',
+): string {
+  if (envelopeMode === 'direct') {
+    return basePrompt;
+  }
   return `${basePrompt}\n${ARTIFACT_ENVELOPE_INSTRUCTIONS}\n${ARTIFACT_DATA_INSTRUCTIONS[artifactType]}`;
+}
+
+function parseDirectOrEnvelope<T>(
+  raw: string,
+  metadata: ArtifactMeta,
+  schema: ZodType<T>,
+  envelopeMode: 'envelope' | 'direct',
+): { artifact: ArtifactEnvelope; data: T } {
+  if (envelopeMode === 'envelope') {
+    const parsed = parseArtifactResponse(raw);
+    const data = schema.parse(parsed.data);
+    return { artifact: parsed, data };
+  }
+  // Direct mode: accept either pure business JSON or accidental { meta, data } envelope,
+  // and still run contracts.ts normalization (null-stripping, movementSpeed/screenSide normalization, >15s split).
+  const trimmed = raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+  let rawObj: Record<string, unknown>;
+  try {
+    rawObj = JSON.parse(trimmed) as Record<string, unknown>;
+  } catch {
+    rawObj = JSON.parse(jsonrepair(trimmed)) as Record<string, unknown>;
+  }
+  const innerData = rawObj && typeof rawObj === 'object' && 'data' in rawObj && 'meta' in rawObj
+    ? (rawObj.data as Record<string, unknown>)
+    : rawObj;
+  const wrapped = JSON.stringify({
+    meta: metadata,
+    status: 'validated',
+    data: innerData,
+    warnings: [],
+  });
+  const parsed = parseArtifactResponse(wrapped);
+  const data = schema.parse(parsed.data);
+  return { artifact: parsed, data };
 }
 
 export async function callStructured<T>(input: StructuredCallInput<T>): Promise<StructuredCallResult<T>> {
   if (input.signal?.aborted) throw new DOMException('任务已取消', 'AbortError');
+  const envelopeMode = input.envelopeMode ?? 'envelope';
   const withAbort = <TValue>(promise: Promise<TValue>): Promise<TValue> => {
     const signal = input.signal;
     if (!signal) return promise;
@@ -175,7 +210,7 @@ export async function callStructured<T>(input: StructuredCallInput<T>): Promise<
       promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
     });
   };
-  const systemPrompt = buildStructuredSystemPrompt(input.systemPrompt, input.metadata.artifactType);
+  const systemPrompt = buildStructuredSystemPrompt(input.systemPrompt, input.metadata.artifactType, envelopeMode);
   const rawResponse = await withAbort(callFeatureAPI('script_analysis', systemPrompt, input.userPrompt, {
     ...input.options,
     maxTokens: input.options?.maxTokens ?? DEFAULT_STRUCTURED_MAX_TOKENS,
@@ -189,8 +224,9 @@ export async function callStructured<T>(input: StructuredCallInput<T>): Promise<
   let data: T;
   let initialError: unknown;
   try {
-    parsed = parseArtifactResponse(rawResponse);
-    data = input.schema.parse(parsed.data);
+    const res = parseDirectOrEnvelope(rawResponse, input.metadata, input.schema, envelopeMode);
+    parsed = res.artifact;
+    data = res.data;
   } catch (error) {
     initialError = error;
     repaired = true;
@@ -199,13 +235,15 @@ export async function callStructured<T>(input: StructuredCallInput<T>): Promise<
       buildStructuredSystemPrompt(
         input.repairSystemPrompt || 'You are a strict JSON repair utility. Return only the requested JSON object.',
         input.metadata.artifactType,
+        envelopeMode,
       ),
       buildRepairPrompt(rawResponse, initialError, input.repairContext),
       { ...input.options, temperature: 0, disableThinking: true, jsonMode: true },
     ));
     try {
-      parsed = parseArtifactResponse(repairedResponse);
-      data = input.schema.parse(parsed.data);
+      const res = parseDirectOrEnvelope(repairedResponse, input.metadata, input.schema, envelopeMode);
+      parsed = res.artifact;
+      data = res.data;
       acceptedResponse = repairedResponse;
     } catch (repairError) {
       throw new StructuredOutputError(
